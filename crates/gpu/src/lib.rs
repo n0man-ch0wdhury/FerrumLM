@@ -842,7 +842,7 @@ fn checked_groups(
 }
 
 /// The transformer kernels, available on every [`KernelSink`].
-/// Shapes and offsets for [`Kernels::norm_qkv_rope`]. Offsets are element offsets: norm
+/// Shapes and offsets for [`DecodeKernels::norm_qkv_rope`]. Offsets are element offsets: norm
 /// weights and RoPE tables into the f32 weight buffer, projections into the projection
 /// buffer (counted in halves for f16), cache rows into the caches.
 #[derive(Clone, Copy, Debug)]
@@ -863,7 +863,7 @@ pub struct NormQkvRope {
     pub pos: usize,
 }
 
-/// Shapes and offsets for [`Kernels::norm_swiglu`] (offsets as in [`NormQkvRope`]).
+/// Shapes and offsets for [`DecodeKernels::norm_swiglu`] (offsets as in [`NormQkvRope`]).
 #[derive(Clone, Copy, Debug)]
 pub struct NormSwiglu {
     pub d: usize,
