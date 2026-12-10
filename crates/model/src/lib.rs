@@ -295,6 +295,11 @@ impl Rope {
         Self { cos: cos.into(), sin: sin.into(), half, max_seq_len }
     }
 
+    /// The `cos` and `sin` tables, each `[max_seq_len, d_head / 2]` row-major.
+    pub fn tables(&self) -> (&[f32], &[f32]) {
+        (&self.cos, &self.sin)
+    }
+
     /// Head dimension the tables were built for.
     pub fn d_head(&self) -> usize {
         self.half * 2
