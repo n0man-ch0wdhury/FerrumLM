@@ -360,7 +360,7 @@ impl GpuContext {
         self.encode_matmul(&mut encoder, dims, (0, 0, 0), &ab, &bb, &cb)?;
         encoder.copy_buffer_to_buffer(&cb, 0, &sb, 0, c_len as u64 * 4);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&sb, &mut c[..c_len])
+        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)
     }
 
     // ----- device-resident buffers -----------------------------------------------------------
@@ -417,7 +417,7 @@ impl GpuContext {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
         encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&staging, out)
+        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)
     }
 
     /// Starts recording a batch of kernels.
@@ -429,22 +429,29 @@ impl GpuContext {
     }
 
     /// Maps `staging`, copies its first `out.len()` floats into `out`, and unmaps it.
+    ///
+    /// On failure the buffer may be left mapped or with a map pending, so it is destroyed;
+    /// callers must then drop it from their pool so the next read allocates a fresh one.
     fn read_staging(&self, staging: &wgpu::Buffer, out: &mut [f32]) -> Result<(), GpuError> {
         let bytes = out.len() as u64 * 4;
         let (tx, rx) = std::sync::mpsc::channel();
         staging.map_async(wgpu::MapMode::Read, 0..bytes, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(format!("poll: {e}")))?;
-        rx.recv()
-            .map_err(|e| GpuError::Device(format!("map callback dropped: {e}")))?
-            .map_err(|e| GpuError::Device(format!("map: {e}")))?;
-        {
+        let copied = (|| {
+            self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(format!("poll: {e}")))?;
+            rx.recv()
+                .map_err(|e| GpuError::Device(format!("map callback dropped: {e}")))?
+                .map_err(|e| GpuError::Device(format!("map: {e}")))?;
             let view = staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
             out.copy_from_slice(bytemuck::cast_slice(&view));
+            Ok(())
+        })();
+        match copied {
+            Ok(()) => staging.unmap(),
+            Err(_) => staging.destroy(),
         }
-        staging.unmap();
-        Ok(())
+        copied
     }
 }
 
