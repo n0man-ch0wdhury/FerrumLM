@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ferrum-gpu.workspace = true
 matrixmultiply.workspace = true
 rayon.workspace = true
 

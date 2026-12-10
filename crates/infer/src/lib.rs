@@ -10,6 +10,7 @@
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
 use std::time::Instant;
 
+use ferrum_tensor::device::{with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -267,7 +268,9 @@ impl InferenceEngine {
             self.cache.max_seq_len()
         );
         self.cache.reset();
-        self.model.forward_cached(prompt_tokens, 0, &mut self.cache, &mut self.scratch, &mut self.logits);
+        let (model, cache, scratch, logits) = (&self.model, &mut self.cache, &mut self.scratch, &mut self.logits);
+        // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
+        with_device(Device::Cpu, || model.forward_cached(prompt_tokens, 0, cache, scratch, logits));
         self.cache.advance(prompt_tokens.len());
         &self.logits
     }
@@ -282,7 +285,8 @@ impl InferenceEngine {
     pub fn decode_step_into(&mut self, token: u32, pos: usize) -> &[f32] {
         assert_eq!(pos, self.cache.pos(), "decode_step position must equal the cache position");
         assert!(pos < self.cache.max_seq_len(), "context window ({}) is full", self.cache.max_seq_len());
-        self.model.forward_cached(&[token], pos, &mut self.cache, &mut self.scratch, &mut self.logits);
+        let (model, cache, scratch, logits) = (&self.model, &mut self.cache, &mut self.scratch, &mut self.logits);
+        with_device(Device::Cpu, || model.forward_cached(&[token], pos, cache, scratch, logits));
         self.cache.advance(1);
         &self.logits
     }

@@ -21,13 +21,80 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Allocation-free numeric kernels on plain slices.
 pub mod kernels {
+    use crate::device::{self, Device};
+    use ferrum_gpu::MatmulDims;
+
     /// `C = op(A) · op(B)` (or `C += …` when `accumulate`), all row-major.
     ///
     /// `op(A)` is `[m, k]`: `a` is stored `[m, k]`, or `[k, m]` when `a_trans`.
     /// `op(B)` is `[k, n]`: `b` is stored `[k, n]`, or `[n, k]` when `b_trans`.
-    /// `c` is `[m, n]`. Transposes are free: they only swap the strides handed to SGEMM.
+    /// `c` is `[m, n]`.
+    ///
+    /// Runs on the GPU when the current [`Device`] is the GPU, and on the CPU only when no
+    /// GPU can be used (none present, CPU forced, or the GPU rejected the operation).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        a_trans: bool,
+        b: &[f32],
+        b_trans: bool,
+        c: &mut [f32],
+        accumulate: bool,
+    ) {
+        let dims = MatmulDims::single(m, k, n, a_trans, b_trans, accumulate);
+        if try_gpu(&dims, a, b, c) {
+            return;
+        }
+        gemm_cpu(m, k, n, a, a_trans, b, b_trans, c, accumulate);
+    }
+
+    /// `batch` independent products over contiguous batch elements:
+    /// `A` is `[batch, m, k]` (or `[batch, k, m]`), `B` is `[batch, k, n]` (or `[batch, n, k]`),
+    /// `C` is `[batch, m, n]`. One GPU dispatch covers all batch elements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batched_gemm(
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        a_trans: bool,
+        b: &[f32],
+        b_trans: bool,
+        c: &mut [f32],
+        accumulate: bool,
+    ) {
+        let dims = MatmulDims { batch, m, k, n, a_trans, b_trans, b_shared: false, accumulate };
+        if try_gpu(&dims, a, b, c) {
+            return;
+        }
+        let (sa, sb, sc) = (m * k, k * n, m * n);
+        for i in 0..batch {
+            gemm_cpu(m, k, n, &a[i * sa..], a_trans, &b[i * sb..], b_trans, &mut c[i * sc..], accumulate);
+        }
+    }
+
+    /// Runs `dims` on the GPU if that is the current device; `false` means "use the CPU".
+    fn try_gpu(dims: &MatmulDims, a: &[f32], b: &[f32], c: &mut [f32]) -> bool {
+        if device::current() != Device::Gpu {
+            return false;
+        }
+        let Some(gpu) = device::gpu() else { return false };
+        match gpu.matmul(dims, a, b, c) {
+            Ok(()) => true,
+            Err(e) => {
+                device::warn_fallback(&e);
+                false
+            }
+        }
+    }
+
+    /// CPU implementation of [`gemm`] (SGEMM via `matrixmultiply`, GEMV for single rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_cpu(
         m: usize,
         k: usize,
         n: usize,
@@ -145,6 +212,146 @@ pub mod kernels {
             strides[d] = strides[d + 1] * shape[d + 1];
         }
         strides
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute device
+// ---------------------------------------------------------------------------------------------
+
+/// Selection of the compute device for heavy kernels (matrix products).
+///
+/// The default preference is [`DevicePreference::Auto`]: use the GPU whenever a hardware
+/// adapter can be opened, and the CPU only when it cannot. `FERRUM_DEVICE=cpu|gpu|auto`
+/// or [`set_preference`](device::set_preference) change it before first use.
+pub mod device {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::OnceLock;
+
+    use ferrum_gpu::{GpuContext, GpuError};
+
+    /// Where a kernel runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Device {
+        /// Native CPU kernels.
+        Cpu,
+        /// wgpu compute shaders.
+        Gpu,
+    }
+
+    /// User preference for the default device.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DevicePreference {
+        /// GPU if available, otherwise CPU.
+        Auto,
+        /// Always CPU.
+        Cpu,
+        /// GPU required (callers should treat unavailability as an error).
+        Gpu,
+    }
+
+    impl std::str::FromStr for DevicePreference {
+        type Err = String;
+        fn from_str(s: &str) -> Result<Self, String> {
+            match s.to_ascii_lowercase().as_str() {
+                "auto" => Ok(Self::Auto),
+                "cpu" => Ok(Self::Cpu),
+                "gpu" => Ok(Self::Gpu),
+                other => Err(format!("unknown device `{other}` (expected auto, cpu or gpu)")),
+            }
+        }
+    }
+
+    const UNSET: u8 = u8::MAX;
+    static PREFERENCE: AtomicU8 = AtomicU8::new(UNSET);
+    static GPU: OnceLock<Result<GpuContext, GpuError>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Device>> = const { Cell::new(None) };
+    }
+
+    fn encode(p: DevicePreference) -> u8 {
+        match p {
+            DevicePreference::Auto => 0,
+            DevicePreference::Cpu => 1,
+            DevicePreference::Gpu => 2,
+        }
+    }
+
+    /// The process-wide preference (from `FERRUM_DEVICE` unless set explicitly).
+    pub fn preference() -> DevicePreference {
+        match PREFERENCE.load(Ordering::Relaxed) {
+            0 => DevicePreference::Auto,
+            1 => DevicePreference::Cpu,
+            2 => DevicePreference::Gpu,
+            _ => {
+                let p = std::env::var("FERRUM_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(DevicePreference::Auto);
+                PREFERENCE.store(encode(p), Ordering::Relaxed);
+                p
+            }
+        }
+    }
+
+    /// Sets the process-wide preference.
+    pub fn set_preference(p: DevicePreference) {
+        PREFERENCE.store(encode(p), Ordering::Relaxed);
+    }
+
+    /// The GPU context, opened on first use. `None` if the CPU is forced or no GPU works.
+    pub fn gpu() -> Option<&'static GpuContext> {
+        if preference() == DevicePreference::Cpu {
+            return None;
+        }
+        GPU.get_or_init(GpuContext::new).as_ref().ok()
+    }
+
+    /// Why the GPU is not available (if it is not).
+    pub fn gpu_unavailable_reason() -> Option<String> {
+        if preference() == DevicePreference::Cpu {
+            return Some("CPU forced by preference".into());
+        }
+        GPU.get_or_init(GpuContext::new).as_ref().err().map(ToString::to_string)
+    }
+
+    /// The device kernels on this thread run on right now.
+    pub fn current() -> Device {
+        if let Some(d) = OVERRIDE.with(Cell::get) {
+            return if d == Device::Gpu && gpu().is_none() { Device::Cpu } else { d };
+        }
+        if gpu().is_some() {
+            Device::Gpu
+        } else {
+            Device::Cpu
+        }
+    }
+
+    /// Runs `f` with kernels on this thread pinned to `device` (GPU degrades to CPU if absent).
+    pub fn with_device<R>(device: Device, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Device>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDE.with(|o| o.set(self.0));
+            }
+        }
+        let _restore = Restore(OVERRIDE.with(|o| o.replace(Some(device))));
+        f()
+    }
+
+    /// One-line description of the active device.
+    pub fn describe() -> String {
+        match (current(), gpu()) {
+            (Device::Gpu, Some(g)) => format!("GPU: {}", g.description()),
+            _ => format!("CPU ({})", gpu_unavailable_reason().unwrap_or_else(|| "pinned to CPU".into())),
+        }
+    }
+
+    /// Reports (once per process) that an operation fell back from GPU to CPU.
+    pub(crate) fn warn_fallback(e: &GpuError) {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!("ferrum: {e}; running this operation on the CPU instead");
+        }
     }
 }
 
@@ -638,26 +845,20 @@ impl Tensor {
         let mut out = vec![0.0; batch * sc];
         {
             let (a, b) = (self.data(), other.data());
-            for i in 0..batch {
-                kernels::gemm(m, k, n, &a[i * sa..], false, &b[i * sb..], false, &mut out[i * sc..], false);
-            }
+            kernels::batched_gemm(batch, m, k, n, &a, false, &b, false, &mut out, false);
         }
         Tensor::from_op(out, &out_shape, vec![self.clone(), other.clone()], "batched_matmul", move |g, inputs| {
             let (a_t, b_t) = (&inputs[0], &inputs[1]);
             let ga = a_t.is_requires_grad().then(|| {
                 let b = b_t.data();
                 let mut ga = vec![0.0; batch * sa];
-                for i in 0..batch {
-                    kernels::gemm(m, n, k, &g[i * sc..], false, &b[i * sb..], true, &mut ga[i * sa..], false);
-                }
+                kernels::batched_gemm(batch, m, n, k, g, false, &b, true, &mut ga, false);
                 ga
             });
             let gb = b_t.is_requires_grad().then(|| {
                 let a = a_t.data();
                 let mut gb = vec![0.0; batch * sb];
-                for i in 0..batch {
-                    kernels::gemm(k, m, n, &a[i * sa..], true, &g[i * sc..], false, &mut gb[i * sb..], false);
-                }
+                kernels::batched_gemm(batch, k, m, n, &a, true, g, false, &mut gb, false);
                 gb
             });
             vec![ga, gb]
@@ -1426,9 +1627,61 @@ mod tests {
 
     #[test]
     fn gemm_matches_naive_for_all_transpose_combinations() {
-        for m in [5, 1] {
-            check_gemm_shape(m, 7, 3);
+        for dev in [device::Device::Cpu, device::Device::Gpu] {
+            device::with_device(dev, || {
+                for m in [5, 1, 70] {
+                    check_gemm_shape(m, 7, 3);
+                }
+            });
         }
+    }
+
+    #[test]
+    fn batched_gemm_matches_per_batch_gemm_on_both_devices() {
+        let (batch, m, k, n) = (4, 9, 6, 11);
+        let a = gradcheck::pseudo_random(batch * m * k, 60);
+        let b = gradcheck::pseudo_random(batch * n * k, 61);
+        let mut want = vec![0.0; batch * m * n];
+        for i in 0..batch {
+            kernels::gemm_cpu(m, k, n, &a[i * m * k..], false, &b[i * n * k..], true, &mut want[i * m * n..], false);
+        }
+        for dev in [device::Device::Cpu, device::Device::Gpu] {
+            let mut got = vec![0.0; batch * m * n];
+            device::with_device(dev, || kernels::batched_gemm(batch, m, k, n, &a, false, &b, true, &mut got, false));
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-4, "{dev:?}: {g} vs {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_gradients_on_cpu_and_gpu() {
+        for dev in [device::Device::Cpu, device::Device::Gpu] {
+            device::with_device(dev, || {
+                let a = param(&[2, 3, 5], 62);
+                let b = param(&[5, 4], 63);
+                assert_grads(&[a.clone(), b], |t| t[0].matmul(&t[1]));
+                let k = param(&[2, 5, 3], 64);
+                assert_grads(&[a, k], |t| t[0].matmul(&t[1]));
+            });
+        }
+    }
+
+    #[test]
+    fn device_override_is_scoped() {
+        let before = device::current();
+        device::with_device(device::Device::Cpu, || {
+            assert_eq!(device::current(), device::Device::Cpu);
+            device::with_device(device::Device::Gpu, || {
+                let expect = if device::gpu().is_some() { device::Device::Gpu } else { device::Device::Cpu };
+                assert_eq!(device::current(), expect);
+            });
+            assert_eq!(device::current(), device::Device::Cpu);
+        });
+        assert_eq!(device::current(), before);
+        assert!("GPU".parse::<device::DevicePreference>().is_ok());
+        assert!("tpu".parse::<device::DevicePreference>().is_err());
+        eprintln!("default device: {}", device::describe());
     }
 
     fn check_gemm_shape(m: usize, k: usize, n: usize) {

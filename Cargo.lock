@@ -380,6 +380,7 @@ dependencies = [
 name = "ferrum-tensor"
 version = "0.1.0"
 dependencies = [
+ "ferrum-gpu",
  "matrixmultiply",
  "rand",
  "rayon",
