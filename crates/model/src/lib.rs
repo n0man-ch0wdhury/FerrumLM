@@ -188,6 +188,89 @@ impl Initializer {
 /// Standard deviation for linear weights and embeddings.
 pub const INIT_STD: f32 = 0.02;
 
+// ---------------------------------------------------------------------------------------------
+// RMSNorm
+// ---------------------------------------------------------------------------------------------
+
+/// Root-mean-square normalisation: `x / sqrt(mean(x²) + ε) ⊙ γ`.
+#[derive(Clone)]
+pub struct RmsNorm {
+    /// Learnable gain `γ`, shape `[d_model]`.
+    pub weight: Tensor,
+    /// Stabiliser `ε`.
+    pub eps: f32,
+}
+
+impl RmsNorm {
+    /// Creates a norm with `γ = 1`.
+    pub fn new(dim: usize, eps: f32) -> Self {
+        Self { weight: Tensor::ones(&[dim]).requires_grad(true), eps }
+    }
+
+    /// Graph path over the last dimension of `x` (fused op with analytical backward).
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let shape = x.shape();
+        let d = *shape.last().expect("RmsNorm input must have at least one dimension");
+        assert_eq!(self.weight.numel(), d, "RmsNorm width mismatch");
+        let eps = self.eps;
+        let (out, inv_rms) = {
+            let (xd, w) = (x.data(), self.weight.data());
+            let mut out = vec![0.0; xd.len()];
+            let mut inv_rms = Vec::with_capacity(xd.len() / d.max(1));
+            for (row, orow) in xd.chunks(d).zip(out.chunks_mut(d)) {
+                let r = rms_inverse(row, eps);
+                inv_rms.push(r);
+                for ((o, &xi), &wi) in orow.iter_mut().zip(row).zip(w.iter()) {
+                    *o = xi * r * wi;
+                }
+            }
+            (out, inv_rms)
+        };
+        Tensor::from_op(out, &shape, vec![x.clone(), self.weight.clone()], "rms_norm", move |g, inputs| {
+            let (x_t, w_t) = (&inputs[0], &inputs[1]);
+            let (xd, w) = (x_t.data(), w_t.data());
+            let mut gx = x_t.is_requires_grad().then(|| vec![0.0; xd.len()]);
+            let mut gw = w_t.is_requires_grad().then(|| vec![0.0; d]);
+            for (i, (row, grow)) in xd.chunks(d).zip(g.chunks(d)).enumerate() {
+                let r = inv_rms[i];
+                if let Some(gx) = gx.as_mut() {
+                    // ∂L/∂x = r·(g⊙γ) − x·r³·Σ(g⊙γ⊙x)/d
+                    let dot: f32 = grow.iter().zip(w.iter()).zip(row).map(|((gi, wi), xi)| gi * wi * xi).sum();
+                    let coeff = r * r * r * dot / d as f32;
+                    for (j, gxj) in gx[i * d..(i + 1) * d].iter_mut().enumerate() {
+                        *gxj = r * grow[j] * w[j] - row[j] * coeff;
+                    }
+                }
+                if let Some(gw) = gw.as_mut() {
+                    for j in 0..d {
+                        gw[j] += grow[j] * row[j] * r;
+                    }
+                }
+            }
+            vec![gx, gw]
+        })
+    }
+
+    /// Kernel path: normalises each `d`-wide row of `x` into `out` (no allocation).
+    pub fn forward_rows(&self, x: &[f32], out: &mut [f32]) {
+        let w = self.weight.data();
+        let d = w.len();
+        for (row, orow) in x.chunks(d).zip(out.chunks_mut(d)) {
+            let r = rms_inverse(row, self.eps);
+            for ((o, &xi), &wi) in orow.iter_mut().zip(row).zip(w.iter()) {
+                *o = xi * r * wi;
+            }
+        }
+    }
+}
+
+/// `1 / sqrt(mean(row²) + ε)`.
+#[inline]
+fn rms_inverse(row: &[f32], eps: f32) -> f32 {
+    let ms = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+    1.0 / (ms + eps).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +309,40 @@ mod tests {
         let mut c = ModelConfig::tiny_test();
         c.d_model = 4 * 3; // d_head = 3 (odd)
         assert!(c.validate().is_err());
+    }
+
+    fn assert_grads(inputs: &[Tensor], f: impl Fn(&[Tensor]) -> Tensor) {
+        if let Err(e) = ferrum_tensor::gradcheck::check_gradients(inputs, f, 1e-3, 2e-2) {
+            panic!("gradient check failed: {e}");
+        }
+    }
+
+    fn rand_tensor(shape: &[usize], seed: u64) -> Tensor {
+        let n = shape.iter().product();
+        Tensor::new(ferrum_tensor::gradcheck::pseudo_random(n, seed), shape).requires_grad(true)
+    }
+
+    #[test]
+    fn rms_norm_normalises_rows() {
+        let norm = RmsNorm::new(4, 1e-5);
+        let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 2.0, 0.0], &[2, 4]);
+        let y = norm.forward(&x).to_vec();
+        for row in y.chunks(4) {
+            let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / 4.0;
+            assert!((ms - 1.0).abs() < 1e-3, "mean square {ms}");
+        }
+        let mut rows = vec![0.0; 8];
+        norm.forward_rows(&x.to_vec(), &mut rows);
+        assert_eq!(rows, y);
+    }
+
+    #[test]
+    fn rms_norm_gradients() {
+        let norm = RmsNorm::new(6, 1e-5);
+        norm.weight.copy_from_slice(&[0.5, 1.5, -1.0, 2.0, 0.7, 1.1]);
+        let x = rand_tensor(&[3, 6], 1);
+        let w = norm.weight.clone();
+        assert_grads(&[x, w], |t| RmsNorm { weight: t[1].clone(), eps: 1e-5 }.forward(&t[0]));
     }
 
     #[test]
