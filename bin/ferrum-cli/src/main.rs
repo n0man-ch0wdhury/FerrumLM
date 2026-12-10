@@ -1,13 +1,16 @@
 //! `ferrum-cli`: unified command-line interface for FerrumLM.
 //!
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
+//! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
+use ferrum_train::{save_checkpoint, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -30,12 +33,116 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Pre-train a model from scratch.
+    Pretrain(PretrainArgs),
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
+        Command::Pretrain(args) => pretrain(args),
     }
+}
+
+fn preset_config(name: &str) -> Result<ModelConfig> {
+    match ModelConfig::preset(name) {
+        Some(cfg) => Ok(cfg),
+        None => bail!("unknown preset `{name}` (expected tiny, nano or small)"),
+    }
+}
+
+#[derive(Args)]
+struct PretrainArgs {
+    /// UTF-8 training corpus.
+    #[arg(long)]
+    data: PathBuf,
+    /// Tokenizer JSON produced by `train-tok`.
+    #[arg(long)]
+    tokenizer: PathBuf,
+    /// Architecture preset: tiny, nano or small.
+    #[arg(long, default_value = "tiny")]
+    preset: String,
+    /// Number of optimisation steps.
+    #[arg(long)]
+    steps: usize,
+    /// Sequences per micro-batch.
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    /// Tokens per sequence.
+    #[arg(long, default_value_t = 128)]
+    seq_len: usize,
+    /// Checkpoint directory.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Peak learning rate.
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f32,
+    /// Final learning rate.
+    #[arg(long, default_value_t = 3e-5)]
+    min_lr: f32,
+    /// Global gradient-norm clip.
+    #[arg(long, default_value_t = 1.0)]
+    clip: f32,
+    /// Log every N steps.
+    #[arg(long, default_value_t = 10)]
+    log_every: usize,
+    /// Also checkpoint every N steps (0 = only at the end).
+    #[arg(long, default_value_t = 0)]
+    save_every: usize,
+    /// Seed for initialisation and batch sampling.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+}
+
+fn pretrain(a: PretrainArgs) -> Result<()> {
+    ensure!(a.steps > 0, "--steps must be positive");
+    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
+    let mut cfg = preset_config(&a.preset)?;
+    cfg.vocab_size = tok.vocab_size();
+    ensure!(a.seq_len <= cfg.max_seq_len, "--seq-len {} exceeds the {} context of {}", a.seq_len, cfg.max_seq_len, a.preset);
+
+    let mut data = TextDataset::from_file(&a.data, &tok, a.seq_len, a.batch_size, a.seed)?;
+    let model = FerrumForCausalLM::new(cfg.clone(), a.seed)?;
+    eprintln!(
+        "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
+        a.preset,
+        model.num_parameters() as f64 / 1e6,
+        cfg.vocab_size,
+        data.num_tokens(),
+        a.batch_size,
+        a.seq_len
+    );
+
+    let warmup = ((a.steps as f32) * 0.05).ceil() as usize;
+    let sched = CosineScheduler::new(a.lr, a.min_lr, warmup, a.steps);
+    let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
+    let tokens_per_step = (a.batch_size * a.seq_len) as f64;
+    let start = Instant::now();
+    let mut window = Instant::now();
+    let mut last_logged = 0;
+    for step in 0..a.steps {
+        let (inputs, targets) = data.next_batch();
+        let lr = sched.lr(step);
+        let stats = train_step(&model, &mut opt, &inputs, &targets, a.batch_size, a.seq_len, lr, a.clip);
+        ensure!(stats.loss.is_finite(), "loss diverged at step {step}");
+        let done = step + 1;
+        if done % a.log_every.max(1) == 0 || done == a.steps || step == 0 {
+            let tok_s = tokens_per_step * (done - last_logged) as f64 / window.elapsed().as_secs_f64();
+            last_logged = done;
+            println!(
+                "step {done:>6}/{} | loss {:.4} | grad-norm {:.3} | lr {:.2e} | {:.0} tok/s",
+                a.steps, stats.loss, stats.grad_norm, lr, tok_s
+            );
+            window = Instant::now();
+        }
+        if a.save_every > 0 && done % a.save_every == 0 && done != a.steps {
+            save_checkpoint(&a.out_dir, &model)?;
+            eprintln!("checkpoint saved to {} at step {done}", a.out_dir.display());
+        }
+    }
+    save_checkpoint(&a.out_dir, &model)?;
+    println!("trained {} steps in {:.1}s; checkpoint written to {}", a.steps, start.elapsed().as_secs_f64(), a.out_dir.display());
+    Ok(())
 }
 
 fn train_tok(input: PathBuf, vocab_size: usize, out: PathBuf) -> Result<()> {
