@@ -264,6 +264,83 @@ impl RmsNorm {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Rotary position embedding
+// ---------------------------------------------------------------------------------------------
+
+/// Precomputed rotary tables, `[max_seq_len, d_head / 2]`, rotating `(x_{2i}, x_{2i+1})`.
+#[derive(Clone)]
+pub struct Rope {
+    cos: std::sync::Arc<Vec<f32>>,
+    sin: std::sync::Arc<Vec<f32>>,
+    half: usize,
+    max_seq_len: usize,
+}
+
+impl Rope {
+    /// Builds tables with `ω_i = θ^{−2i/d_head}` and angle `p·ω_i`.
+    pub fn new(d_head: usize, max_seq_len: usize, theta: f32) -> Self {
+        assert!(d_head % 2 == 0, "RoPE needs an even head dimension");
+        let half = d_head / 2;
+        let mut cos = Vec::with_capacity(max_seq_len * half);
+        let mut sin = Vec::with_capacity(max_seq_len * half);
+        for p in 0..max_seq_len {
+            for i in 0..half {
+                let omega = (theta as f64).powf(-2.0 * i as f64 / d_head as f64);
+                let angle = p as f64 * omega;
+                cos.push(angle.cos() as f32);
+                sin.push(angle.sin() as f32);
+            }
+        }
+        Self { cos: cos.into(), sin: sin.into(), half, max_seq_len }
+    }
+
+    /// Head dimension the tables were built for.
+    pub fn d_head(&self) -> usize {
+        self.half * 2
+    }
+
+    /// Rotates `data`, laid out `[batch, seq, heads, d_head]`, in place. Token `t` gets
+    /// position `start_pos + t`. `inverse` rotates by `−angle` (the backward pass).
+    fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, start_pos: usize, inverse: bool) {
+        let dh = self.d_head();
+        assert!(start_pos + seq <= self.max_seq_len, "position {} exceeds RoPE table ({})", start_pos + seq, self.max_seq_len);
+        let sign = if inverse { -1.0 } else { 1.0 };
+        for (row_idx, row) in data.chunks_mut(dh).enumerate() {
+            let t = (row_idx / heads) % seq;
+            let table = (start_pos + t) * self.half;
+            for i in 0..self.half {
+                let (c, s) = (self.cos[table + i], sign * self.sin[table + i]);
+                let (a, b) = (row[2 * i], row[2 * i + 1]);
+                row[2 * i] = a * c - b * s;
+                row[2 * i + 1] = a * s + b * c;
+            }
+        }
+    }
+
+    /// Graph path: rotates `x` of shape `[B, T, H, d_head]` starting at `start_pos`.
+    pub fn apply(&self, x: &Tensor, start_pos: usize) -> Tensor {
+        let shape = x.shape();
+        assert_eq!(shape.len(), 4, "RoPE expects [B, T, H, d_head], got {shape:?}");
+        assert_eq!(shape[3], self.d_head(), "RoPE head dimension mismatch");
+        let (seq, heads) = (shape[1], shape[2]);
+        let mut out = x.to_vec();
+        self.rotate(&mut out, seq, heads, start_pos, false);
+        let rope = self.clone();
+        Tensor::from_op(out, &shape, vec![x.clone()], "rope", move |g, _| {
+            // Rotations are orthogonal: the gradient is the inverse rotation.
+            let mut gx = g.to_vec();
+            rope.rotate(&mut gx, seq, heads, start_pos, true);
+            vec![Some(gx)]
+        })
+    }
+
+    /// Kernel path: rotates `x` laid out `[n_tokens, heads, d_head]` in place.
+    pub fn apply_rows(&self, x: &mut [f32], n_tokens: usize, heads: usize, start_pos: usize) {
+        self.rotate(x, n_tokens, heads, start_pos, false);
+    }
+}
+
 /// `1 / sqrt(mean(row²) + ε)`.
 #[inline]
 fn rms_inverse(row: &[f32], eps: f32) -> f32 {
@@ -343,6 +420,58 @@ mod tests {
         let x = rand_tensor(&[3, 6], 1);
         let w = norm.weight.clone();
         assert_grads(&[x, w], |t| RmsNorm { weight: t[1].clone(), eps: 1e-5 }.forward(&t[0]));
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    #[test]
+    fn rope_position_zero_is_identity_and_preserves_norm() {
+        let rope = Rope::new(8, 32, 10_000.0);
+        let x = rand_tensor(&[1, 3, 2, 8], 2);
+        let y = rope.apply(&x, 0);
+        let (xd, yd) = (x.to_vec(), y.to_vec());
+        // Token 0 sits at position 0: unchanged.
+        assert_eq!(&yd[..16], &xd[..16]);
+        for (xr, yr) in xd.chunks(8).zip(yd.chunks(8)) {
+            assert!((dot(xr, xr) - dot(yr, yr)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn rope_scores_depend_only_on_relative_position() {
+        let rope = Rope::new(8, 64, 10_000.0);
+        let q = ferrum_tensor::gradcheck::pseudo_random(8, 3);
+        let k = ferrum_tensor::gradcheck::pseudo_random(8, 4);
+        let score = |p: usize, s: usize| {
+            let (mut qr, mut kr) = (q.clone(), k.clone());
+            rope.apply_rows(&mut qr, 1, 1, p);
+            rope.apply_rows(&mut kr, 1, 1, s);
+            dot(&qr, &kr)
+        };
+        let base = score(5, 2);
+        for delta in [1, 7, 20] {
+            assert!((score(5 + delta, 2 + delta) - base).abs() < 1e-4);
+        }
+        assert!((score(5, 2) - score(5, 4)).abs() > 1e-4, "different offsets must differ");
+    }
+
+    #[test]
+    fn rope_graph_and_kernel_paths_agree_with_offset() {
+        let rope = Rope::new(4, 16, 10_000.0);
+        let x = rand_tensor(&[1, 3, 2, 4], 5);
+        let y = rope.apply(&x, 4).to_vec();
+        let mut rows = x.to_vec();
+        rope.apply_rows(&mut rows, 3, 2, 4);
+        assert_eq!(rows, y);
+    }
+
+    #[test]
+    fn rope_gradients() {
+        let rope = Rope::new(6, 16, 10_000.0);
+        let x = rand_tensor(&[2, 3, 2, 6], 6);
+        assert_grads(&[x], |t| rope.apply(&t[0], 3));
     }
 
     #[test]
