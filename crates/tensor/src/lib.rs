@@ -699,6 +699,67 @@ impl Tensor {
         })
     }
 
+    // ----- shape ops --------------------------------------------------------------------------
+
+    /// Swaps dimensions `d0` and `d1` (result is materialised contiguously).
+    pub fn transpose(&self, d0: usize, d1: usize) -> Tensor {
+        let shape = self.shape();
+        assert!(d0 < shape.len() && d1 < shape.len(), "transpose({d0}, {d1}) on shape {shape:?}");
+        let mut out_shape = shape.clone();
+        out_shape.swap(d0, d1);
+        let out = permute_swap(&self.data(), &shape, d0, d1);
+        let grad_shape = out_shape.clone();
+        Tensor::from_op(out, &out_shape, vec![self.clone()], "transpose", move |g, _| {
+            vec![Some(permute_swap(g, &grad_shape, d0, d1))]
+        })
+    }
+
+    /// Reinterprets the data with a new shape of the same element count.
+    pub fn reshape(&self, shape: &[usize]) -> Tensor {
+        let numel: usize = shape.iter().product();
+        assert_eq!(numel, self.numel(), "reshape {:?} -> {:?} changes element count", self.shape(), shape);
+        Tensor::from_op(self.to_vec(), shape, vec![self.clone()], "reshape", |g, _| vec![Some(g.to_vec())])
+    }
+
+    /// Repeats every slice along `axis` `repeats` times consecutively
+    /// (`[a, b] -> [a, a, b, b]` for `repeats = 2`). Used to expand KV heads in GQA.
+    pub fn repeat_interleave(&self, axis: usize, repeats: usize) -> Tensor {
+        let shape = self.shape();
+        assert!(axis < shape.len(), "repeat_interleave axis {axis} out of range for {shape:?}");
+        assert!(repeats >= 1, "repeat_interleave needs repeats >= 1");
+        let outer: usize = shape[..axis].iter().product();
+        let size = shape[axis];
+        let inner: usize = shape[axis + 1..].iter().product();
+        let mut out_shape = shape.clone();
+        out_shape[axis] *= repeats;
+
+        let mut out = Vec::with_capacity(self.numel() * repeats);
+        {
+            let x = self.data();
+            for o in 0..outer {
+                for s in 0..size {
+                    let block = &x[(o * size + s) * inner..][..inner];
+                    for _ in 0..repeats {
+                        out.extend_from_slice(block);
+                    }
+                }
+            }
+        }
+        Tensor::from_op(out, &out_shape, vec![self.clone()], "repeat_interleave", move |g, _| {
+            let mut gx = vec![0.0; outer * size * inner];
+            for o in 0..outer {
+                for s in 0..size {
+                    let dst = &mut gx[(o * size + s) * inner..][..inner];
+                    for r in 0..repeats {
+                        let src = &g[((o * size + s) * repeats + r) * inner..][..inner];
+                        dst.iter_mut().zip(src).for_each(|(d, v)| *d += v);
+                    }
+                }
+            }
+            vec![Some(gx)]
+        })
+    }
+
     // ----- elementary ops ---------------------------------------------------------------------
 
     /// `s · self`.
@@ -881,6 +942,20 @@ impl Broadcast {
             }
         }
     }
+}
+
+/// Copies `src` (contiguous, shape `shape`) into a contiguous buffer with dims `d0` and
+/// `d1` swapped. The output is walked in order while `src` is read through permuted strides.
+fn permute_swap(src: &[f32], shape: &[usize], d0: usize, d1: usize) -> Vec<f32> {
+    let src_strides = kernels::contiguous_strides(shape);
+    let mut out_shape = shape.to_vec();
+    out_shape.swap(d0, d1);
+    let mut read_strides = src_strides;
+    read_strides.swap(d0, d1);
+    let walker = Broadcast { a_strides: read_strides, b_strides: vec![0; out_shape.len()], out_shape };
+    let mut out = vec![0.0; src.len()];
+    walker.for_each(|o, ia, _| out[o] = src[ia]);
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1191,6 +1266,47 @@ mod tests {
             let s: f32 = p[r * cols..(r + 1) * cols].iter().sum();
             assert!((s - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn transpose_reshape_repeat_forward() {
+        let x = Tensor::from_fn(&[2, 3], |i| i as f32);
+        let t = x.transpose(0, 1);
+        assert_eq!(t.shape(), vec![3, 2]);
+        assert_eq!(t.to_vec(), vec![0., 3., 1., 4., 2., 5.]);
+        assert_eq!(t.strides(), vec![2, 1]);
+
+        let y = Tensor::from_fn(&[2, 3, 4], |i| i as f32);
+        let yt = y.transpose(0, 2); // [4, 3, 2]
+        let (yd, ytd) = (y.to_vec(), yt.to_vec());
+        for i in 0..2 {
+            for j in 0..3 {
+                for k in 0..4 {
+                    assert_eq!(ytd[k * 6 + j * 2 + i], yd[i * 12 + j * 4 + k]);
+                }
+            }
+        }
+        assert_eq!(x.reshape(&[3, 2]).shape(), vec![3, 2]);
+
+        let r = Tensor::from_fn(&[1, 2, 2], |i| i as f32).repeat_interleave(1, 3);
+        assert_eq!(r.shape(), vec![1, 6, 2]);
+        assert_eq!(r.to_vec(), vec![0., 1., 0., 1., 0., 1., 2., 3., 2., 3., 2., 3.]);
+    }
+
+    #[test]
+    fn shape_op_gradients() {
+        let x = param(&[2, 3, 4], 40);
+        assert_grads(&[x.clone()], |t| t[0].transpose(1, 2));
+        assert_grads(&[x.clone()], |t| t[0].transpose(0, 2));
+        assert_grads(&[x.clone()], |t| t[0].reshape(&[6, 4]).transpose(0, 1));
+        assert_grads(&[x.clone()], |t| t[0].repeat_interleave(1, 2));
+        assert_grads(&[x], |t| t[0].repeat_interleave(2, 3).mul(&t[0].repeat_interleave(2, 3)));
+    }
+
+    #[test]
+    #[should_panic(expected = "changes element count")]
+    fn reshape_rejects_wrong_numel() {
+        let _ = Tensor::zeros(&[2, 3]).reshape(&[4]);
     }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
