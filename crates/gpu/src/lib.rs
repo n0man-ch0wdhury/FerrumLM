@@ -135,6 +135,11 @@ struct Pipelines {
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
     embed: wgpu::ComputePipeline,
+    /// Fused decode kernels (`decode.wgsl`), for f32 and packed-f16 projection weights.
+    norm_qkv_rope: wgpu::ComputePipeline,
+    norm_qkv_rope_f16: wgpu::ComputePipeline,
+    norm_swiglu: wgpu::ComputePipeline,
+    norm_swiglu_f16: wgpu::ComputePipeline,
 }
 
 /// Longest context the attention kernel supports (its score row lives in workgroup memory).
@@ -283,6 +288,25 @@ impl GpuContext {
             label: Some("transformer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transformer.wgsl").into()),
         });
+        let decode_src = include_str!("shaders/decode.wgsl");
+        let decode_f16_src = decode_src
+            .replace(
+                "var<storage, read> wp: array<f32>; // FERRUM_WP_BINDING",
+                "var<storage, read> wp: array<u32>; // FERRUM_WP_BINDING",
+            )
+            .replace(
+                "fn load_w2(i: u32) -> vec2<f32> { return vec2<f32>(wp[i], wp[i + 1u]); } // FERRUM_LOAD_W2",
+                "fn load_w2(i: u32) -> vec2<f32> { return unpack2x16float(wp[i >> 1u]); }",
+            );
+        debug_assert!(decode_f16_src.contains("array<u32>") && decode_f16_src.contains("unpack2x16float"));
+        let decode = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("decode"),
+            source: wgpu::ShaderSource::Wgsl(decode_src.into()),
+        });
+        let decode_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("decode_f16"),
+            source: wgpu::ShaderSource::Wgsl(decode_f16_src.into()),
+        });
         let kernels = Pipelines {
             gemv: pipeline(&tf, "gemv"),
             gemv_f16: pipeline(&tf, "gemv_f16"),
@@ -292,6 +316,10 @@ impl GpuContext {
             silu_mul: pipeline(&tf, "silu_mul"),
             add_assign: pipeline(&tf, "add_assign"),
             embed: pipeline(&tf, "embed"),
+            norm_qkv_rope: pipeline(&decode, "norm_qkv_rope"),
+            norm_qkv_rope_f16: pipeline(&decode_f16, "norm_qkv_rope"),
+            norm_swiglu: pipeline(&decode, "norm_swiglu"),
+            norm_swiglu_f16: pipeline(&decode_f16, "norm_swiglu"),
         };
         Ok(Self {
             device,
@@ -689,6 +717,14 @@ pub enum Kernel {
     AddAssign,
     /// Embedding gather.
     Embed,
+    /// Fused decode: RMSNorm, Q/K/V projections, RoPE, K/V into the cache.
+    NormQkvRope,
+    /// [`Kernel::NormQkvRope`] with f16 projection weights.
+    NormQkvRopeF16,
+    /// Fused decode: RMSNorm, gate and up projections, SwiGLU.
+    NormSwiglu,
+    /// [`Kernel::NormSwiglu`] with f16 projection weights.
+    NormSwigluF16,
 }
 
 /// Every kernel takes a 16-word uniform block (kernels using fewer words ignore the rest).
@@ -717,6 +753,10 @@ impl GpuContext {
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
             Kernel::Embed => &k.embed,
+            Kernel::NormQkvRope => &k.norm_qkv_rope,
+            Kernel::NormQkvRopeF16 => &k.norm_qkv_rope_f16,
+            Kernel::NormSwiglu => &k.norm_swiglu,
+            Kernel::NormSwigluF16 => &k.norm_swiglu_f16,
         }
     }
 
@@ -779,6 +819,38 @@ fn checked_groups(
 }
 
 /// The transformer kernels, available on every [`KernelSink`].
+/// Shapes and offsets for [`Kernels::norm_qkv_rope`]. Offsets are element offsets: norm
+/// weights and RoPE tables into the f32 weight buffer, projections into the projection
+/// buffer (counted in halves for f16), cache rows into the caches.
+#[derive(Clone, Copy, Debug)]
+pub struct NormQkvRope {
+    pub d: usize,
+    pub q_dim: usize,
+    pub kv_dim: usize,
+    pub d_head: usize,
+    pub norm_off: usize,
+    pub wq_off: usize,
+    pub wk_off: usize,
+    pub wv_off: usize,
+    pub eps: f32,
+    pub k_row_off: usize,
+    pub v_row_off: usize,
+    pub cos_off: usize,
+    pub sin_off: usize,
+    pub pos: usize,
+}
+
+/// Shapes and offsets for [`Kernels::norm_swiglu`] (offsets as in [`NormQkvRope`]).
+#[derive(Clone, Copy, Debug)]
+pub struct NormSwiglu {
+    pub d: usize,
+    pub ffn: usize,
+    pub norm_off: usize,
+    pub w_gate_off: usize,
+    pub w_up_off: usize,
+    pub eps: f32,
+}
+
 pub trait Kernels: KernelSink {
     /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
     /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
@@ -946,6 +1018,92 @@ pub trait Kernels: KernelSink {
 }
 
 impl<T: KernelSink + ?Sized> Kernels for T {}
+
+/// The fused decode kernels read projection columns in pairs, so every offset and width
+/// they touch must be even.
+fn check_even(what: &str, values: &[usize]) -> Result<(), GpuError> {
+    match values.iter().find(|v| *v % 2 != 0) {
+        None => Ok(()),
+        Some(v) => {
+            Err(GpuError::TooLarge(format!("{what}: fused decode kernel needs even sizes and offsets, got {v}")))
+        }
+    }
+}
+
+/// Fused single-token kernels for the decode step (`decode.wgsl`).
+pub trait DecodeKernels: KernelSink {
+    /// For one token `x` (`[d]`): `x̂ = RMSNorm(x) ⊙ γ`, then `q = RoPE(x̂ Wq)` into `q`,
+    /// `RoPE(x̂ Wk)` into the K cache row and `x̂ Wv` into the V cache row, in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_qkv_rope(
+        &mut self,
+        x: &GpuBuffer,
+        weights: &GpuBuffer,
+        proj: &GpuBuffer,
+        proj_f16: bool,
+        q: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        s: &NormQkvRope,
+    ) -> Result<(), GpuError> {
+        check_even(
+            "norm_qkv_rope",
+            &[s.q_dim, s.kv_dim, s.d_head, s.wq_off, s.wk_off, s.wv_off, s.k_row_off, s.v_row_off],
+        )?;
+        let params: KernelParams = [
+            s.d as u32,
+            s.q_dim as u32,
+            s.kv_dim as u32,
+            s.d_head as u32,
+            0,
+            s.norm_off as u32,
+            s.wq_off as u32,
+            s.wk_off as u32,
+            s.wv_off as u32,
+            s.eps.to_bits(),
+            s.k_row_off as u32,
+            s.v_row_off as u32,
+            s.cos_off as u32,
+            s.sin_off as u32,
+            s.pos as u32,
+            0,
+        ];
+        let kernel = if proj_f16 { Kernel::NormQkvRopeF16 } else { Kernel::NormQkvRope };
+        let pairs = (s.q_dim + 2 * s.kv_dim) / 2;
+        let groups = checked_groups(self.context(), kernel, (pairs.div_ceil(16), 1, 1))?;
+        self.emit(kernel, params, &[x, weights, proj, q, k_cache, v_cache], groups);
+        Ok(())
+    }
+
+    /// For one token `x` (`[d]`): `out = silu(x̂ W_gate) ⊙ (x̂ W_up)` with `x̂ = RMSNorm(x) ⊙ γ`,
+    /// in one dispatch.
+    fn norm_swiglu(
+        &mut self,
+        x: &GpuBuffer,
+        weights: &GpuBuffer,
+        proj: &GpuBuffer,
+        proj_f16: bool,
+        out: &GpuBuffer,
+        s: &NormSwiglu,
+    ) -> Result<(), GpuError> {
+        check_even("norm_swiglu", &[s.ffn, s.w_gate_off, s.w_up_off])?;
+        let mut params: KernelParams = [0; 16];
+        params[..6].copy_from_slice(&[
+            s.d as u32,
+            s.ffn as u32,
+            s.norm_off as u32,
+            s.w_gate_off as u32,
+            s.w_up_off as u32,
+            s.eps.to_bits(),
+        ]);
+        let kernel = if proj_f16 { Kernel::NormSwigluF16 } else { Kernel::NormSwiglu };
+        let groups = checked_groups(self.context(), kernel, ((s.ffn / 2).div_ceil(16), 1, 1))?;
+        self.emit(kernel, params, &[x, weights, proj, out], groups);
+        Ok(())
+    }
+}
+
+impl<T: KernelSink + ?Sized> DecodeKernels for T {}
 
 /// Records kernels into one command buffer; [`GpuBatch::submit`] sends them to the queue.
 /// Each dispatch creates its own parameter buffer and bind group (fine for one-off work).
