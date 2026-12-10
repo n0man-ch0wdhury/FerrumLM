@@ -407,9 +407,7 @@ impl SwiGlu {
 
     /// Graph path: `x` is `[..., d_model]`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let gate = x.matmul(&self.w_gate).silu();
-        let up = x.matmul(&self.w_up);
-        gate.mul(&up).matmul(&self.w_down)
+        swiglu(&x.matmul(&self.w_gate), &x.matmul(&self.w_up)).matmul(&self.w_down)
     }
 
     /// Kernel path over `n` rows of `x` (`[n, d_model]`) into `out` (`[n, d_model]`).
@@ -501,6 +499,53 @@ fn scatter_head(dst: &mut [f32], head: &[f32], bi: usize, t: usize, heads: usize
         let row = &mut dst[((bi * t + i) * heads + h) * dh..][..dh];
         row.iter_mut().zip(&head[i * dh..(i + 1) * dh]).for_each(|(d, s)| *d += s);
     }
+}
+
+/// Fused SwiGLU gate: `silu(gate) ⊙ up`, elementwise over equal shapes. The analytical
+/// backward is `d gate = dh ⊙ up ⊙ σ(g)(1 + g(1 − σ(g)))` and `d up = dh ⊙ silu(g)`. It
+/// replaces the `silu` and `mul` graph nodes, so the `silu(gate)` intermediate is never
+/// stored and each backward is one streaming pass.
+pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
+    assert_eq!(gate.shape(), up.shape(), "swiglu: gate and up shapes differ");
+    use rayon::prelude::*;
+    const CHUNK: usize = 4096;
+    let out: Vec<f32> = {
+        let (g, u) = (gate.data(), up.data());
+        let mut out = vec![0.0; g.len()];
+        out.par_chunks_mut(CHUNK).zip(g.par_chunks(CHUNK).zip(u.par_chunks(CHUNK))).for_each(|(o, (g, u))| {
+            for ((o, &g), &u) in o.iter_mut().zip(g).zip(u) {
+                *o = kernels::silu(g) * u;
+            }
+        });
+        out
+    };
+    Tensor::from_op(out, &gate.shape(), vec![gate.clone(), up.clone()], "swiglu", |dh, inputs| {
+        let (g, u) = (inputs[0].data(), inputs[1].data());
+        let (want_g, want_u) = (inputs[0].is_requires_grad(), inputs[1].is_requires_grad());
+        let mut dg = if want_g { vec![0.0; g.len()] } else { Vec::new() };
+        let mut du = if want_u { vec![0.0; g.len()] } else { Vec::new() };
+        // One streaming pass per requested gradient.
+        if want_g {
+            dg.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dg)| {
+                let base = c * CHUNK;
+                for (i, d) in dg.iter_mut().enumerate() {
+                    let (x, y, t) = (g[base + i], u[base + i], dh[base + i]);
+                    let s = kernels::sigmoid(x);
+                    // d silu(x)/dx = σ(x) (1 + x (1 − σ(x)))
+                    *d = t * y * s * (1.0 + x * (1.0 - s));
+                }
+            });
+        }
+        if want_u {
+            du.par_chunks_mut(CHUNK).enumerate().for_each(|(c, du)| {
+                let base = c * CHUNK;
+                for (i, d) in du.iter_mut().enumerate() {
+                    *d = dh[base + i] * kernels::silu(g[base + i]);
+                }
+            });
+        }
+        vec![want_g.then_some(dg), want_u.then_some(du)]
+    })
 }
 
 /// Fused causal grouped-query attention with an analytical backward pass.
@@ -1161,6 +1206,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fused_swiglu_matches_unfused_graph_and_gradients() {
+        let g = rand_tensor(&[3, 5, 7], 81);
+        let u = rand_tensor(&[3, 5, 7], 82);
+        let fused = swiglu(&g, &u);
+        let reference = g.silu().mul(&u);
+        let diff = fused.to_vec().iter().zip(reference.to_vec()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(diff < 1e-6, "forward differs by {diff}");
+        // Gradients against the unfused composition, through a non-trivial downstream use.
+        let w = rand_tensor(&[3, 5, 7], 83);
+        fused.mul(&w).sum().backward();
+        let (fg, fu) = (g.grad().unwrap(), u.grad().unwrap());
+        g.zero_grad();
+        u.zero_grad();
+        reference.mul(&w).sum().backward();
+        for (a, b) in fg.iter().zip(g.grad().unwrap()).chain(fu.iter().zip(u.grad().unwrap())) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert_grads(&[rand_tensor(&[2, 9], 84), rand_tensor(&[2, 9], 85)], |t| swiglu(&t[0], &t[1]));
+        // Only inputs that require gradients receive one.
+        let frozen = Tensor::new(u.to_vec(), &u.shape());
+        let g2 = rand_tensor(&[3, 5, 7], 86);
+        swiglu(&g2, &frozen).sum().backward();
+        assert!(g2.grad().is_some() && frozen.grad().is_none());
     }
 
     #[test]
