@@ -1,0 +1,171 @@
+# 04 — Transformer Blocks
+
+Crate: `crates/model` (`ferrum-model`)
+
+FerrumLM implements the modern decoder-only recipe shared by Llama-3 and Qwen-2:
+pre-normalisation with RMSNorm, rotary position embeddings, grouped-query attention, a
+SwiGLU feed-forward network, no biases anywhere, and an untied output projection.
+
+## 1. Hyperparameter presets
+
+```rust
+pub struct ModelConfig {
+    pub vocab_size:  usize,
+    pub d_model:     usize,
+    pub n_layers:    usize,
+    pub n_q_heads:   usize,
+    pub n_kv_heads:  usize,
+    pub ffn_dim:     usize,
+    pub max_seq_len: usize,
+    pub rope_theta:  f32,   // 10000.0
+    pub norm_eps:    f32,   // 1e-5
+}
+```
+
+| Preset                     | Layers | `d_model` | Q heads | KV heads | `d_head` | FFN  | Context | Default vocab | Params     |
+| -------------------------- | ------ | --------- | ------- | -------- | -------- | ---- | ------- | ------------- | ---------- |
+| `ModelConfig::tiny_test()` | 2      | 64        | 4       | 2        | 16       | 128  | 128     | 512           | 139,584    |
+| `ModelConfig::nano_15m()`  | 6      | 384       | 6       | 2        | 64       | 1024 | 512     | 8192          | 15,733,632 |
+| `ModelConfig::small_45m()` | 8      | 512       | 8       | 2        | 64       | 1536 | 1024    | 20480         | 45,097,472 |
+
+`d_head = d_model / n_q_heads`. `ModelConfig::validate()` rejects configurations where
+`d_model % n_q_heads ≠ 0`, `n_q_heads % n_kv_heads ≠ 0`, or `d_head` is odd (RoPE
+rotates pairs).
+
+### Parameter count
+
+```text
+per layer = d·(H_q·d_h)            (wq)
+          + 2·d·(H_kv·d_h)         (wk, wv)
+          + (H_q·d_h)·d            (wo)
+          + 3·d·ffn                (w_gate, w_up, w_down)
+          + 2·d                    (two RMSNorm γ)
+total     = 2·V·d + L·per_layer + d
+```
+
+Nano: `2·8192·384 + 6·1,573,632 + 384 = 15,733,632`.
+
+## 2. RMSNorm
+
+```text
+RMSNorm(x) = x / sqrt(mean(x²) + ε) ⊙ γ,          ε = 1e-5,  γ ∈ ℝ^{d_model} (init 1)
+```
+
+Unlike LayerNorm, RMSNorm does not subtract the mean and has no bias. That saves one
+reduction and has been shown to match LayerNorm's quality. It is a single fused autograd
+op. With `r = (mean(x²)+ε)^{-1/2}` and `ĝ = g ⊙ γ`:
+
+```text
+∂L/∂x = r · ĝ − x · r³ · (Σ ĝ ⊙ x) / d
+∂L/∂γ = Σ_rows g ⊙ x · r
+```
+
+## 3. Rotary Position Embedding (RoPE)
+
+The tables are precomputed once per model, shaped `[max_seq_len, d_head/2]`:
+
+```text
+ω_i  = θ^{−2i/d_head},          θ = 10000.0,   i = 0 .. d_head/2 − 1
+cos[p][i] = cos(p · ω_i)
+sin[p][i] = sin(p · ω_i)
+```
+
+Each consecutive pair `(x_{2i}, x_{2i+1})` of a query/key head vector at position `p` is
+rotated by angle `p·ω_i`:
+
+```text
+⎡x'_{2i}  ⎤   ⎡cos  −sin⎤ ⎡x_{2i}  ⎤
+⎣x'_{2i+1}⎦ = ⎣sin   cos⎦ ⎣x_{2i+1}⎦
+```
+
+Rotations preserve the dot product up to the relative angle, so
+`⟨R_p q, R_s k⟩ = ⟨q, R_{s−p} k⟩`. Attention scores therefore depend only on the
+relative position `s − p`. RoPE is applied to Q and K only, never to V. Its backward pass
+is the inverse rotation (the transpose of an orthogonal matrix):
+
+```text
+g_{2i}   =  g'_{2i}·cos + g'_{2i+1}·sin
+g_{2i+1} = −g'_{2i}·sin + g'_{2i+1}·cos
+```
+
+`start_pos` shifts the table lookup. During decode, a single token at absolute position
+`pos` is rotated with row `pos`.
+
+## 4. Grouped-Query Attention (GQA)
+
+```text
+x: [B, T, d]
+Q = x Wq  → [B, T, H_q,  d_h] → RoPE → transpose → [B, H_q,  T, d_h]
+K = x Wk  → [B, T, H_kv, d_h] → RoPE → transpose → [B, H_kv, T, d_h]
+V = x Wv  → [B, T, H_kv, d_h]        → transpose → [B, H_kv, T, d_h]
+
+K, V ← repeat_interleave(axis=1, n_rep = H_q / H_kv)     → [B, H_q, T, d_h]
+
+S = Q Kᵀ / √d_h + M              M[t, s] = 0 if s ≤ t else −∞   (causal)
+P = softmax(S)                    (last dim)
+O = P V → transpose → [B, T, H_q·d_h] → O Wo → [B, T, d]
+```
+
+Query head `h` reads KV head `h / n_rep` (integer division). For Nano, 6 query heads share
+2 KV heads (`n_rep = 3`). That cuts K/V projection parameters and KV-cache memory by 3×
+compared with MHA, with little loss in quality.
+
+The causal mask uses `−∞`. Because the row max is subtracted before `exp`, masked entries
+become exactly `0`, and the diagonal guarantees every row has at least one finite entry.
+
+### KV-cache integration
+
+Besides the graph-path `forward`, the attention module has a kernel path:
+
+```rust
+fn forward_cached(&self, x: &[f32], n_tokens: usize, start_pos: usize, layer: usize,
+                  rope: &Rope, cache: &mut dyn KvCacheStorage,
+                  scratch: &mut InferenceScratch, out: &mut [f32])
+```
+
+It projects only the **new** tokens, rotates them at positions
+`start_pos .. start_pos+n`, writes their K/V into the cache rows, and attends over cache
+rows `0 ..= start_pos + t` for each new token `t`. `KvCacheStorage` is a trait that
+`ferrum_infer::KvCache` implements, so `model` does not depend on `infer`.
+
+## 5. SwiGLU feed-forward
+
+```text
+SwiGLU(x) = (silu(x W_gate) ⊙ (x W_up)) W_down
+silu(z)   = z · σ(z)
+```
+
+`W_gate, W_up: [d, ffn]` and `W_down: [ffn, d]`. The gated linear unit lets the network
+switch features on and off multiplicatively. The three projections are why the FFN width
+is about `8/3·d` instead of `4·d` at the same parameter budget.
+
+## 6. Block & model
+
+```text
+TransformerBlock(x):
+    h = x + GQA(RMSNorm₁(x))
+    y = h + SwiGLU(RMSNorm₂(h))
+
+FerrumForCausalLM(ids: [B, T]):
+    x      = embedding_lookup(E, ids)             [B, T, d]
+    x      = block_L(… block_1(x))
+    logits = RMSNorm_f(x) W_lm                    [B, T, V]
+```
+
+## 7. Initialisation
+
+* All linear weights and the embedding table: `N(0, 0.02²)` (Box–Muller from a seeded RNG).
+* Residual output projections (`wo`, `w_down`): `N(0, (0.02/√(2L))²)`, as in GPT-2.
+  Each block adds two residual branches, and this scaling keeps the residual stream's
+  variance roughly constant with depth.
+* RMSNorm `γ`: ones.
+
+## 8. Tests
+
+* Shape tests: block output `[B, T, d]`, model logits `[B, T, V]`.
+* RoPE: preserves norms, rotation at position 0 is the identity, and the relative-position
+  property `⟨R_p q, R_s k⟩ = ⟨R_{p+δ} q, R_{s+δ} k⟩`.
+* GQA: `repeat_interleave` head mapping. With `H_kv = H_q` it matches plain MHA.
+* Causality: changing a future token does not change past logits.
+* Backward: every parameter receives a finite, non-zero gradient. RMSNorm and RoPE
+  gradients match finite differences.
