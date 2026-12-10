@@ -1,0 +1,13 @@
+[package]
+name = "ferrum-model"
+description = "Llama-3/Qwen-style decoder-only transformer: RMSNorm, RoPE, GQA, SwiGLU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ferrum-tensor.workspace = true
+rand.workspace = true
+serde.workspace = true
