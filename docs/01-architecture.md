@@ -9,44 +9,52 @@ itself.
 ```text
 ferrum-cli
  ├── tokenizer
- ├── train ──▶ model ──▶ tensor
+ ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
- └── infer ──▶ model ──▶ tensor
+ └── infer ──▶ model ──▶ tensor ──▶ gpu
+       ├────▶ gpu
        └────▶ tokenizer
 ```
 
 | Crate              | Depends on                          | Public surface (abridged)                                                   |
 | ------------------ | ----------------------------------- | --------------------------------------------------------------------------- |
 | `ferrum-tokenizer` | `regex`, `rayon`, `serde_json`      | `ByteLevelBpeTokenizer::{train, encode, decode, save, load}`                |
-| `ferrum-tensor`    | `matrixmultiply`, `rayon`           | `Tensor`, `no_grad()`, ops, `backward()`, `kernels::*`                      |
+| `ferrum-gpu`       | `wgpu`, `pollster`, `bytemuck`      | `GpuContext`, `GpuBuffer`, `Kernels` (`GpuBatch`, `GpuPlan`), `MatmulDims`  |
+| `ferrum-tensor`    | `gpu`, `matrixmultiply`, `rayon`    | `Tensor`, `no_grad()`, ops, `backward()`, `kernels::*`, `device::*`         |
 | `ferrum-model`     | `tensor`, `serde`                   | `ModelConfig`, `RmsNorm`, `Rope`, `GroupedQueryAttention`, `SwiGlu`, `TransformerBlock`, `FerrumForCausalLM`, `KvCacheStorage`, `InferenceScratch` |
 | `ferrum-train`     | `model`, `tokenizer`, `safetensors` | `TextDataset`, `cross_entropy_loss`, `AdamW`, `clip_grad_norm`, `CosineScheduler`, `save_checkpoint`, `load_checkpoint` |
-| `ferrum-infer`     | `model`, `tokenizer`, `rand`        | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
+| `ferrum-infer`     | `model`, `gpu`, `tokenizer`, `rand` | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
 | `ferrum-cli`       | all of the above, `clap`            | `train-tok`, `pretrain`, `chat`, `bench`                                    |
 
 `train` and `infer` also depend on `tokenizer`. `TextDataset` turns raw text into
 token streams, and `generate_stream` takes a prompt string and streams decoded text.
 Neither job can be done without a tokenizer.
 
-## 2. Two execution paths over one set of weights
+**Device rule:** compute runs on the GPU whenever a hardware GPU can be opened, and on
+the CPU only when it cannot (or when `--device cpu` / `FERRUM_DEVICE=cpu` forces it).
+See [`07-gpu-backend.md`](07-gpu-backend.md).
 
-The model has two forward implementations. Both read the same `Tensor` parameters:
+## 2. Three execution paths over one set of weights
 
-| Path            | Entry point                               | Uses autograd | Allocation behaviour                    | Used by                       |
-| --------------- | ----------------------------------------- | ------------- | --------------------------------------- | ----------------------------- |
-| **Graph path**  | `FerrumForCausalLM::forward(ids, B, T)`   | yes           | new `Tensor` per op (graph nodes)       | training, reference logits    |
-| **Kernel path** | `FerrumForCausalLM::forward_cached(...)`  | no            | caller-owned scratch + static KV-cache  | `ferrum-infer` prefill/decode |
+The model has three forward implementations. All of them read the same `Tensor` parameters:
+
+| Path            | Entry point                               | Uses autograd | Runs on                                  | Used by                       |
+| --------------- | ----------------------------------------- | ------------- | ---------------------------------------- | ----------------------------- |
+| **Graph path**  | `FerrumForCausalLM::forward(ids, B, T)`   | yes           | matmuls on GPU (CPU fallback), rest CPU  | training, reference logits    |
+| **GPU runner**  | `ferrum_infer` `GpuRunner::forward`       | no            | GPU: resident weights + KV-cache         | inference when a GPU is usable |
+| **Kernel path** | `FerrumForCausalLM::forward_cached(...)`  | no            | CPU: caller-owned scratch + static cache | inference without a GPU       |
 
 Training needs a graph to differentiate through. Decoding needs none of that: it needs
 predictable latency and a fixed memory footprint. Keeping the paths separate lets each
-be built for its job. The two are checked against each other by a test in
-`ferrum-infer`: prefill followed by decode must reproduce the graph path's logits to
-within `1e-4`.
+be built for its job. Tests in `ferrum-infer` check both inference paths against the
+graph path: prefill followed by decode must reproduce its logits to within `1e-4`.
 
-## 3. Zero-allocation decode principles
+## 3. Zero-allocation decode principles (CPU backend)
 
-The decode loop in `InferenceEngine::generate_stream` does not touch the heap after the
-first token. These rules make that possible:
+On the CPU backend, the decode loop in `InferenceEngine::generate_stream` does not touch
+the heap after the first token. (The GPU backend instead keeps everything resident and
+replays a pre-built dispatch plan. Each token still creates a few small command objects
+on the host; see `07-gpu-backend.md`.) These rules make the CPU guarantee possible:
 
 1. **Static KV-cache.** `KvCache::new` allocates every layer's `k_cache`/`v_cache` once,
    sized `[max_seq_len, n_kv_heads, d_head]`. Appending a token is a `copy_from_slice`
@@ -109,8 +117,10 @@ FerrumLM's RoPE rotates interleaved pairs `(x_{2i}, x_{2i+1})` and HF rotates ha
 
 ## 5. Memory profiles for a 4 GB VRAM budget
 
-The current backend runs on the CPU. These budgets cap the working set so the same
-configurations would fit on an RTX 2050 (4 GB), and they keep host RAM use modest.
+These budgets cap the working set so the configurations fit on an RTX 2050 (4 GB), and
+they keep host RAM use modest when running on the CPU. GPU inference holds the packed
+weights, the KV-cache and a few activation rows in VRAM: for `small`, about 180 MB of
+weights plus 8.4 MB of cache.
 
 ### Parameters and optimizer state (FP32)
 
@@ -159,3 +169,6 @@ GQA (2 KV heads instead of 8) shrinks the cache 4× compared with full multi-hea
   `matrixmultiply`'s `threading` feature parallelises large GEMMs.
 * Autograd state (the `no_grad` flag) is thread-local, so inference threads never record
   graph nodes by accident.
+* The device preference is process-wide. `device::with_device` overrides it for one thread
+  and one scope. The GPU context is shared, and its staging buffers sit behind a `Mutex`,
+  so concurrent host-side matmuls take turns on the device.
