@@ -11,7 +11,7 @@
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
 use std::time::Instant;
 
-use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, Kernels, MatmulDims, MAX_ATTENTION_CONTEXT};
+use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, MAX_ATTENTION_CONTEXT};
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
@@ -206,10 +206,6 @@ impl Sampler {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Engine
-// ---------------------------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------------------------
 // GPU backend
 // ---------------------------------------------------------------------------------------------
 
@@ -233,8 +229,6 @@ struct GpuActivations {
     x: GpuBuffer,
     xn: GpuBuffer,
     q: GpuBuffer,
-    k: GpuBuffer,
-    v: GpuBuffer,
     att: GpuBuffer,
     proj: GpuBuffer,
     gate: GpuBuffer,
@@ -243,15 +237,13 @@ struct GpuActivations {
 
 impl GpuActivations {
     fn new(ctx: &GpuContext, cfg: &ModelConfig, cap: usize) -> Result<Self, GpuError> {
-        let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
+        let (d, q, f) = (cfg.d_model, cfg.q_dim(), cfg.ffn_dim);
         Ok(Self {
             cap,
             ids: ctx.zeros(cap, "ids")?,
             x: ctx.zeros(cap * d, "x")?,
             xn: ctx.zeros(cap * d, "xn")?,
             q: ctx.zeros(cap * q, "q")?,
-            k: ctx.zeros(cap * kv, "k")?,
-            v: ctx.zeros(cap * kv, "v")?,
             att: ctx.zeros(cap * q, "att")?,
             proj: ctx.zeros(cap * d, "proj")?,
             gate: ctx.zeros(cap * f, "gate")?,
@@ -276,6 +268,7 @@ struct GpuRunner {
     v_cache: GpuBuffer,
     logits: GpuBuffer,
     act: GpuActivations,
+    decode_plan: Option<GpuPlan>,
 }
 
 impl GpuRunner {
@@ -323,6 +316,7 @@ impl GpuRunner {
             v_cache: ctx.zeros(cache_len, "v_cache")?,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
+            decode_plan: None,
             ctx,
             embed,
             norm,
@@ -338,45 +332,64 @@ impl GpuRunner {
         (self.k_cache.bytes() + self.v_cache.bytes()) as usize
     }
 
-    /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
-    fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
-        let n = tokens.len();
-        if n > self.act.cap {
-            self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
-        }
+    /// Records one forward pass over `n` tokens at `start_pos` into `sink`. K and V are
+    /// projected straight into their cache rows, so no copies are needed.
+    fn record<S: KernelSink + ?Sized>(&self, sink: &mut S, n: usize, start_pos: usize) -> Result<(), GpuError> {
         let c = &self.cfg;
         let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
         let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
 
-        self.ctx.write_u32(&a.ids, 0, tokens);
-        let mut b = self.ctx.batch();
-        b.embed(&a.ids, (w, self.embed), &a.x, n, d);
+        sink.embed(&a.ids, (w, self.embed), &a.x, n, d);
         for (l, o) in self.layers.iter().enumerate() {
             let cache_off = l * t_max * kvd;
-            b.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps);
-            b.matmul(&mm(n, d, qd), (&a.xn, 0), (w, o.wq), (&a.q, 0))?;
-            b.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wk), (&a.k, 0))?;
-            b.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&a.v, 0))?;
-            b.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos);
-            b.rope((&a.k, 0), w, self.cos, self.sin, n, hkv, dh, start_pos);
-            b.copy((&a.k, 0), (&self.k_cache, cache_off + start_pos * kvd), n * kvd);
-            b.copy((&a.v, 0), (&self.v_cache, cache_off + start_pos * kvd), n * kvd);
-            b.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
-            b.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
-            b.add_assign(&a.x, &a.proj, n * d);
-            b.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps);
-            b.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_gate), (&a.gate, 0))?;
-            b.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_up), (&a.up, 0))?;
-            b.silu_mul(&a.gate, &a.up, n * f);
-            b.matmul(&mm(n, f, d), (&a.gate, 0), (w, o.w_down), (&a.proj, 0))?;
-            b.add_assign(&a.x, &a.proj, n * d);
+            let row_off = cache_off + start_pos * kvd;
+            sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps);
+            sink.matmul(&mm(n, d, qd), (&a.xn, 0), (w, o.wq), (&a.q, 0))?;
+            sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wk), (&self.k_cache, row_off))?;
+            sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&self.v_cache, row_off))?;
+            sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos);
+            sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos);
+            sink.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
+            sink.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
+            sink.add_assign(&a.x, &a.proj, n * d);
+            sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps);
+            sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_gate), (&a.gate, 0))?;
+            sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_up), (&a.up, 0))?;
+            sink.silu_mul(&a.gate, &a.up, n * f);
+            sink.matmul(&mm(n, f, d), (&a.gate, 0), (w, o.w_down), (&a.proj, 0))?;
+            sink.add_assign(&a.x, &a.proj, n * d);
         }
-        b.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps);
-        b.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (w, self.lm_head), (&self.logits, 0))?;
-        b.submit();
-        self.ctx.read(&self.logits, 0, &mut logits_out[..c.vocab_size])
+        sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps);
+        sink.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (w, self.lm_head), (&self.logits, 0))
+    }
+
+    /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
+    /// Single-token decode replays a cached [`GpuPlan`]; prompts are recorded once.
+    fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
+        let n = tokens.len();
+        if n > self.act.cap {
+            self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
+            self.decode_plan = None; // its bind groups reference the old buffers
+        }
+        self.ctx.write_u32(&self.act.ids, 0, tokens);
+        if n == 1 {
+            let plan = match self.decode_plan.take() {
+                Some(mut plan) => {
+                    plan.update(self.ctx, |u| self.record(u, 1, start_pos))?;
+                    plan
+                }
+                None => GpuPlan::build(self.ctx, |b| self.record(b, 1, start_pos))?,
+            };
+            plan.run(self.ctx);
+            self.decode_plan = Some(plan);
+        } else {
+            let mut batch = self.ctx.batch();
+            self.record(&mut batch, n, start_pos)?;
+            batch.submit();
+        }
+        self.ctx.read(&self.logits, 0, &mut logits_out[..self.cfg.vocab_size])
     }
 }
 
