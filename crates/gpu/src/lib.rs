@@ -201,7 +201,7 @@ impl GpuContext {
 
     /// Largest storage buffer the device can bind, in bytes.
     pub fn max_buffer_bytes(&self) -> u64 {
-        (self.limits.max_storage_buffer_binding_size as u64).min(self.limits.max_buffer_size)
+        self.limits.max_storage_buffer_binding_size.min(self.limits.max_buffer_size)
     }
 
     fn check_len(&self, what: &str, floats: usize) -> Result<(), GpuError> {
