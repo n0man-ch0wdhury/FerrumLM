@@ -183,10 +183,19 @@ pub fn gemm(m, k, n, a: &[f32], a_trans: bool, b: &[f32], b_trans: bool,
             c: &mut [f32], accumulate: bool);
 pub fn silu(x: f32) -> f32;
 pub fn softmax_inplace(row: &mut [f32]);
+pub fn batched_gemm(batch, m, k, n, a, a_trans, b, b_trans, c, accumulate);
+pub fn gemm_cpu(...);   // always the CPU implementation
 ```
 
-`gemm` sends `m == 1` (a single row, the decode case) to an in-place GEMV loop, because
-`matrixmultiply` allocates packing buffers on every call. Larger products use SGEMM.
+`gemm` and `batched_gemm` run on the **current device** (`ferrum_tensor::device`). When a
+hardware GPU is open they dispatch the WGSL SGEMM, with one dispatch covering every batch
+element. They fall back to the CPU only if no GPU can be used or the GPU rejects the
+operation (see `07-gpu-backend.md`). `device::with_device(Device::Cpu, …)` pins a thread
+to the CPU for a scope.
+
+On the CPU, `gemm` sends `m == 1` (a single row, the decode case) to an in-place GEMV
+loop, because `matrixmultiply` allocates packing buffers on every call. Larger products
+use SGEMM.
 
 ## 6. Verification: finite differences
 
