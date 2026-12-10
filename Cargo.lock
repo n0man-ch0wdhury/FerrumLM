@@ -360,6 +360,7 @@ dependencies = [
 name = "ferrum-infer"
 version = "0.1.0"
 dependencies = [
+ "ferrum-gpu",
  "ferrum-model",
  "ferrum-tensor",
  "ferrum-tokenizer",

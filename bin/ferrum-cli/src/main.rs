@@ -265,14 +265,14 @@ fn bench(a: BenchArgs) -> Result<()> {
     let t1 = Instant::now();
     for _ in 0..a.gen_tokens {
         let next = engine.sample_current();
-        let pos = engine.cache().pos();
+        let pos = engine.pos();
         engine.decode_step_into(next, pos);
     }
     let decode_s = t1.elapsed().as_secs_f64();
 
-    let cache = engine.cache();
     println!("preset            : {} ({:.2}M params, vocab {})", a.preset, params as f64 / 1e6, cfg.vocab_size);
-    println!("threads           : {}", available_threads());
+    println!("device            : {}", engine.device_description());
+    println!("cpu threads       : {}", available_threads());
     println!(
         "prefill           : {:.2} ms for {} tokens ({:.0} tok/s)",
         prefill_ms,
@@ -289,13 +289,13 @@ fn bench(a: BenchArgs) -> Result<()> {
     }
     println!(
         "kv-cache          : {:.2} MB allocated (2 x {} layers x {} kv-heads x {} d_head x {} ctx x 4 B)",
-        cache.memory_bytes() as f64 / 1e6,
+        engine.kv_cache_bytes() as f64 / 1e6,
         cfg.n_layers,
         cfg.n_kv_heads,
         cfg.d_head(),
         cfg.max_seq_len
     );
-    println!("kv-cache in use   : {:.2} MB ({} positions)", cache.used_bytes() as f64 / 1e6, cache.pos());
+    println!("kv-cache in use   : {:.2} MB ({} positions)", engine.kv_used_bytes() as f64 / 1e6, engine.pos());
     Ok(())
 }
 

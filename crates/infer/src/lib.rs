@@ -3,14 +3,16 @@
 //! KV-cached inference for `FerrumForCausalLM`:
 //! * [`KvCache`]: static per-layer K/V buffers `[max_seq_len, n_kv_heads, d_head]`.
 //! * [`Sampler`]: temperature → top-k → top-p → multinomial, allocation-free per call.
-//! * [`InferenceEngine`]: prefill / decode split over the model's kernel path.
+//! * [`InferenceEngine`]: prefill / decode split, on the GPU when one can be used
+//!   (device-resident weights and KV-cache) and on the CPU otherwise.
 //!
 //! See `docs/06-inference-kv-cache.md`.
 
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
 use std::time::Instant;
 
-use ferrum_tensor::device::{with_device, Device};
+use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, MatmulDims, MAX_ATTENTION_CONTEXT};
+use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -207,39 +209,247 @@ impl Sampler {
 // Engine
 // ---------------------------------------------------------------------------------------------
 
-/// Owns the model, a static KV-cache, scratch buffers and a logits buffer.
+// ---------------------------------------------------------------------------------------------
+// GPU backend
+// ---------------------------------------------------------------------------------------------
+
+/// Element offsets of one layer's weights inside the packed GPU weight buffer.
+struct LayerOffsets {
+    attn_norm: usize,
+    wq: usize,
+    wk: usize,
+    wv: usize,
+    wo: usize,
+    ffn_norm: usize,
+    w_gate: usize,
+    w_up: usize,
+    w_down: usize,
+}
+
+/// Device-resident activations sized for `cap` tokens per forward call.
+struct GpuActivations {
+    cap: usize,
+    ids: GpuBuffer,
+    x: GpuBuffer,
+    xn: GpuBuffer,
+    q: GpuBuffer,
+    k: GpuBuffer,
+    v: GpuBuffer,
+    att: GpuBuffer,
+    proj: GpuBuffer,
+    gate: GpuBuffer,
+    up: GpuBuffer,
+}
+
+impl GpuActivations {
+    fn new(ctx: &GpuContext, cfg: &ModelConfig, cap: usize) -> Result<Self, GpuError> {
+        let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
+        Ok(Self {
+            cap,
+            ids: ctx.zeros(cap, "ids")?,
+            x: ctx.zeros(cap * d, "x")?,
+            xn: ctx.zeros(cap * d, "xn")?,
+            q: ctx.zeros(cap * q, "q")?,
+            k: ctx.zeros(cap * kv, "k")?,
+            v: ctx.zeros(cap * kv, "v")?,
+            att: ctx.zeros(cap * q, "att")?,
+            proj: ctx.zeros(cap * d, "proj")?,
+            gate: ctx.zeros(cap * f, "gate")?,
+            up: ctx.zeros(cap * f, "up")?,
+        })
+    }
+}
+
+/// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
+/// stay in device memory; only token ids go up and the last position's logits come back.
+struct GpuRunner {
+    ctx: &'static GpuContext,
+    cfg: ModelConfig,
+    weights: GpuBuffer,
+    embed: usize,
+    norm: usize,
+    lm_head: usize,
+    cos: usize,
+    sin: usize,
+    layers: Vec<LayerOffsets>,
+    k_cache: GpuBuffer,
+    v_cache: GpuBuffer,
+    logits: GpuBuffer,
+    act: GpuActivations,
+}
+
+impl GpuRunner {
+    /// Packs every weight (and the RoPE tables) into one buffer and allocates the cache.
+    /// The upload is a snapshot: later changes to the host model are not seen.
+    fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM) -> Result<Self, GpuError> {
+        let cfg = model.config.clone();
+        if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
+            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)));
+        }
+        let mut packed: Vec<f32> = Vec::with_capacity(cfg.num_parameters() + cfg.max_seq_len * cfg.d_head());
+        let mut push = |t: &ferrum_tensor::Tensor| {
+            let off = packed.len();
+            packed.extend_from_slice(&t.data());
+            off
+        };
+        let embed = push(&model.embed_tokens);
+        let layers = model
+            .layers
+            .iter()
+            .map(|l| LayerOffsets {
+                attn_norm: push(&l.attn_norm.weight),
+                wq: push(&l.attn.wq),
+                wk: push(&l.attn.wk),
+                wv: push(&l.attn.wv),
+                wo: push(&l.attn.wo),
+                ffn_norm: push(&l.ffn_norm.weight),
+                w_gate: push(&l.ffn.w_gate),
+                w_up: push(&l.ffn.w_up),
+                w_down: push(&l.ffn.w_down),
+            })
+            .collect();
+        let norm = push(&model.norm.weight);
+        let lm_head = push(&model.lm_head);
+        let (cos_table, sin_table) = model.rope.tables();
+        let cos = packed.len();
+        packed.extend_from_slice(cos_table);
+        let sin = packed.len();
+        packed.extend_from_slice(sin_table);
+
+        let cache_len = cfg.n_layers * cfg.max_seq_len * cfg.kv_dim();
+        Ok(Self {
+            weights: ctx.upload(&packed, "weights")?,
+            k_cache: ctx.zeros(cache_len, "k_cache")?,
+            v_cache: ctx.zeros(cache_len, "v_cache")?,
+            logits: ctx.zeros(cfg.vocab_size, "logits")?,
+            act: GpuActivations::new(ctx, &cfg, 1)?,
+            ctx,
+            embed,
+            norm,
+            lm_head,
+            cos,
+            sin,
+            layers,
+            cfg,
+        })
+    }
+
+    fn kv_cache_bytes(&self) -> usize {
+        (self.k_cache.bytes() + self.v_cache.bytes()) as usize
+    }
+
+    /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
+    fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
+        let n = tokens.len();
+        if n > self.act.cap {
+            self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
+        }
+        let c = &self.cfg;
+        let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
+        let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
+        let (w, a) = (&self.weights, &self.act);
+        let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
+
+        self.ctx.write_u32(&a.ids, 0, tokens);
+        let mut b = self.ctx.batch();
+        b.embed(&a.ids, (w, self.embed), &a.x, n, d);
+        for (l, o) in self.layers.iter().enumerate() {
+            let cache_off = l * t_max * kvd;
+            b.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps);
+            b.matmul(&mm(n, d, qd), (&a.xn, 0), (w, o.wq), (&a.q, 0))?;
+            b.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wk), (&a.k, 0))?;
+            b.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&a.v, 0))?;
+            b.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos);
+            b.rope((&a.k, 0), w, self.cos, self.sin, n, hkv, dh, start_pos);
+            b.copy((&a.k, 0), (&self.k_cache, cache_off + start_pos * kvd), n * kvd);
+            b.copy((&a.v, 0), (&self.v_cache, cache_off + start_pos * kvd), n * kvd);
+            b.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
+            b.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
+            b.add_assign(&a.x, &a.proj, n * d);
+            b.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps);
+            b.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_gate), (&a.gate, 0))?;
+            b.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_up), (&a.up, 0))?;
+            b.silu_mul(&a.gate, &a.up, n * f);
+            b.matmul(&mm(n, f, d), (&a.gate, 0), (w, o.w_down), (&a.proj, 0))?;
+            b.add_assign(&a.x, &a.proj, n * d);
+        }
+        b.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps);
+        b.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (w, self.lm_head), (&self.logits, 0))?;
+        b.submit();
+        self.ctx.read(&self.logits, 0, &mut logits_out[..c.vocab_size])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------------------------
+
+/// Where the engine's forward passes run.
+enum Backend {
+    /// Slice kernels with a host KV-cache (allocation-free decode).
+    Cpu { cache: KvCache, scratch: Box<InferenceScratch> },
+    /// Device-resident weights, activations and KV-cache.
+    Gpu(Box<GpuRunner>),
+}
+
+/// Owns the model, the backend state (KV-cache and buffers), a logits buffer and a sampler.
 pub struct InferenceEngine {
     model: FerrumForCausalLM,
     tokenizer: ByteLevelBpeTokenizer,
     sampler: Sampler,
-    cache: KvCache,
-    scratch: InferenceScratch,
+    backend: Backend,
     logits: Vec<f32>,
+    pos: usize,
 }
 
 impl InferenceEngine {
-    /// Allocates the cache (`max_seq_len` positions), single-token scratch and logits buffer.
-    pub fn new(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler) -> Self {
+    /// Builds an engine on the current default device: the GPU when one can be used,
+    /// otherwise the CPU.
+    pub fn new(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, sampler: Sampler) -> Self {
+        Self::on_device(model, tokenizer, sampler, device::current())
+    }
+
+    /// Builds an engine on `device`. A GPU request falls back to the CPU (with a warning)
+    /// only if no GPU can be used or the model does not fit on it.
+    pub fn on_device(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler, device: Device) -> Self {
         let cfg = model.config.clone();
         sampler.reserve(cfg.vocab_size);
-        Self {
-            cache: KvCache::new(&cfg),
-            scratch: InferenceScratch::new(&cfg, 1),
-            logits: vec![0.0; cfg.vocab_size],
-            model,
-            tokenizer,
-            sampler,
+        let gpu = match (device, device::gpu()) {
+            (Device::Gpu, Some(ctx)) => match GpuRunner::new(ctx, &model) {
+                Ok(r) => Some(Box::new(r)),
+                Err(e) => {
+                    eprintln!("ferrum: {e}; running inference on the CPU");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let backend = match gpu {
+            Some(r) => Backend::Gpu(r),
+            None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
+        };
+        Self { logits: vec![0.0; cfg.vocab_size], model, tokenizer, sampler, backend, pos: 0 }
+    }
+
+    /// The device the forward passes actually run on.
+    pub fn device(&self) -> Device {
+        match self.backend {
+            Backend::Cpu { .. } => Device::Cpu,
+            Backend::Gpu(_) => Device::Gpu,
+        }
+    }
+
+    /// Human-readable description of the backend.
+    pub fn device_description(&self) -> String {
+        match &self.backend {
+            Backend::Cpu { .. } => "CPU".to_string(),
+            Backend::Gpu(r) => format!("GPU: {}", r.ctx.description()),
         }
     }
 
     /// The wrapped model.
     pub fn model(&self) -> &FerrumForCausalLM {
         &self.model
-    }
-
-    /// The KV-cache.
-    pub fn cache(&self) -> &KvCache {
-        &self.cache
     }
 
     /// The tokenizer.
@@ -252,6 +462,51 @@ impl InferenceEngine {
         &mut self.sampler
     }
 
+    /// Number of cached positions (the next decode position).
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Context window (KV-cache capacity in positions).
+    pub fn max_seq_len(&self) -> usize {
+        self.model.config.max_seq_len
+    }
+
+    /// Bytes allocated for the KV-cache: `2 · L · H_kv · d_head · T_max · 4`.
+    pub fn kv_cache_bytes(&self) -> usize {
+        match &self.backend {
+            Backend::Cpu { cache, .. } => cache.memory_bytes(),
+            Backend::Gpu(r) => r.kv_cache_bytes(),
+        }
+    }
+
+    /// Bytes of the KV-cache holding valid positions.
+    pub fn kv_used_bytes(&self) -> usize {
+        let c = &self.model.config;
+        2 * c.n_layers * self.pos * c.kv_dim() * std::mem::size_of::<f32>()
+    }
+
+    /// Runs `tokens` at `start_pos` on the active backend into `self.logits`.
+    fn run(&mut self, tokens: &[u32], start_pos: usize) {
+        let (model, logits) = (&self.model, &mut self.logits);
+        match &mut self.backend {
+            Backend::Cpu { cache, scratch } => {
+                if start_pos == 0 {
+                    cache.reset();
+                }
+                // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
+                with_device(Device::Cpu, || model.forward_cached(tokens, start_pos, cache, scratch, logits));
+                cache.advance(tokens.len());
+            }
+            Backend::Gpu(runner) => {
+                if let Err(e) = runner.forward(tokens, start_pos, logits) {
+                    panic!("GPU forward pass failed: {e}");
+                }
+            }
+        }
+        self.pos = start_pos + tokens.len();
+    }
+
     /// Resets the cache and runs the whole prompt in one batched pass, filling cache rows
     /// `0..P`. Returns the logits of the last prompt position.
     pub fn prefill(&mut self, prompt_tokens: &[u32]) -> Vec<f32> {
@@ -262,16 +517,12 @@ impl InferenceEngine {
     pub fn prefill_into(&mut self, prompt_tokens: &[u32]) -> &[f32] {
         assert!(!prompt_tokens.is_empty(), "prefill needs at least one token");
         assert!(
-            prompt_tokens.len() <= self.cache.max_seq_len(),
+            prompt_tokens.len() <= self.max_seq_len(),
             "prompt of {} tokens exceeds context {}",
             prompt_tokens.len(),
-            self.cache.max_seq_len()
+            self.max_seq_len()
         );
-        self.cache.reset();
-        let (model, cache, scratch, logits) = (&self.model, &mut self.cache, &mut self.scratch, &mut self.logits);
-        // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
-        with_device(Device::Cpu, || model.forward_cached(prompt_tokens, 0, cache, scratch, logits));
-        self.cache.advance(prompt_tokens.len());
+        self.run(prompt_tokens, 0);
         &self.logits
     }
 
@@ -281,13 +532,12 @@ impl InferenceEngine {
         self.decode_step_into(token, pos).to_vec()
     }
 
-    /// Zero-allocation decode step: returns a borrow of the engine's logits buffer.
+    /// Decode step returning a borrow of the engine's logits buffer. On the CPU backend this
+    /// performs no heap allocation.
     pub fn decode_step_into(&mut self, token: u32, pos: usize) -> &[f32] {
-        assert_eq!(pos, self.cache.pos(), "decode_step position must equal the cache position");
-        assert!(pos < self.cache.max_seq_len(), "context window ({}) is full", self.cache.max_seq_len());
-        let (model, cache, scratch, logits) = (&self.model, &mut self.cache, &mut self.scratch, &mut self.logits);
-        with_device(Device::Cpu, || model.forward_cached(&[token], pos, cache, scratch, logits));
-        self.cache.advance(1);
+        assert_eq!(pos, self.pos, "decode_step position must equal the cache position");
+        assert!(pos < self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
+        self.run(&[token], pos);
         &self.logits
     }
 
@@ -299,11 +549,11 @@ impl InferenceEngine {
     /// Encodes `prompt` (with `<BOS>`), prefills, then samples up to `max_tokens` tokens,
     /// streaming decoded text to `callback`. Stops on `<EOS>`, `max_tokens` or a full context.
     ///
-    /// After prefill the loop performs no heap allocation: logits, cache, scratch, sampler
-    /// buffers and the UTF-8 pending buffer are all sized up front.
+    /// On the CPU backend the loop performs no heap allocation after prefill: logits, cache,
+    /// scratch, sampler buffers and the UTF-8 pending buffer are all sized up front.
     pub fn generate_stream(&mut self, prompt: &str, max_tokens: usize, mut callback: impl FnMut(&str)) -> GenerationStats {
         let mut tokens = self.tokenizer.encode(prompt, true, false);
-        let max_prompt = self.cache.max_seq_len().saturating_sub(1).max(1);
+        let max_prompt = self.max_seq_len().saturating_sub(1).max(1);
         if tokens.len() > max_prompt {
             tokens.drain(..tokens.len() - max_prompt); // keep the most recent context
         }
@@ -325,10 +575,10 @@ impl InferenceEngine {
             }
             generated += 1;
             stream.push(self.tokenizer.token_bytes(next), &mut callback);
-            if generated == max_tokens || self.cache.remaining() == 0 {
+            if generated == max_tokens || self.pos >= self.max_seq_len() {
                 break;
             }
-            let pos = self.cache.pos();
+            let pos = self.pos;
             self.decode_step_into(next, pos);
         }
         stream.finish(&mut callback);
@@ -478,18 +728,19 @@ mod tests {
     fn decode_loop_performs_zero_heap_allocations() {
         let cfg = ModelConfig::tiny_test();
         let model = FerrumForCausalLM::new(cfg, 8).unwrap();
-        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::new(0.9, 20, 0.9, 1));
+        let mut engine =
+            InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::new(0.9, 20, 0.9, 1), Device::Cpu);
         engine.prefill_into(&[1, 2, 3, 4, 5]);
         ALLOCS.with(|n| n.set(0));
         ARMED.with(|a| a.set(true));
         for _ in 0..50 {
             let next = engine.sample_current();
-            let pos = engine.cache().pos();
+            let pos = engine.pos();
             engine.decode_step_into(next, pos);
         }
         ARMED.with(|a| a.set(false));
         assert_eq!(ALLOCS.with(Cell::get), 0, "decode loop allocated on the heap");
-        assert_eq!(engine.cache().pos(), 55);
+        assert_eq!(engine.pos(), 55);
     }
 
     #[test]
@@ -561,36 +812,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prefill_and_decode_match_uncached_forward() {
+    /// Prefill + decode on `device` must reproduce the uncached CPU graph-path logits.
+    fn check_cached_matches_uncached(device: Device) {
         let cfg = ModelConfig::tiny_test();
         let model = FerrumForCausalLM::new(cfg.clone(), 2024).unwrap();
         let ids: Vec<u32> = (0..20).map(|i| ((i * 97 + 13) % cfg.vocab_size) as u32).collect();
-        let reference = {
+        let reference = with_device(Device::Cpu, || {
             let _g = ferrum_tensor::no_grad();
             model.forward(&ids, 1, ids.len()).to_vec()
-        };
+        });
         let row = |p: usize| &reference[p * cfg.vocab_size..(p + 1) * cfg.vocab_size];
         let assert_close = |got: &[f32], p: usize| {
             let max_err = got.iter().zip(row(p)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
+            assert!(max_err < 1e-4, "{device:?} position {p}: max |Δ| = {max_err}");
         };
 
-        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), device);
+        if engine.device() != device {
+            eprintln!("skipping {device:?} engine check: {}", device::describe());
+            return;
+        }
         let prompt_len = 7;
         let logits = engine.prefill(&ids[..prompt_len]);
         assert_close(&logits, prompt_len - 1);
-        assert_eq!(engine.cache().pos(), prompt_len);
+        assert_eq!(engine.pos(), prompt_len);
         for (pos, &tok) in ids.iter().enumerate().skip(prompt_len) {
             let logits = engine.decode_step(tok, pos);
             assert_close(&logits, pos);
         }
-        assert_eq!(engine.cache().pos(), ids.len());
+        assert_eq!(engine.pos(), ids.len());
 
         // A second prefill resets the cache and reproduces the same logits.
         let again = engine.prefill(&ids[..prompt_len]);
         assert_close(&again, prompt_len - 1);
-        assert_eq!(engine.cache().pos(), prompt_len);
+        assert_eq!(engine.pos(), prompt_len);
+        assert_eq!(engine.kv_cache_bytes(), cfg.kv_cache_bytes());
+    }
+
+    #[test]
+    fn prefill_and_decode_match_uncached_forward_on_cpu() {
+        check_cached_matches_uncached(Device::Cpu);
+    }
+
+    #[test]
+    fn prefill_and_decode_match_uncached_forward_on_gpu() {
+        check_cached_matches_uncached(Device::Gpu);
     }
 
     #[test]
@@ -651,7 +917,7 @@ mod tests {
             if ids.len() == 30 {
                 break;
             }
-            let pos = engine.cache().pos();
+            let pos = engine.pos();
             logits = engine.decode_step(next, pos);
         }
         assert_eq!(stats.generated_tokens, ids.len());
@@ -666,7 +932,7 @@ mod tests {
         let long_prompt = "the cat sat on the mat ".repeat(40);
         let stats = engine.generate_stream(&long_prompt, 1000, |_| {});
         assert!(stats.prompt_tokens <= 63);
-        assert!(engine.cache().pos() <= 64);
+        assert!(engine.pos() <= 64);
     }
 
     #[test]

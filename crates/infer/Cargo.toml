@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ferrum-gpu.workspace = true
 ferrum-model.workspace = true
 ferrum-tensor.workspace = true
 ferrum-tokenizer.workspace = true
