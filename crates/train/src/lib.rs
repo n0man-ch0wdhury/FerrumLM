@@ -442,7 +442,7 @@ fn deserialize_f32(bytes: &[u8], expected: &[(String, Vec<usize>)]) -> Result<Ve
                 bail!("tensor {name} has dtype {:?}, expected F32", view.dtype());
             }
             ensure!(view.shape() == shape.as_slice(), "tensor {name}: shape {:?} != {:?}", view.shape(), shape);
-            Ok(view.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            Ok(view.data().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
         })
         .collect()
 }
