@@ -56,16 +56,20 @@ depends on the path:
   where it really runs. A CPU request never opens the GPU.
 * **Inference forward passes**: a GPU error returned to the engine switches it to the CPU for
   good. It rebuilds the KV-cache from the token history and returns the correct logits for
-  the failing call, with a warning on stderr. Three kinds of error are returned this way:
+  the failing call, with a warning on stderr. Four kinds of error are returned this way:
   * an allocation failing with out-of-memory (for example when a longer prompt grows the
     activation buffers), caught with an error scope,
   * a dispatch or buffer exceeding a device limit,
-  * a failed readback.
+  * a failed readback,
+  * an asynchronous device error (below).
 
-  Errors that wgpu raises asynchronously after a submit, such as a validation error or a
-  lost device, are not returned to the engine. They reach wgpu's default uncaptured-error
-  handler, which panics. Covering those would need an error scope around every submit, or
-  a device-lost callback.
+  Errors that wgpu raises asynchronously, such as a validation error found at submit or a
+  lost device, would by default reach wgpu's uncaptured-error handler, which panics.
+  `GpuContext` installs its own handler and a device-lost callback, which record the first
+  such error. `GpuContext::health()` reports it, and every later operation returns it,
+  including the readback that ends each inference step. The engine therefore falls back on
+  the very step that hit the error, and a context that failed this way stays failed
+  instead of returning results from a broken device.
 
 `ferrum-cli --device gpu` exits with an error if no GPU can be opened at all.
 
@@ -90,12 +94,37 @@ Transposes (`Aᵀ`, `Bᵀ` in the backward pass) and batch layouts are expressed
 element strides, so nothing is materialised. Element-wise ops, softmax, RMSNorm, RoPE and
 the loss stay on the CPU, because their cost is linear in the activations.
 
+The backward pass of a linear layer, `C = A·W`, needs both `dA = G·Wᵀ` and `dW = Aᵀ·G`.
+`kernels::linear_backward` computes both with `GpuContext::linear_backward`: `G` is
+uploaded once and both results come back in one readback, where two `matmul` calls would
+upload `G` twice and wait for the GPU twice.
+
+**Where a training step goes.** Measured on the nano preset at batch 4 × 256 (RTX 2050,
+12-thread CPU), before `linear_backward`:
+
+| Part | Time |
+| --- | --- |
+| GPU matmuls (upload, compute, readback) | ~217 ms, 129 calls, 635 MB over PCIe |
+| matmul compute alone, at the resident SGEMM rate | ~55 ms |
+| causal attention backward (CPU) | ~38 ms |
+| other CPU ops (SwiGLU, residual adds, RMSNorm, RoPE, loss) | ~60 ms |
+| graph teardown, gradient clipping and AdamW | ~70 ms |
+| **step** | **~514 ms** |
+
+The matmuls run at about 300 GFLOP/s effective, against about 1,100 on device-resident
+data. They are bound by moving activations and gradients across PCIe, not by compute,
+and weights are only about a tenth of that traffic. So caching weights on the device, or
+merging the two gradient products (`linear_backward`, about +4% for nano), helps only a
+little. The CPU-side work bounds the rest: even free matmuls would give at most about
+1.6×.
+
 ## 4. Inference path: everything resident
 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:
 
 ```text
-weights (one buffer, packed):  embed | layer 0 … layer L-1 | final norm | lm_head | RoPE cos | RoPE sin
+weights (f32):                 embed | norms of each layer | final norm | RoPE cos | RoPE sin
+projections (f32 or f16):      per layer Wq Wk Wv Wo W_gate W_up W_down | lm_head
 k_cache, v_cache:              [L, T_max, H_kv, d_head]
 activations (cap tokens):      x, xn, q, att, proj, gate, up, ids
 logits:                        [V]
@@ -113,6 +142,17 @@ Per forward pass, only token ids go up (`n × 4` bytes) and one logits row comes
 | `rope` | one invocation per rotated pair, in place |
 | `attention` | one workgroup per (query head, token): scores → max → exp/sum → weighted V, causal over cache rows `0..=pos` |
 | `silu_mul`, `add_assign` | one invocation per element |
+
+**f16 weights.** `InferenceEngine::on_device_with(.., GpuWeights::F16)` (`chat` and
+`bench --gpu-weights f16`, their default) stores the projection buffer as f16 pairs packed
+into `u32` words (`GpuContext::upload_f16`). `gemv_f16` and an f16 variant of the SGEMM
+unpack them with WGSL's `unpack2x16float`. That is core WGSL, so the optional
+`shader-f16` device feature is not needed. All arithmetic stays f32, and embeddings, norms
+and RoPE tables stay f32. The projections take half the memory, and decode reads half the
+weight bytes per token. Logits then differ from the f32 model by the f16 rounding of the
+weights. A test checks that they match a CPU forward pass of the same model with rounded
+projections to `1e-4`. `GpuWeights::F32`, the library default, keeps exact parity with the
+CPU.
 
 The K and V projections write straight into their cache rows (`c_off = layer·T_max·kvd + pos·kvd`),
 and RoPE then rotates the new K rows in place. No copy kernels are needed.
@@ -163,6 +203,12 @@ RTX 2050 (4 GB GDDR6, Vulkan) against a 12-thread CPU:
 | nano  | 7.8 ms  | 626 tok/s | 32 ms | 372 tok/s |
 | small | 14.6 ms | 310 tok/s | 68 ms | 145 tok/s |
 
+With f16 projection weights (`--gpu-weights f16`), decode rises to about 640–670 tok/s
+(nano) and 385–395 tok/s (small), and prefill is unchanged. These models are small enough
+that per-dispatch overhead, not weight bandwidth, bounds decode. The gain therefore grows
+with model size (+7% for nano, +24% for small), and is far from the 2× that halving the
+bytes would give a bandwidth-bound model.
+
 `cargo run --release -p ferrum-gpu --example matmul_bench` reports 0.9–1.3 TFLOP/s for
 device-resident SGEMM (1024³: about 1.07 TFLOP/s).
 
@@ -174,9 +220,12 @@ registers into local memory. In the earlier array version the RTX 2050 reached o
 
 Known limits and next steps:
 
-* **Training round trips.** Each training matmul uploads its operands and reads back the
-  result, because activations and gradients live on the host. Keeping weights resident
-  between the forward and backward passes would remove most of this traffic.
+* **Training round trips.** Activations and gradients live on the host, so each training
+  matmul moves its operands across PCIe (see "Where a training step goes" in section 3).
+  The real fix is device-resident training: every op's forward and backward (attention,
+  RMSNorm, RoPE, SwiGLU, cross-entropy), the autograd tape and AdamW, all as WGSL kernels
+  over device buffers. Only token ids and the loss would cross PCIe. That is a rewrite of
+  the tensor crate's execution model, not an incremental change.
 * **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
   reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
   Vectorised global loads and subgroup operations are the next steps.

@@ -25,6 +25,11 @@ cargo test --workspace --release
 cargo run --release -p ferrum-cli -- train-tok \
     --input corpus.txt --vocab-size 4096 --out tokenizer.json
 
+# 2b. Optional, for large corpora: tokenize once into a memory-mapped token file, then
+#     pass --data corpus.bin to pretrain and eval
+cargo run --release -p ferrum-cli -- tokenize \
+    --input corpus.txt --tokenizer tokenizer.json --out corpus.bin
+
 # 3. Pre-train a model (tiny preset for a quick run; nano/small for real runs)
 cargo run --release -p ferrum-cli -- pretrain \
     --data corpus.txt --tokenizer tokenizer.json --preset tiny \
@@ -33,11 +38,22 @@ cargo run --release -p ferrum-cli -- pretrain \
 #    Add --save-every N to checkpoint during the run, and --resume to continue an
 #    interrupted run from --out-dir. --doc-separator '<|endoftext|>' keeps blank lines
 #    (paragraph breaks) inside documents; the default separator is a blank line.
+#    --grad-accum N trains on N micro-batches per step: an N× larger effective batch with
+#    the memory of one micro-batch.
+#    The last 5% of the corpus is held out (--val-fraction) and the validation loss and
+#    perplexity are printed every --eval-every steps and at the end.
+
+# 3b. Loss and perplexity of a checkpoint on any text file
+cargo run --release -p ferrum-cli -- eval \
+    --checkpoint checkpoints/ --tokenizer tokenizer.json --data heldout.txt --seq-len 64
 
 # 4. Chat / complete a prompt with KV-cached streaming generation
 cargo run --release -p ferrum-cli -- chat \
     --checkpoint checkpoints/ --tokenizer tokenizer.json \
     --prompt "Once upon a time" --max-tokens 100 --temp 0.8 --top-k 40 --top-p 0.95
+
+#    chat and bench keep GPU projection weights in f16 by default (--gpu-weights f32 for
+#    exact parity with the CPU).
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
@@ -48,7 +64,7 @@ Every subcommand takes `--device auto|gpu|cpu`. `FERRUM_DEVICE` sets the same th
 GPU can be opened. `gpu` makes a missing GPU an error. The chosen device is printed at
 start-up. If the GPU fails during inference (for example out of memory on a longer prompt),
 the engine prints a warning and continues on the CPU, rebuilding the KV-cache from the
-tokens seen so far. Building requires Rust 1.87 or newer.
+tokens seen so far. Building requires Rust 1.90 or newer.
 
 ## Architecture summary
 
@@ -121,7 +137,7 @@ through host memory. These figures depend on the machine, so run `bench` to meas
 
 ## Testing
 
-`cargo test --workspace` runs 120 unit tests, including:
+`cargo test --workspace` runs 132 unit tests, including:
 
 * finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE,
   cross-entropy, causal attention), and the fused attention matching the unfused graph,

@@ -210,6 +210,20 @@ impl Sampler {
 // ---------------------------------------------------------------------------------------------
 
 /// Element offsets of one layer's weights inside the packed GPU weight buffer.
+/// Precision of the projection weights the GPU backend keeps in device memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuWeights {
+    /// Exact copies of the model's f32 weights: logits match the CPU to ~1e-5.
+    #[default]
+    F32,
+    /// Projection and output-head weights rounded to f16: half the memory and half the
+    /// weight traffic per token, which bounds decode speed. Arithmetic stays f32, and
+    /// embeddings, norms and RoPE tables stay f32.
+    F16,
+}
+
+/// Element offsets of one layer's weights: norms in the f32 weight buffer, projections in
+/// the projection buffer (f32 or f16).
 struct LayerOffsets {
     attn_norm: usize,
     wq: usize,
@@ -257,7 +271,11 @@ impl GpuActivations {
 struct GpuRunner {
     ctx: &'static GpuContext,
     cfg: ModelConfig,
+    /// Embedding table, norm weights and RoPE tables (always f32).
     weights: GpuBuffer,
+    /// Projection matrices and the output head, in `precision`.
+    proj: GpuBuffer,
+    precision: GpuWeights,
     embed: usize,
     norm: usize,
     lm_head: usize,
@@ -277,35 +295,36 @@ struct GpuRunner {
 impl GpuRunner {
     /// Packs every weight (and the RoPE tables) into one buffer and allocates the cache.
     /// The upload is a snapshot: later changes to the host model are not seen.
-    fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM) -> Result<Self, GpuError> {
+    fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM, precision: GpuWeights) -> Result<Self, GpuError> {
         let cfg = model.config.clone();
         if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
             return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)));
         }
-        let mut packed: Vec<f32> = Vec::with_capacity(cfg.num_parameters() + cfg.max_seq_len * cfg.d_head());
-        let mut push = |t: &ferrum_tensor::Tensor| {
-            let off = packed.len();
-            packed.extend_from_slice(&t.data());
+        let mut packed: Vec<f32> = Vec::new();
+        let mut proj: Vec<f32> = Vec::with_capacity(cfg.num_parameters());
+        let push = |buf: &mut Vec<f32>, t: &ferrum_tensor::Tensor| {
+            let off = buf.len();
+            buf.extend_from_slice(&t.data());
             off
         };
-        let embed = push(&model.embed_tokens);
+        let embed = push(&mut packed, &model.embed_tokens);
         let layers = model
             .layers
             .iter()
             .map(|l| LayerOffsets {
-                attn_norm: push(&l.attn_norm.weight),
-                wq: push(&l.attn.wq),
-                wk: push(&l.attn.wk),
-                wv: push(&l.attn.wv),
-                wo: push(&l.attn.wo),
-                ffn_norm: push(&l.ffn_norm.weight),
-                w_gate: push(&l.ffn.w_gate),
-                w_up: push(&l.ffn.w_up),
-                w_down: push(&l.ffn.w_down),
+                attn_norm: push(&mut packed, &l.attn_norm.weight),
+                wq: push(&mut proj, &l.attn.wq),
+                wk: push(&mut proj, &l.attn.wk),
+                wv: push(&mut proj, &l.attn.wv),
+                wo: push(&mut proj, &l.attn.wo),
+                ffn_norm: push(&mut packed, &l.ffn_norm.weight),
+                w_gate: push(&mut proj, &l.ffn.w_gate),
+                w_up: push(&mut proj, &l.ffn.w_up),
+                w_down: push(&mut proj, &l.ffn.w_down),
             })
             .collect();
-        let norm = push(&model.norm.weight);
-        let lm_head = push(&model.lm_head);
+        let norm = push(&mut packed, &model.norm.weight);
+        let lm_head = push(&mut proj, &model.lm_head);
         let (cos_table, sin_table) = model.rope.tables();
         let cos = packed.len();
         packed.extend_from_slice(cos_table);
@@ -313,8 +332,14 @@ impl GpuRunner {
         packed.extend_from_slice(sin_table);
 
         let cache_len = cfg.n_layers * cfg.max_seq_len * cfg.kv_dim();
+        let proj = match precision {
+            GpuWeights::F32 => ctx.upload(&proj, "projections")?,
+            GpuWeights::F16 => ctx.upload_f16(&proj, "projections_f16")?,
+        };
         Ok(Self {
             weights: ctx.upload(&packed, "weights")?,
+            proj,
+            precision,
             k_cache: ctx.zeros(cache_len, "k_cache")?,
             v_cache: ctx.zeros(cache_len, "v_cache")?,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
@@ -345,29 +370,52 @@ impl GpuRunner {
         let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
+        // `x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
+        let f16 = self.precision == GpuWeights::F16;
+        let project = |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w_off: usize, out: (&GpuBuffer, usize)| {
+            if f16 {
+                sink.matmul_f16(&mm(n, k, m), (x, 0), (&self.proj, w_off), out)
+            } else {
+                sink.matmul(&mm(n, k, m), (x, 0), (&self.proj, w_off), out)
+            }
+        };
 
         sink.embed(&a.ids, (w, self.embed), &a.x, n, d)?;
         for (l, o) in self.layers.iter().enumerate() {
             let cache_off = l * t_max * kvd;
             let row_off = cache_off + start_pos * kvd;
             sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
-            sink.matmul(&mm(n, d, qd), (&a.xn, 0), (w, o.wq), (&a.q, 0))?;
-            sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wk), (&self.k_cache, row_off))?;
-            sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&self.v_cache, row_off))?;
+            project(sink, d, qd, &a.xn, o.wq, (&a.q, 0))?;
+            project(sink, d, kvd, &a.xn, o.wk, (&self.k_cache, row_off))?;
+            project(sink, d, kvd, &a.xn, o.wv, (&self.v_cache, row_off))?;
             sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
             sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
-            sink.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
-            sink.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
+            sink.attention(
+                &a.q,
+                (&self.k_cache, cache_off),
+                (&self.v_cache, cache_off),
+                &a.att,
+                n,
+                start_pos,
+                hq,
+                hkv,
+                dh,
+            )?;
+            project(sink, qd, d, &a.att, o.wo, (&a.proj, 0))?;
             sink.add_assign(&a.x, &a.proj, n * d)?;
             sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
-            sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_gate), (&a.gate, 0))?;
-            sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_up), (&a.up, 0))?;
+            project(sink, d, f, &a.xn, o.w_gate, (&a.gate, 0))?;
+            project(sink, d, f, &a.xn, o.w_up, (&a.up, 0))?;
             sink.silu_mul(&a.gate, &a.up, n * f)?;
-            sink.matmul(&mm(n, f, d), (&a.gate, 0), (w, o.w_down), (&a.proj, 0))?;
+            project(sink, f, d, &a.gate, o.w_down, (&a.proj, 0))?;
             sink.add_assign(&a.x, &a.proj, n * d)?;
         }
         sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
-        sink.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (w, self.lm_head), (&self.logits, 0))
+        if f16 {
+            sink.matmul_f16(&mm(1, d, c.vocab_size), (&a.xn, 0), (&self.proj, self.lm_head), (&self.logits, 0))
+        } else {
+            sink.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (&self.proj, self.lm_head), (&self.logits, 0))
+        }
     }
 
     /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
@@ -438,7 +486,24 @@ impl InferenceEngine {
     /// Builds an engine on `device`. A GPU request falls back to the CPU, with a warning on
     /// stderr, only if no GPU can be used or the model does not fit on it; check
     /// [`Self::device`] for where it actually runs. A CPU request never opens the GPU.
-    pub fn on_device(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler, device: Device) -> Self {
+    pub fn on_device(
+        model: FerrumForCausalLM,
+        tokenizer: ByteLevelBpeTokenizer,
+        sampler: Sampler,
+        device: Device,
+    ) -> Self {
+        Self::on_device_with(model, tokenizer, sampler, device, GpuWeights::F32)
+    }
+
+    /// [`Self::on_device`] with the precision of the GPU backend's projection weights
+    /// (ignored on the CPU, which always uses the model's f32 weights).
+    pub fn on_device_with(
+        model: FerrumForCausalLM,
+        tokenizer: ByteLevelBpeTokenizer,
+        mut sampler: Sampler,
+        device: Device,
+        gpu_weights: GpuWeights,
+    ) -> Self {
         let cfg = model.config.clone();
         sampler.reserve(cfg.vocab_size);
         let gpu = match device {
@@ -449,7 +514,7 @@ impl InferenceEngine {
                     eprintln!("ferrum: GPU requested but unavailable ({reason}); running inference on the CPU");
                     None
                 }
-                Some(ctx) => match GpuRunner::new(ctx, &model) {
+                Some(ctx) => match GpuRunner::new(ctx, &model, gpu_weights) {
                     Ok(r) => Some(Box::new(r)),
                     Err(e) => {
                         eprintln!("ferrum: {e}; running inference on the CPU");
@@ -462,7 +527,8 @@ impl InferenceEngine {
             Some(r) => Backend::Gpu(r),
             None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
         };
-        let longest_token = (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
+        let longest_token =
+            (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
         Self {
             logits: vec![0.0; cfg.vocab_size],
             history: Vec::with_capacity(cfg.max_seq_len),
@@ -487,7 +553,10 @@ impl InferenceEngine {
     pub fn device_description(&self) -> String {
         match &self.backend {
             Backend::Cpu { .. } => "CPU".to_string(),
-            Backend::Gpu(r) => format!("GPU: {}", r.ctx.description()),
+            Backend::Gpu(r) => match r.precision {
+                GpuWeights::F32 => format!("GPU: {}", r.ctx.description()),
+                GpuWeights::F16 => format!("GPU: {}, f16 weights", r.ctx.description()),
+            },
         }
     }
 
@@ -627,7 +696,12 @@ impl InferenceEngine {
     ///
     /// On the CPU backend the loop performs no heap allocation after prefill: logits, cache,
     /// scratch, sampler buffers and the UTF-8 pending buffer are all sized up front.
-    pub fn generate_stream(&mut self, prompt: &str, max_tokens: usize, mut callback: impl FnMut(&str)) -> GenerationStats {
+    pub fn generate_stream(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        mut callback: impl FnMut(&str),
+    ) -> GenerationStats {
         let mut tokens = self.tokenizer.encode(prompt, true, false);
         truncate_prompt(&mut tokens, self.max_seq_len().saturating_sub(1).max(1));
         let mut stream = Utf8Stream::with_capacity(self.longest_token + 4);
@@ -953,7 +1027,8 @@ mod tests {
         if !device::gpu_for_test("the GPU fallback check") {
             return;
         }
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        let mut engine =
+            InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
         assert_eq!(engine.device(), Device::Gpu);
         engine.prefill(&ids[..5]);
         for (pos, &tok) in ids.iter().enumerate().take(8).skip(5) {
@@ -989,7 +1064,8 @@ mod tests {
             let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
         };
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        let mut engine =
+            InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
         assert_eq!(engine.device(), Device::Gpu);
         // Short prompt, a few decode steps (records the decode plan) ...
         check(&engine.prefill(&ids[..3]), 2);
@@ -1003,6 +1079,51 @@ mod tests {
             check(&engine.decode_step(tok, pos), pos);
         }
         assert_eq!(engine.device(), Device::Gpu, "no fallback should have happened");
+    }
+
+    #[test]
+    fn f16_gpu_weights_match_the_cpu_on_rounded_weights() {
+        if !device::gpu_for_test("the f16 GPU weights check") {
+            return;
+        }
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 92).unwrap();
+        // The CPU reference uses the same projection weights, rounded to f16 as the GPU
+        // stores them; embeddings and norms stay f32 on both.
+        let rounded = FerrumForCausalLM::new(cfg.clone(), 92).unwrap();
+        let round = |t: &ferrum_tensor::Tensor| {
+            let v: Vec<f32> = t.to_vec().iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+            t.copy_from_slice(&v);
+        };
+        for l in &rounded.layers {
+            for t in [&l.attn.wq, &l.attn.wk, &l.attn.wv, &l.attn.wo, &l.ffn.w_gate, &l.ffn.w_up, &l.ffn.w_down] {
+                round(t);
+            }
+        }
+        round(&rounded.lm_head);
+        let ids: Vec<u32> = (0..24).map(|i| ((i * 31 + 7) % cfg.vocab_size) as u32).collect();
+        let reference = with_device(Device::Cpu, || {
+            let _g = ferrum_tensor::no_grad();
+            rounded.forward(&ids, 1, ids.len()).to_vec()
+        });
+        let mut engine = InferenceEngine::on_device_with(
+            model,
+            ByteLevelBpeTokenizer::new(),
+            Sampler::greedy(),
+            Device::Gpu,
+            GpuWeights::F16,
+        );
+        assert!(engine.device_description().contains("f16"));
+        let check = |got: &[f32], p: usize| {
+            let want = &reference[p * cfg.vocab_size..(p + 1) * cfg.vocab_size];
+            let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
+        };
+        check(&engine.prefill(&ids[..10]), 9);
+        for (pos, &tok) in ids.iter().enumerate().skip(10) {
+            check(&engine.decode_step(tok, pos), pos);
+        }
+        assert_eq!(engine.device(), Device::Gpu);
     }
 
     #[test]

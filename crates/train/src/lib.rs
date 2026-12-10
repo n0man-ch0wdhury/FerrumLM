@@ -14,12 +14,12 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
-use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use ferrum_tensor::{kernels, Tensor};
-use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
+use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
 // ---------------------------------------------------------------------------------------------
 // Dataset
@@ -27,10 +27,105 @@ use rayon::prelude::*;
 
 /// A contiguous `u32` token stream sampled as random `T + 1` windows.
 pub struct TextDataset {
-    tokens: Vec<u32>,
+    tokens: TokenStore,
     seq_len: usize,
     batch_size: usize,
     rng: StdRng,
+}
+
+/// Where a dataset's tokens live: in memory, or memory-mapped from a token file written by
+/// [`tokenize_file`] (only the pages that batches touch are read, and the OS can evict them).
+enum TokenStore {
+    Owned(Vec<u32>),
+    Mapped { map: memmap2::Mmap, len: usize },
+}
+
+impl TokenStore {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            TokenStore::Owned(v) => v,
+            TokenStore::Mapped { map, len } => {
+                // The map is page-aligned and the header is 16 bytes, so this cast is aligned;
+                // `from_token_file` checked both.
+                &bytemuck::cast_slice::<u8, u32>(&map[TOKEN_FILE_HEADER_BYTES..])[..*len]
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Magic bytes that start a token file.
+pub const TOKEN_FILE_MAGIC: &[u8; 8] = b"FERRTOK1";
+/// Token file header: magic, vocabulary size (`u32` LE), reserved `u32`.
+const TOKEN_FILE_HEADER_BYTES: usize = 16;
+
+/// Whether `path` starts with [`TOKEN_FILE_MAGIC`], i.e. is a token file rather than text.
+pub fn is_token_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 8];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == TOKEN_FILE_MAGIC
+}
+
+/// Tokenizes the text file `input` into the token file `output` (see [`TOKEN_FILE_MAGIC`]),
+/// streaming it in blocks so memory stays bounded whatever the corpus size. Documents are
+/// split on `separator` and wrapped exactly as [`tokenize_documents`] does. The output is
+/// written to a temporary file and renamed into place. Returns the number of tokens.
+pub fn tokenize_file(input: &Path, tokenizer: &ByteLevelBpeTokenizer, separator: &str, output: &Path) -> Result<u64> {
+    tokenize_file_in_blocks(input, tokenizer, separator, output, 64 << 20)
+}
+
+fn tokenize_file_in_blocks(
+    input: &Path,
+    tokenizer: &ByteLevelBpeTokenizer,
+    separator: &str,
+    output: &Path,
+    block_bytes: usize,
+) -> Result<u64> {
+    use std::io::{BufWriter, Read, Write};
+    ensure!(!separator.is_empty(), "document separator must not be empty");
+    ensure!(cfg!(target_endian = "little"), "token files are little-endian; big-endian hosts are not supported");
+    let mut reader = std::fs::File::open(input).with_context(|| format!("opening corpus {}", input.display()))?;
+    let mut tmp_name = output.file_name().context("output path has no file name")?.to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = output.with_file_name(tmp_name);
+    let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let mut out = BufWriter::new(file);
+    out.write_all(TOKEN_FILE_MAGIC)?;
+    out.write_all(&(tokenizer.vocab_size() as u32).to_le_bytes())?;
+    out.write_all(&0u32.to_le_bytes())?;
+
+    let sep = separator.as_bytes();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut block = vec![0u8; block_bytes.max(1)];
+    let mut total = 0u64;
+    let mut emit = |text: &[u8], out: &mut BufWriter<std::fs::File>| -> Result<()> {
+        let text = std::str::from_utf8(text).with_context(|| format!("{} is not valid UTF-8", input.display()))?;
+        let tokens = tokenize_documents(text, tokenizer, separator);
+        out.write_all(bytemuck::cast_slice(&tokens))?;
+        total += tokens.len() as u64;
+        Ok(())
+    };
+    loop {
+        let n = reader.read(&mut block).with_context(|| format!("reading {}", input.display()))?;
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&block[..n]);
+        // Everything before the last separator is complete documents.
+        if let Some(cut) = pending.windows(sep.len()).rposition(|w| w == sep) {
+            emit(&pending[..cut], &mut out)?;
+            pending.drain(..cut + sep.len());
+        }
+    }
+    emit(&pending, &mut out)?;
+    let file = out.into_inner().map_err(|e| e.into_error()).context("flushing token file")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, output).with_context(|| format!("renaming {} to {}", tmp.display(), output.display()))?;
+    Ok(total)
 }
 
 impl TextDataset {
@@ -62,8 +157,47 @@ impl TextDataset {
         Self::from_tokens(tokenize_documents(&text, tokenizer, separator), seq_len, batch_size, seed)
     }
 
+    /// Memory-maps a token file written by [`tokenize_file`]. `vocab_size` must match the
+    /// tokenizer the file was written with; every id is checked against it once.
+    pub fn from_token_file(
+        path: &Path,
+        vocab_size: usize,
+        seq_len: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        ensure!(cfg!(target_endian = "little"), "token files are little-endian; big-endian hosts are not supported");
+        let file = std::fs::File::open(path).with_context(|| format!("opening token file {}", path.display()))?;
+        // SAFETY: the file is opened read-only, and the map is only ever read. As with any
+        // mmap, truncating the file while training reads it is not supported.
+        let map = unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
+        ensure!(
+            map.len() >= TOKEN_FILE_HEADER_BYTES && &map[..8] == TOKEN_FILE_MAGIC,
+            "{} is not a token file (run `ferrum-cli tokenize`)",
+            path.display()
+        );
+        ensure!((map.len() - TOKEN_FILE_HEADER_BYTES).is_multiple_of(4), "{} is truncated", path.display());
+        let file_vocab = u32::from_le_bytes(map[8..12].try_into().expect("4 bytes")) as usize;
+        ensure!(
+            file_vocab == vocab_size,
+            "{} was tokenized with a {file_vocab}-token vocabulary, but the tokenizer has {vocab_size}",
+            path.display()
+        );
+        ensure!((map.as_ptr() as usize).is_multiple_of(4), "token file mapping is not 4-byte aligned");
+        let len = (map.len() - TOKEN_FILE_HEADER_BYTES) / 4;
+        let store = TokenStore::Mapped { map, len };
+        if let Some(bad) = store.as_slice().par_iter().find_any(|&&t| t as usize >= vocab_size) {
+            bail!("{} holds token id {bad}, outside the {vocab_size}-token vocabulary", path.display());
+        }
+        Self::from_store(store, seq_len, batch_size, seed)
+    }
+
     /// Wraps an existing token stream.
     pub fn from_tokens(tokens: Vec<u32>, seq_len: usize, batch_size: usize, seed: u64) -> Result<Self> {
+        Self::from_store(TokenStore::Owned(tokens), seq_len, batch_size, seed)
+    }
+
+    fn from_store(tokens: TokenStore, seq_len: usize, batch_size: usize, seed: u64) -> Result<Self> {
         ensure!(seq_len > 0 && batch_size > 0, "seq_len and batch_size must be positive");
         ensure!(
             tokens.len() > seq_len,
@@ -81,23 +215,100 @@ impl TextDataset {
 
     /// The underlying token stream.
     pub fn tokens(&self) -> &[u32] {
-        &self.tokens
+        self.tokens.as_slice()
     }
 
     /// Next batch: `(inputs, targets)`, each row-major `[batch_size, seq_len]`, where
     /// `targets` is `inputs` shifted left by one token.
     pub fn next_batch(&mut self) -> (Vec<u32>, Vec<u32>) {
         let (b, t) = (self.batch_size, self.seq_len);
-        let max_start = self.tokens.len() - t - 1;
+        let tokens = self.tokens.as_slice();
+        let max_start = tokens.len() - t - 1;
         let mut inputs = Vec::with_capacity(b * t);
         let mut targets = Vec::with_capacity(b * t);
         for _ in 0..b {
             let o = self.rng.gen_range(0..=max_start);
-            inputs.extend_from_slice(&self.tokens[o..o + t]);
-            targets.extend_from_slice(&self.tokens[o + 1..o + t + 1]);
+            inputs.extend_from_slice(&tokens[o..o + t]);
+            targets.extend_from_slice(&tokens[o + 1..o + t + 1]);
         }
         (inputs, targets)
     }
+
+    /// Moves the last `fraction` of the token stream out of the dataset and returns it as a
+    /// held-out validation stream. The cut is moved forward to the next `<BOS>`, so no
+    /// document is shared between the two sets (unless the tail has no document start).
+    pub fn split_validation(&mut self, fraction: f64) -> Result<Vec<u32>> {
+        ensure!(fraction > 0.0 && fraction < 1.0, "validation fraction must be in (0, 1), got {fraction}");
+        let len = self.tokens.len();
+        let mut cut = len - ((len as f64 * fraction).ceil() as usize).min(len);
+        if let Some(i) = self.tokens.as_slice()[cut..].iter().position(|&t| t == BOS_ID) {
+            cut += i;
+        }
+        let need = self.seq_len + 1;
+        ensure!(
+            len - cut >= need && cut >= need,
+            "corpus of {len} tokens is too small to hold out {:.1}% for validation with seq_len {} \
+             (each side needs at least {need} tokens)",
+            fraction * 100.0,
+            self.seq_len
+        );
+        Ok(match &mut self.tokens {
+            TokenStore::Owned(v) => v.split_off(cut),
+            TokenStore::Mapped { map, len } => {
+                let val = bytemuck::cast_slice::<u8, u32>(&map[TOKEN_FILE_HEADER_BYTES..])[cut..*len].to_vec();
+                *len = cut;
+                val
+            }
+        })
+    }
+}
+
+/// Mean next-token loss of a model on held-out tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvalStats {
+    /// Mean cross-entropy in nats per token.
+    pub loss: f32,
+    /// `exp(loss)`.
+    pub perplexity: f32,
+    /// Number of predicted tokens the mean is over.
+    pub tokens: usize,
+}
+
+/// Evaluates `model` on `tokens` without building a graph: the stream is cut into
+/// non-overlapping `seq_len` windows, each predicting its next `seq_len` tokens, run in
+/// batches of `batch_size`. With `max_windows`, that many windows are taken, evenly spaced
+/// over the stream, so a periodic evaluation stays cheap but representative.
+pub fn evaluate(
+    model: &FerrumForCausalLM,
+    tokens: &[u32],
+    seq_len: usize,
+    batch_size: usize,
+    max_windows: Option<usize>,
+) -> Result<EvalStats> {
+    ensure!(seq_len > 0 && batch_size > 0, "seq_len and batch_size must be positive");
+    let available = tokens.len().saturating_sub(1) / seq_len;
+    ensure!(available > 0, "evaluation needs at least seq_len + 1 = {} tokens, got {}", seq_len + 1, tokens.len());
+    let n = max_windows.map_or(available, |m| m.clamp(1, available));
+    let starts: Vec<usize> = (0..n).map(|i| i * available / n * seq_len).collect();
+
+    let _no_grad = ferrum_tensor::no_grad();
+    let (mut total, mut count) = (0.0f64, 0usize);
+    let (mut inputs, mut targets) = (Vec::new(), Vec::new());
+    for chunk in starts.chunks(batch_size) {
+        inputs.clear();
+        targets.clear();
+        for &o in chunk {
+            inputs.extend_from_slice(&tokens[o..o + seq_len]);
+            targets.extend_from_slice(&tokens[o + 1..o + seq_len + 1]);
+        }
+        let logits = model.forward(&inputs, chunk.len(), seq_len);
+        let valid = targets.iter().filter(|&&t| t != ferrum_tokenizer::PAD_ID).count();
+        let loss = cross_entropy_loss(&logits, &targets, ferrum_tokenizer::PAD_ID).item();
+        total += loss as f64 * valid as f64;
+        count += valid;
+    }
+    let loss = if count == 0 { 0.0 } else { (total / count as f64) as f32 };
+    Ok(EvalStats { loss, perplexity: loss.exp(), tokens: count })
 }
 
 /// Default document separator: a blank line.
@@ -224,7 +435,10 @@ impl AdamW {
     /// Restores the step count and moment buffers saved from an optimizer that tracked
     /// parameters of the same shapes, in the same order.
     pub fn restore(&mut self, t: u64, m: Vec<Vec<f32>>, v: Vec<Vec<f32>>) -> Result<()> {
-        ensure!(m.len() == self.params.len() && v.len() == self.params.len(), "optimizer state has wrong parameter count");
+        ensure!(
+            m.len() == self.params.len() && v.len() == self.params.len(),
+            "optimizer state has wrong parameter count"
+        );
         for (i, p) in self.params.iter().enumerate() {
             ensure!(
                 m[i].len() == p.numel() && v[i].len() == p.numel(),
@@ -352,16 +566,41 @@ pub fn train_step(
     lr: f32,
     max_grad_norm: f32,
 ) -> StepStats {
-    let logits = model.forward(inputs, batch, seq);
-    let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
-    let value = loss.item();
-    loss.backward();
-    drop(loss);
-    drop(logits);
+    train_step_accumulated(model, opt, &[(inputs, targets)], batch, seq, lr, max_grad_norm)
+}
+
+/// One optimisation step over several micro-batches (gradient accumulation): each
+/// micro-batch's loss is scaled by `1 / micro_batches.len()` and back-propagated, so the
+/// gradients add up to those of one batch `micro_batches.len()` times larger, while only one
+/// micro-batch's activations are alive at a time. Then clip, AdamW update and zero-grad.
+/// The returned loss is the mean over the micro-batches.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_accumulated(
+    model: &FerrumForCausalLM,
+    opt: &mut AdamW,
+    micro_batches: &[(&[u32], &[u32])],
+    batch: usize,
+    seq: usize,
+    lr: f32,
+    max_grad_norm: f32,
+) -> StepStats {
+    assert!(!micro_batches.is_empty(), "need at least one micro-batch");
+    let scale = 1.0 / micro_batches.len() as f32;
+    let mut total = 0.0f64;
+    for &(inputs, targets) in micro_batches {
+        let logits = model.forward(inputs, batch, seq);
+        let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
+        total += loss.item() as f64;
+        if micro_batches.len() == 1 {
+            loss.backward();
+        } else {
+            loss.scale(scale).backward();
+        }
+    }
     let grad_norm = clip_grad_norm(&model.parameters(), max_grad_norm);
     opt.step(lr);
     opt.zero_grad();
-    StepStats { loss: value, grad_norm }
+    StepStats { loss: (total * scale as f64) as f32, grad_norm }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -406,7 +645,8 @@ const STEP_METADATA_KEY: &str = "ferrum.step";
 /// Serializes named `f32` tensors (little-endian) as a SafeTensors file image, recording
 /// `step` in its metadata when given.
 fn serialize_f32_with_step(tensors: &[(String, Vec<usize>, &[f32])], step: Option<usize>) -> Result<Vec<u8>> {
-    let buffers: Vec<Vec<u8>> = tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
+    let buffers: Vec<Vec<u8>> =
+        tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
     let views = tensors
         .iter()
         .zip(&buffers)
@@ -438,7 +678,7 @@ fn deserialize_f32(bytes: &[u8], expected: &[(String, Vec<usize>)]) -> Result<Ve
                 bail!("tensor {name} has dtype {:?}, expected F32", view.dtype());
             }
             ensure!(view.shape() == shape.as_slice(), "tensor {name}: shape {:?} != {:?}", view.shape(), shape);
-            Ok(view.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            Ok(view.data().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
         })
         .collect()
 }
@@ -557,7 +797,9 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
     let path = step_dir.join(TRAINER_STATE_FILE);
     let json = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let state: serde_json::Value = serde_json::from_str(&json).context("parsing trainer_state.json")?;
-    let field = |k: &str| state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"));
+    let field = |k: &str| {
+        state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"))
+    };
     let (step, opt_steps) = (field("step")? as usize, field("optimizer_steps")?);
     // AdamW's bias correction computes β^t with an i32 exponent; larger counts are corrupt.
     ensure!(
@@ -605,7 +847,6 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_tokenizer::BOS_ID;
 
     #[test]
     fn dataset_batches_are_shifted_windows() {
@@ -886,6 +1127,104 @@ mod tests {
         save_checkpoint(plain.path(), &model).unwrap();
         let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
         assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
+    }
+
+    #[test]
+    fn token_file_streams_the_same_tokens_and_maps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = "The quick brown fox.\n\nJumps over\nthe lazy dog. Ünïcödé ✓\n\n\n\nA third <|x|> doc.\n\n";
+        let text = dir.path().join("c.txt");
+        std::fs::write(&text, corpus.repeat(20)).unwrap();
+        let tok = ByteLevelBpeTokenizer::train(&corpus.repeat(3), 300);
+        for sep in [DEFAULT_DOC_SEPARATOR, "<|x|>"] {
+            let expected = tokenize_documents(&corpus.repeat(20), &tok, sep);
+            // Tiny blocks force documents, separators and UTF-8 sequences across block edges.
+            for block in [1, 7, 64, 1 << 20] {
+                let bin = dir.path().join(format!("c{block}.bin"));
+                let n = tokenize_file_in_blocks(&text, &tok, sep, &bin, block).unwrap();
+                assert_eq!(n as usize, expected.len());
+                assert!(is_token_file(&bin) && !is_token_file(&text));
+                let mut data = TextDataset::from_token_file(&bin, tok.vocab_size(), 8, 2, 0).unwrap();
+                assert_eq!(data.tokens(), &expected[..], "separator {sep:?}, block {block}");
+                let val = data.split_validation(0.2).unwrap();
+                assert_eq!([data.tokens(), &val[..]].concat(), expected);
+                let (inputs, targets) = data.next_batch();
+                assert_eq!((inputs.len(), targets.len()), (16, 16));
+            }
+        }
+        let bin = dir.path().join("c1.bin");
+        let err = TextDataset::from_token_file(&bin, tok.vocab_size() + 1, 8, 2, 0).err().unwrap();
+        assert!(format!("{err:#}").contains("vocabulary"), "{err:#}");
+        assert!(TextDataset::from_token_file(&text, tok.vocab_size(), 8, 2, 0).is_err());
+        let mut bytes = std::fs::read(&bin).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        std::fs::write(&bin, &bytes).unwrap();
+        assert!(TextDataset::from_token_file(&bin, tok.vocab_size(), 8, 2, 0).is_err(), "truncated file");
+    }
+
+    #[test]
+    fn gradient_accumulation_matches_one_large_batch() {
+        let cfg = ModelConfig::tiny_test();
+        let seq: Vec<u32> = (0..64).map(|i| ((i * 11 + 5) % 250) as u32).collect();
+        let (rows_in, rows_tg): (Vec<&[u32]>, Vec<&[u32]>) =
+            (0..4).map(|r| (&seq[r * 15..r * 15 + 8], &seq[r * 15 + 1..r * 15 + 9])).unzip();
+
+        let big = FerrumForCausalLM::new(cfg.clone(), 4).unwrap();
+        let mut big_opt = AdamW::new(big.parameters(), AdamWConfig::default());
+        let (inputs, targets) = (rows_in.concat(), rows_tg.concat());
+        let big_stats = train_step(&big, &mut big_opt, &inputs, &targets, 4, 8, 1e-2, 1.0);
+
+        let acc = FerrumForCausalLM::new(cfg, 4).unwrap();
+        let mut acc_opt = AdamW::new(acc.parameters(), AdamWConfig::default());
+        let (i01, t01, i23, t23) =
+            (rows_in[..2].concat(), rows_tg[..2].concat(), rows_in[2..].concat(), rows_tg[2..].concat());
+        let acc_stats = train_step_accumulated(&acc, &mut acc_opt, &[(&i01, &t01), (&i23, &t23)], 2, 8, 1e-2, 1.0);
+
+        assert!((big_stats.loss - acc_stats.loss).abs() < 1e-5, "{big_stats:?} vs {acc_stats:?}");
+        assert!((big_stats.grad_norm - acc_stats.grad_norm).abs() < 1e-4, "{big_stats:?} vs {acc_stats:?}");
+        for ((name, a), (_, b)) in big.named_parameters().iter().zip(acc.named_parameters()) {
+            let diff = a.to_vec().iter().zip(b.to_vec()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(diff < 1e-5, "{name} differs by {diff}");
+        }
+    }
+
+    #[test]
+    fn validation_split_starts_at_a_document_and_shares_nothing() {
+        let doc = |id: u32, len: usize| -> Vec<u32> {
+            let mut d = vec![BOS_ID];
+            d.extend((0..len).map(|i| 300 + id * 50 + i as u32));
+            d.push(EOS_ID);
+            d
+        };
+        let tokens: Vec<u32> = (0..10).flat_map(|i| doc(i, 18)).collect(); // 10 docs × 20 tokens
+        let mut data = TextDataset::from_tokens(tokens.clone(), 8, 2, 0).unwrap();
+        let val = data.split_validation(0.25).unwrap();
+        // 25% of 200 = 50 tokens → cut at 150, which is mid-document 7; moved to doc 8's <BOS>.
+        assert_eq!(val.len(), 40);
+        assert_eq!(val[0], BOS_ID);
+        assert_eq!(data.num_tokens() + val.len(), tokens.len());
+        assert_eq!([data.tokens(), &val[..]].concat(), tokens);
+        assert!(data.split_validation(0.0).is_err());
+        let mut tiny = TextDataset::from_tokens(tokens[..12].to_vec(), 8, 1, 0).unwrap();
+        assert!(tiny.split_validation(0.5).is_err(), "both halves must fit a window");
+    }
+
+    #[test]
+    fn evaluate_matches_the_training_loss_and_builds_no_graph() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 9).unwrap();
+        let tokens: Vec<u32> = (0..65).map(|i| ((i * 7 + 3) % 250) as u32).collect();
+        // Four non-overlapping 16-token windows, so one batch of 4 is the same computation.
+        let stats = evaluate(&model, &tokens, 16, 3, None).unwrap();
+        assert_eq!(stats.tokens, 64);
+        let (inputs, targets): (Vec<u32>, Vec<u32>) =
+            ((0..4).flat_map(|w| tokens[w * 16..w * 16 + 16].to_vec()).collect(), tokens[1..65].to_vec());
+        let reference = cross_entropy_loss(&model.forward(&inputs, 4, 16), &targets, ferrum_tokenizer::PAD_ID).item();
+        assert!((stats.loss - reference).abs() < 1e-5, "{} vs {reference}", stats.loss);
+        assert!((stats.perplexity - reference.exp()).abs() < 1e-3);
+        assert!(model.parameters().iter().all(|p| p.grad().is_none()), "evaluation must not touch gradients");
+        // Subsampling picks evenly spaced windows.
+        assert_eq!(evaluate(&model, &tokens, 16, 3, Some(2)).unwrap().tokens, 32);
+        assert!(evaluate(&model, &tokens[..16], 16, 3, None).is_err());
     }
 
     #[test]

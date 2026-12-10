@@ -13,7 +13,10 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> A: array<f32>;
-@group(0) @binding(2) var<storage, read> B: array<f32>;
+@group(0) @binding(2) var<storage, read> B: array<f32>; // FERRUM_B_BINDING
+// Element i of B. The f16 variant of this shader (built by ferrum-gpu) replaces the binding
+// with packed half pairs (array<u32>) and this function with an unpack.
+fn load_b(i: u32) -> f32 { return B[i]; } // FERRUM_LOAD_B
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
 
 const BM: u32 = 64u;
@@ -59,7 +62,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let gc = col0 + nn;
             var bv = 0.0;
             if (gkb < p.k && gc < p.n) {
-                bv = B[b_base + gkb * p.b_rs + gc * p.b_cs];
+                bv = load_b(b_base + gkb * p.b_rs + gc * p.b_cs);
             }
             Bs[kb * BN + nn] = bv;
         }

@@ -13,7 +13,7 @@
 //! See `docs/07-gpu-backend.md`.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
@@ -119,12 +119,16 @@ struct HostPool {
     a: Option<wgpu::Buffer>,
     b: Option<wgpu::Buffer>,
     c: Option<wgpu::Buffer>,
+    /// Outputs of [`GpuContext::linear_backward`].
+    ga: Option<wgpu::Buffer>,
+    gb: Option<wgpu::Buffer>,
     staging: Option<wgpu::Buffer>,
 }
 
 /// Compiled compute pipelines.
 struct Pipelines {
     gemv: wgpu::ComputePipeline,
+    gemv_f16: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
@@ -143,8 +147,13 @@ pub struct GpuContext {
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
     matmul: wgpu::ComputePipeline,
+    /// The SGEMM with `B` read as packed f16 pairs.
+    matmul_f16: wgpu::ComputePipeline,
     kernels: Pipelines,
     pool: Mutex<HostPool>,
+    /// First asynchronous device error (validation error, device loss) reported by wgpu.
+    /// Once set, the device is treated as unusable and every operation returns it.
+    fault: Arc<Mutex<Option<String>>>,
 }
 
 /// A device-resident buffer of `f32` (or `u32`) elements.
@@ -214,6 +223,18 @@ impl GpuContext {
         }))
         .map_err(|e| GpuError::Unavailable(format!("{}: {e}", info.name)))?;
 
+        // wgpu's default handlers panic. Record the first error instead: the next operation
+        // (normally the readback that ends every GPU step) returns it, and callers fall back
+        // to the CPU.
+        let fault: Arc<Mutex<Option<String>>> = Arc::default();
+        let record = |fault: &Arc<Mutex<Option<String>>>, msg: String| {
+            fault.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(msg);
+        };
+        let f = fault.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| record(&f, e.to_string())));
+        let f = fault.clone();
+        device.set_device_lost_callback(move |reason, msg| record(&f, format!("device lost ({reason:?}): {msg}")));
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("matmul"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/matmul.wgsl").into()),
@@ -229,12 +250,28 @@ impl GpuContext {
             })
         };
         let matmul = pipeline(&module, "main");
+        let f16_source = include_str!("shaders/matmul.wgsl")
+            .replace(
+                "var<storage, read> B: array<f32>; // FERRUM_B_BINDING",
+                "var<storage, read> B: array<u32>; // FERRUM_B_BINDING",
+            )
+            .replace(
+                "fn load_b(i: u32) -> f32 { return B[i]; } // FERRUM_LOAD_B",
+                "fn load_b(i: u32) -> f32 { return unpack2x16float(B[i >> 1u])[i & 1u]; }",
+            );
+        debug_assert!(f16_source.contains("array<u32>") && f16_source.contains("unpack2x16float"));
+        let module_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("matmul_f16"),
+            source: wgpu::ShaderSource::Wgsl(f16_source.into()),
+        });
+        let matmul_f16 = pipeline(&module_f16, "main");
         let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("transformer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transformer.wgsl").into()),
         });
         let kernels = Pipelines {
             gemv: pipeline(&tf, "gemv"),
+            gemv_f16: pipeline(&tf, "gemv_f16"),
             rms_norm: pipeline(&tf, "rms_norm"),
             rope: pipeline(&tf, "rope"),
             attention: pipeline(&tf, "attention"),
@@ -242,7 +279,26 @@ impl GpuContext {
             add_assign: pipeline(&tf, "add_assign"),
             embed: pipeline(&tf, "embed"),
         };
-        Ok(Self { device, queue, info, limits, matmul, kernels, pool: Mutex::new(HostPool::default()) })
+        Ok(Self {
+            device,
+            queue,
+            info,
+            limits,
+            matmul,
+            matmul_f16,
+            kernels,
+            pool: Mutex::new(HostPool::default()),
+            fault,
+        })
+    }
+
+    /// `Err` once wgpu has reported an asynchronous error (a validation error or a lost
+    /// device). The context then stays unusable: every later operation fails the same way.
+    pub fn health(&self) -> Result<(), GpuError> {
+        match &*self.fault.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => Ok(()),
+            Some(msg) => Err(GpuError::Device(msg.clone())),
+        }
     }
 
     /// Adapter name, e.g. "NVIDIA GeForce RTX 2050".
@@ -300,7 +356,8 @@ impl GpuContext {
                 wgpu::BindGroupEntry { binding: 3, resource: c.as_entire_binding() },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
         pass.set_pipeline(&self.matmul);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(gx as u32, gy as u32, dims.batch as u32);
@@ -308,7 +365,13 @@ impl GpuContext {
     }
 
     /// Returns `slot`'s buffer, recreating it if it holds fewer than `bytes` bytes.
-    fn ensure(&self, slot: &mut Option<wgpu::Buffer>, bytes: u64, usage: wgpu::BufferUsages, label: &str) -> Result<wgpu::Buffer, GpuError> {
+    fn ensure(
+        &self,
+        slot: &mut Option<wgpu::Buffer>,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+        label: &str,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let bytes = bytes.max(4);
         if let Some(buf) = slot {
             if buf.size() >= bytes {
@@ -318,7 +381,12 @@ impl GpuContext {
         // Round up to limit re-allocation churn, but never past the device limit.
         let size = bytes.next_power_of_two().min(self.max_buffer_bytes()).max(bytes);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::Device(format!("allocating {label} ({size} bytes): {err}")));
         }
@@ -340,6 +408,7 @@ impl GpuContext {
             }
             return Ok(());
         }
+        self.health()?;
         self.check_len("A", a_len)?;
         self.check_len("B", b_len)?;
         self.check_len("C", c_len)?;
@@ -360,12 +429,106 @@ impl GpuContext {
         self.encode_matmul(&mut encoder, dims, (0, 0, 0), &ab, &bb, &cb)?;
         encoder.copy_buffer_to_buffer(&cb, 0, &sb, 0, c_len as u64 * 4);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)
+        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)?;
+        self.health()
+    }
+
+    /// Both gradients of a linear layer `C[rows, n] = A[rows, k] · B[k, n]` in one
+    /// submission: `ga = G · Bᵀ` (`[rows, k]`) and `gb = Aᵀ · G` (`[k, n]`), for whichever of
+    /// the two is requested. `G` is uploaded once and both results come back in one
+    /// readback, where two [`GpuContext::matmul`] calls would upload `G` twice and wait for
+    /// the GPU twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_backward(
+        &self,
+        rows: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        b: &[f32],
+        g: &[f32],
+        mut ga: Option<&mut [f32]>,
+        mut gb: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        let (a_len, b_len, g_len) = (rows * k, k * n, rows * n);
+        assert!(g.len() >= g_len, "linear_backward: gradient shorter than rows x n");
+        let ga_len = if ga.is_some() { a_len } else { 0 };
+        let gb_len = if gb.is_some() { b_len } else { 0 };
+        if ga_len + gb_len == 0 {
+            return Ok(());
+        }
+        if n == 0 {
+            // Empty contraction: both gradients are zero.
+            ga.iter_mut().for_each(|s| s[..a_len].fill(0.0));
+            gb.iter_mut().for_each(|s| s[..b_len].fill(0.0));
+            return Ok(());
+        }
+        self.health()?;
+        self.check_len("G", g_len)?;
+        self.check_len("gradient outputs", ga_len + gb_len)?;
+        if ga.is_some() {
+            assert!(
+                b.len() >= b_len && ga.as_ref().is_some_and(|s| s.len() >= a_len),
+                "linear_backward: short B or ga"
+            );
+            self.check_len("B", b_len)?;
+        }
+        if gb.is_some() {
+            assert!(
+                a.len() >= a_len && gb.as_ref().is_some_and(|s| s.len() >= b_len),
+                "linear_backward: short A or gb"
+            );
+            self.check_len("A", a_len)?;
+        }
+
+        use wgpu::BufferUsages as U;
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let gbuf = self.ensure(&mut pool.c, g_len as u64 * 4, U::STORAGE | U::COPY_DST | U::COPY_SRC, "matmul-c")?;
+        let out_usage = U::STORAGE | U::COPY_SRC;
+        let staging_bytes = (ga_len + gb_len) as u64 * 4;
+        let sb = self.ensure(&mut pool.staging, staging_bytes, U::MAP_READ | U::COPY_DST, "matmul-staging")?;
+        self.queue.write_buffer(&gbuf, 0, bytemuck::cast_slice(&g[..g_len]));
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("linear-bwd") });
+        if ga.is_some() {
+            let bb = self.ensure(&mut pool.b, b_len as u64 * 4, U::STORAGE | U::COPY_DST, "matmul-b")?;
+            let out = self.ensure(&mut pool.ga, a_len as u64 * 4, out_usage, "linear-bwd-ga")?;
+            self.queue.write_buffer(&bb, 0, bytemuck::cast_slice(&b[..b_len]));
+            let dims = MatmulDims::single(rows, n, k, false, true, false);
+            self.encode_matmul(&mut encoder, &dims, (0, 0, 0), &gbuf, &bb, &out)?;
+            encoder.copy_buffer_to_buffer(&out, 0, &sb, 0, a_len as u64 * 4);
+        }
+        if gb.is_some() {
+            let ab = self.ensure(&mut pool.a, a_len as u64 * 4, U::STORAGE | U::COPY_DST, "matmul-a")?;
+            let out = self.ensure(&mut pool.gb, b_len as u64 * 4, out_usage, "linear-bwd-gb")?;
+            self.queue.write_buffer(&ab, 0, bytemuck::cast_slice(&a[..a_len]));
+            let dims = MatmulDims::single(k, rows, n, true, false, false);
+            self.encode_matmul(&mut encoder, &dims, (0, 0, 0), &ab, &gbuf, &out)?;
+            encoder.copy_buffer_to_buffer(&out, 0, &sb, ga_len as u64 * 4, b_len as u64 * 4);
+        }
+        self.queue.submit([encoder.finish()]);
+        match (ga, gb) {
+            (Some(ga), None) => self.read_staging(&sb, &mut ga[..a_len]),
+            (None, Some(gb)) => self.read_staging(&sb, &mut gb[..b_len]),
+            (Some(ga), Some(gb)) => {
+                let mut both = vec![0.0f32; a_len + b_len];
+                let r = self.read_staging(&sb, &mut both);
+                if r.is_ok() {
+                    ga[..a_len].copy_from_slice(&both[..a_len]);
+                    gb[..b_len].copy_from_slice(&both[a_len..]);
+                }
+                r
+            }
+            (None, None) => unreachable!("handled above"),
+        }
+        .inspect_err(|_| pool.staging = None)?;
+        self.health()
     }
 
     // ----- device-resident buffers -----------------------------------------------------------
 
     fn create(&self, len: usize, label: &str) -> Result<wgpu::Buffer, GpuError> {
+        self.health()?;
         self.check_len(label, len)?;
         use wgpu::BufferUsages as U;
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -393,6 +556,23 @@ impl GpuContext {
         Ok(b)
     }
 
+    /// Uploads `data` rounded to f16 and packed two per 32-bit word (element `i` is the low
+    /// half of word `i / 2` when `i` is even, the high half otherwise). The buffer's `len()`
+    /// counts words; offsets passed to [`Kernels::matmul_f16`] count halves.
+    pub fn upload_f16(&self, data: &[f32], label: &str) -> Result<GpuBuffer, GpuError> {
+        let words: Vec<u32> = data
+            .chunks(2)
+            .map(|pair| {
+                let lo = half::f16::from_f32(pair[0]).to_bits() as u32;
+                let hi = pair.get(1).map_or(0, |&v| half::f16::from_f32(v).to_bits() as u32);
+                lo | (hi << 16)
+            })
+            .collect();
+        let b = self.zeros(words.len(), label)?;
+        self.write_u32(&b, 0, &words);
+        Ok(b)
+    }
+
     /// Overwrites elements `offset..offset + data.len()` of `buf`.
     pub fn write(&self, buf: &GpuBuffer, offset: usize, data: &[f32]) {
         assert!(offset + data.len() <= buf.len, "write past the end of a GPU buffer");
@@ -406,18 +586,28 @@ impl GpuContext {
     }
 
     /// Waits for queued work and copies elements `offset..offset + out.len()` into `out`.
+    ///
+    /// Also returns any asynchronous error raised by work submitted before it (see
+    /// [`GpuContext::health`]), so a step that ends in a readback never yields bad data.
     pub fn read(&self, buf: &GpuBuffer, offset: usize, out: &mut [f32]) -> Result<(), GpuError> {
         assert!(offset + out.len() <= buf.len, "read past the end of a GPU buffer");
+        self.health()?;
         if out.is_empty() {
             return Ok(());
         }
         let bytes = out.len() as u64 * 4;
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let staging = self.ensure(&mut pool.staging, bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "staging")?;
+        let staging = self.ensure(
+            &mut pool.staging,
+            bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            "staging",
+        )?;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
         encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)
+        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)?;
+        self.health()
     }
 
     /// Starts recording a batch of kernels.
@@ -439,11 +629,14 @@ impl GpuContext {
             let _ = tx.send(r);
         });
         let copied = (|| {
-            self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(format!("poll: {e}")))?;
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| GpuError::Device(format!("poll: {e}")))?;
             rx.recv()
                 .map_err(|e| GpuError::Device(format!("map callback dropped: {e}")))?
                 .map_err(|e| GpuError::Device(format!("map: {e}")))?;
-            let view = staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
+            let view =
+                staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
             out.copy_from_slice(bytemuck::cast_slice(&view));
             Ok(())
         })();
@@ -464,8 +657,12 @@ impl GpuContext {
 pub enum Kernel {
     /// Tiled, batched SGEMM.
     Matmul,
+    /// Tiled SGEMM with f16 `B`.
+    MatmulF16,
     /// Single-row matrix product.
     Gemv,
+    /// Single-row matrix product with f16 `B`.
+    GemvF16,
     /// Row-wise RMSNorm.
     RmsNorm,
     /// Rotary position embedding (in place).
@@ -497,7 +694,9 @@ impl GpuContext {
         let k = &self.kernels;
         match kernel {
             Kernel::Matmul => &self.matmul,
+            Kernel::MatmulF16 => &self.matmul_f16,
             Kernel::Gemv => &k.gemv,
+            Kernel::GemvF16 => &k.gemv_f16,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
             Kernel::Attention => &k.attention,
@@ -508,7 +707,13 @@ impl GpuContext {
     }
 
     /// Bind group: binding 0 = 64-byte parameter block at `uniform_offset`, then `buffers`.
-    fn bind_group(&self, kernel: Kernel, uniform: &wgpu::Buffer, uniform_offset: u64, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    fn bind_group(
+        &self,
+        kernel: Kernel,
+        uniform: &wgpu::Buffer,
+        uniform_offset: u64,
+        buffers: &[&wgpu::Buffer],
+    ) -> wgpu::BindGroup {
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -544,7 +749,11 @@ fn groups_256(n: usize) -> usize {
 
 /// Checks a dispatch against `max_compute_workgroups_per_dimension` (65535 on most devices).
 /// Exceeding it is a wgpu validation error, so it must be rejected before recording.
-fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: (usize, usize, usize)) -> Result<(u32, u32, u32), GpuError> {
+fn checked_groups(
+    ctx: &GpuContext,
+    kernel: Kernel,
+    groups: (usize, usize, usize),
+) -> Result<(u32, u32, u32), GpuError> {
     let max = ctx.limits.max_compute_workgroups_per_dimension as usize;
     if groups.0 > max || groups.1 > max || groups.2 > max {
         return Err(GpuError::TooLarge(format!(
@@ -559,20 +768,68 @@ fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: (usize, usize, usize
 pub trait Kernels: KernelSink {
     /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
     /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
-    fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
+    fn matmul(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+    ) -> Result<(), GpuError> {
+        self.matmul_with(dims, a, b, c, false)
+    }
+
+    /// [`Kernels::matmul`] with `b` holding f16 weights from [`GpuContext::upload_f16`];
+    /// `b`'s offset counts halves. Products and sums are still computed in f32.
+    fn matmul_f16(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+    ) -> Result<(), GpuError> {
+        self.matmul_with(dims, a, b, c, true)
+    }
+
+    #[doc(hidden)]
+    fn matmul_with(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+        b_f16: bool,
+    ) -> Result<(), GpuError> {
+        let (gemv, tiled) = if b_f16 { (Kernel::GemvF16, Kernel::MatmulF16) } else { (Kernel::Gemv, Kernel::Matmul) };
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
-            let params = params8([dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0]);
-            let groups = checked_groups(self.context(), Kernel::Gemv, (dims.n.div_ceil(16), 1, 1))?;
-            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], groups);
+            let params = params8([
+                dims.k as u32,
+                dims.n as u32,
+                a.1 as u32,
+                b.1 as u32,
+                c.1 as u32,
+                dims.accumulate as u32,
+                0,
+                0,
+            ]);
+            let groups = checked_groups(self.context(), gemv, (dims.n.div_ceil(16), 1, 1))?;
+            self.emit(gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
-        let groups = checked_groups(self.context(), Kernel::Matmul, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
-        self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
+        let groups = checked_groups(self.context(), tiled, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
+        self.emit(tiled, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
         Ok(())
     }
 
     /// RMSNorm of `rows` rows of width `d`: `out[out_off..] = x[x_off..] · r ⊙ w[w_off..]`.
-    fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) -> Result<(), GpuError> {
+    fn rms_norm(
+        &mut self,
+        x: (&GpuBuffer, usize),
+        w: (&GpuBuffer, usize),
+        out: (&GpuBuffer, usize),
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
         let params = params8([rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0]);
         let groups = checked_groups(self.context(), Kernel::RmsNorm, (rows, 1, 1))?;
         self.emit(Kernel::RmsNorm, params, &[x.0, w.0, out.0], groups);
@@ -582,9 +839,28 @@ pub trait Kernels: KernelSink {
     /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
     /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
     #[allow(clippy::too_many_arguments)]
-    fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) -> Result<(), GpuError> {
+    fn rope(
+        &mut self,
+        x: (&GpuBuffer, usize),
+        tables: &GpuBuffer,
+        cos_off: usize,
+        sin_off: usize,
+        n: usize,
+        heads: usize,
+        d_head: usize,
+        start_pos: usize,
+    ) -> Result<(), GpuError> {
         let pairs = n * heads * (d_head / 2);
-        let params = params8([pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0]);
+        let params = params8([
+            pairs as u32,
+            heads as u32,
+            (d_head / 2) as u32,
+            start_pos as u32,
+            x.1 as u32,
+            cos_off as u32,
+            sin_off as u32,
+            0,
+        ]);
         let groups = checked_groups(self.context(), Kernel::Rope, (groups_256(pairs), 1, 1))?;
         self.emit(Kernel::Rope, params, &[x.0, tables], groups);
         Ok(())
@@ -640,7 +916,14 @@ pub trait Kernels: KernelSink {
 
     /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
     /// Ids are not range-checked on the device; callers must validate them first.
-    fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) -> Result<(), GpuError> {
+    fn embed(
+        &mut self,
+        ids: &GpuBuffer,
+        table: (&GpuBuffer, usize),
+        out: &GpuBuffer,
+        n: usize,
+        d: usize,
+    ) -> Result<(), GpuError> {
         let params = params8([(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0]);
         let groups = checked_groups(self.context(), Kernel::Embed, (groups_256(n * d), 1, 1))?;
         self.emit(Kernel::Embed, params, &[ids, table.0, out], groups);
@@ -673,7 +956,8 @@ impl KernelSink for GpuBatch<'_> {
         });
         let raw: Vec<&wgpu::Buffer> = buffers.iter().map(|b| &b.buf).collect();
         let bind = self.ctx.bind_group(kernel, &uniform, 0, &raw);
-        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut pass =
+            self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
         pass.set_pipeline(self.ctx.pipeline(kernel));
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(groups.0, groups.1, groups.2);
@@ -683,7 +967,13 @@ impl KernelSink for GpuBatch<'_> {
 impl GpuBatch<'_> {
     /// Copies `len` elements between buffers (must be different buffers).
     pub fn copy(&mut self, src: (&GpuBuffer, usize), dst: (&GpuBuffer, usize), len: usize) {
-        self.encoder.copy_buffer_to_buffer(&src.0.buf, (src.1 * 4) as u64, &dst.0.buf, (dst.1 * 4) as u64, (len * 4) as u64);
+        self.encoder.copy_buffer_to_buffer(
+            &src.0.buf,
+            (src.1 * 4) as u64,
+            &dst.0.buf,
+            (dst.1 * 4) as u64,
+            (len * 4) as u64,
+        );
     }
 
     /// Submits the recorded work.
@@ -759,7 +1049,10 @@ impl KernelSink for PlanUpdater<'_> {
 
 impl GpuPlan {
     /// Records a plan by running `record` once against a [`PlanBuilder`].
-    pub fn build(ctx: &GpuContext, record: impl FnOnce(&mut PlanBuilder<'_>) -> Result<(), GpuError>) -> Result<Self, GpuError> {
+    pub fn build(
+        ctx: &GpuContext,
+        record: impl FnOnce(&mut PlanBuilder<'_>) -> Result<(), GpuError>,
+    ) -> Result<Self, GpuError> {
         let mut builder = PlanBuilder { ctx, recorded: Vec::new() };
         record(&mut builder)?;
         let align = ctx.limits.min_uniform_buffer_offset_alignment as u64;
@@ -795,7 +1088,11 @@ impl GpuPlan {
 
     /// Re-runs the recording sequence to refresh every dispatch's parameters. The sequence
     /// must issue the same kernels with the same workgroup counts as when the plan was built.
-    pub fn update(&mut self, ctx: &GpuContext, record: impl FnOnce(&mut PlanUpdater<'_>) -> Result<(), GpuError>) -> Result<(), GpuError> {
+    pub fn update(
+        &mut self,
+        ctx: &GpuContext,
+        record: impl FnOnce(&mut PlanUpdater<'_>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
         let mut updater = PlanUpdater { ctx, plan: self, cursor: 0 };
         record(&mut updater)?;
         let recorded = updater.cursor;
@@ -808,7 +1105,8 @@ impl GpuPlan {
         ctx.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.params));
         let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("plan") });
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("plan"), timestamp_writes: None });
+            let mut pass = encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("plan"), timestamp_writes: None });
             for step in &self.steps {
                 if step.groups.0 == 0 || step.groups.1 == 0 || step.groups.2 == 0 {
                     continue;
@@ -846,6 +1144,101 @@ mod tests {
         .as_ref()
     }
 
+    /// A private context, for tests that deliberately break the device.
+    fn own_gpu(what: &str) -> Option<GpuContext> {
+        gpu()?; // honours FERRUM_REQUIRE_GPU and prints the skip message once
+        match GpuContext::new() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("skipping {what}: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn linear_backward_matches_two_matmuls() {
+        let Some(ctx) = gpu() else { return };
+        for &(rows, k, n) in &[(1, 1, 1), (7, 13, 5), (300, 64, 130), (65, 129, 3)] {
+            let (a, b, g) = (pseudo(rows * k, 1), pseudo(k * n, 2), pseudo(rows * n, 3));
+            let mut want_ga = vec![0.0; rows * k];
+            let mut want_gb = vec![0.0; k * n];
+            ctx.matmul(&MatmulDims::single(rows, n, k, false, true, false), &g, &b, &mut want_ga).unwrap();
+            ctx.matmul(&MatmulDims::single(k, rows, n, true, false, false), &a, &g, &mut want_gb).unwrap();
+            let (mut ga, mut gb) = (vec![f32::NAN; rows * k], vec![f32::NAN; k * n]);
+            ctx.linear_backward(rows, k, n, &a, &b, &g, Some(&mut ga), Some(&mut gb)).unwrap();
+            assert_eq!((&ga, &gb), (&want_ga, &want_gb), "rows={rows} k={k} n={n}");
+            // Either gradient alone.
+            let mut only_a = vec![f32::NAN; rows * k];
+            ctx.linear_backward(rows, k, n, &a, &b, &g, Some(&mut only_a), None).unwrap();
+            assert_eq!(only_a, want_ga);
+            let mut only_b = vec![f32::NAN; k * n];
+            ctx.linear_backward(rows, k, n, &[], &b, &g, None, None).unwrap();
+            ctx.linear_backward(rows, k, n, &a, &[], &g, None, Some(&mut only_b)).unwrap();
+            assert_eq!(only_b, want_gb);
+        }
+    }
+
+    #[test]
+    fn f16_weight_matmuls_match_f32_math_on_rounded_weights() {
+        let Some(ctx) = gpu() else { return };
+        let round = |v: &[f32]| v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect::<Vec<f32>>();
+        // m = 1 takes the GEMV kernel, m > 1 the tiled one; odd sizes and an odd offset
+        // exercise both halves of a packed word.
+        for &(m, k, n, b_off) in &[(1, 37, 51, 3), (1, 384, 1024, 0), (5, 33, 70, 1), (70, 129, 65, 2)] {
+            let a = pseudo(m * k, 1);
+            let b = pseudo(b_off + k * n, 2);
+            let b_rounded = round(&b);
+            let mut want = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    want[i * n + j] = (0..k).map(|q| a[i * k + q] * b_rounded[b_off + q * n + j]).sum();
+                }
+            }
+            let (ab, bb, cb) =
+                (ctx.upload(&a, "a").unwrap(), ctx.upload_f16(&b, "b16").unwrap(), ctx.zeros(m * n, "c").unwrap());
+            assert_eq!(bb.len(), b.len().div_ceil(2));
+            let mut batch = ctx.batch();
+            batch
+                .matmul_f16(&MatmulDims::single(m, k, n, false, false, false), (&ab, 0), (&bb, b_off), (&cb, 0))
+                .unwrap();
+            batch.submit();
+            let mut got = vec![0.0f32; m * n];
+            ctx.read(&cb, 0, &mut got).unwrap();
+            let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
+            assert!(err < 1e-4 * (k as f32).sqrt(), "m={m} k={k} n={n}: max error {err}");
+        }
+    }
+
+    #[test]
+    fn asynchronous_validation_error_is_returned_not_panicked() {
+        let Some(ctx) = own_gpu("validation error test") else { return };
+        let (a, b) = (ctx.upload(&[1.0; 8], "a").unwrap(), ctx.zeros(4, "b").unwrap());
+        let mut out = [0.0f32; 4];
+        ctx.read(&a, 0, &mut out).unwrap();
+        // A copy past the end of `b` fails wgpu validation when the batch is submitted.
+        let mut batch = ctx.batch();
+        batch.copy((&a, 0), (&b, 0), 8);
+        batch.submit();
+        let err = ctx.read(&b, 0, &mut out).unwrap_err();
+        assert!(matches!(err, GpuError::Device(_)), "{err}");
+        // The context stays failed rather than returning results from a broken device.
+        assert!(ctx.read(&a, 0, &mut out).is_err());
+        assert!(ctx.zeros(4, "c").is_err());
+        let dims = MatmulDims::single(2, 2, 2, false, false, false);
+        assert!(ctx.matmul(&dims, &[1.0; 4], &[1.0; 4], &mut [0.0; 4]).is_err());
+    }
+
+    #[test]
+    fn lost_device_is_returned_not_panicked() {
+        let Some(ctx) = own_gpu("device loss test") else { return };
+        let a = ctx.upload(&[1.0; 4], "a").unwrap();
+        ctx.device.destroy();
+        let mut out = [0.0f32; 4];
+        let err = ctx.read(&a, 0, &mut out).unwrap_err();
+        assert!(matches!(err, GpuError::Device(_)), "{err}");
+    }
+
     pub(crate) fn pseudo(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         (0..n)
@@ -864,7 +1257,8 @@ mod tests {
                 for j in 0..d.n {
                     let mut s = 0.0f64;
                     for p in 0..d.k {
-                        let av = if d.a_trans { a[bi * d.m * d.k + p * d.m + i] } else { a[bi * d.m * d.k + i * d.k + p] };
+                        let av =
+                            if d.a_trans { a[bi * d.m * d.k + p * d.m + i] } else { a[bi * d.m * d.k + i * d.k + p] };
                         let bo = if d.b_shared { 0 } else { bi * d.k * d.n };
                         let bv = if d.b_trans { b[bo + j * d.k + p] } else { b[bo + p * d.n + j] };
                         s += av as f64 * bv as f64;
@@ -902,8 +1296,26 @@ mod tests {
             check(MatmulDims::single(37, 29, 41, at, bt, false));
         }
         check(MatmulDims::single(20, 30, 10, false, false, true));
-        check(MatmulDims { batch: 6, m: 33, k: 16, n: 70, a_trans: false, b_trans: true, b_shared: false, accumulate: false });
-        check(MatmulDims { batch: 3, m: 10, k: 12, n: 14, a_trans: true, b_trans: false, b_shared: true, accumulate: true });
+        check(MatmulDims {
+            batch: 6,
+            m: 33,
+            k: 16,
+            n: 70,
+            a_trans: false,
+            b_trans: true,
+            b_shared: false,
+            accumulate: false,
+        });
+        check(MatmulDims {
+            batch: 3,
+            m: 10,
+            k: 12,
+            n: 14,
+            a_trans: true,
+            b_trans: false,
+            b_shared: true,
+            accumulate: true,
+        });
     }
 
     #[test]
@@ -984,7 +1396,8 @@ mod tests {
         let (rows, d) = (3, 300);
         let x = pseudo(rows * d, 20);
         let w = pseudo(7 + d, 21);
-        let (xb, wb, ob) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
+        let (xb, wb, ob) =
+            (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
         let mut batch = ctx.batch();
         batch.rms_norm((&xb, 0), (&wb, 7), (&ob, 0), rows, d, 1e-5).unwrap();
         batch.submit();
@@ -1068,10 +1481,19 @@ mod tests {
                 let len = start + t + 1;
                 let qv = &q[(t * hq + h) * dh..][..dh];
                 let mut sc: Vec<f32> = (0..len)
-                    .map(|s| qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>() / (dh as f32).sqrt())
+                    .map(|s| {
+                        qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>()
+                            / (dh as f32).sqrt()
+                    })
                     .collect();
                 let mx = sc.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
+                let sum: f32 = sc
+                    .iter_mut()
+                    .map(|x| {
+                        *x = (*x - mx).exp();
+                        *x
+                    })
+                    .sum();
                 for d in 0..dh {
                     want[(t * hq + h) * dh + d] = (0..len).map(|s| sc[s] / sum * v[s * kvd + kh * dh + d]).sum();
                 }
@@ -1088,7 +1510,8 @@ mod tests {
         let (k, n) = (16, 8);
         let x = pseudo(2 * k, 40);
         let w = pseudo(k * n, 41);
-        let (xb, wb, out) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(2 * n, "out").unwrap());
+        let (xb, wb, out) =
+            (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(2 * n, "out").unwrap());
         let record = |row: usize, sink: &mut dyn KernelSink| {
             // Row `row` of x times W, written to output row `row`.
             sink.matmul(&MatmulDims::single(1, k, n, false, false, false), (&xb, row * k), (&wb, 0), (&out, row * n))

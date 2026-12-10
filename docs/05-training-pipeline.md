@@ -44,6 +44,46 @@ Offsets come from a seeded `StdRng`, so runs are reproducible. A batch is `B` wi
 out row-major as `[B, T]`. Only `2·B·T` `u32`s are materialised per batch, whatever the
 corpus size. The stream must hold at least `T + 1` tokens.
 
+### Token files: large corpora
+
+```rust
+tokenize_file(input, &tokenizer, separator, output) -> Result<u64>
+TextDataset::from_token_file(path, vocab_size, seq_len, batch_size, seed) -> Result<Self>
+```
+
+`from_file` reads the whole text into memory and tokenizes it on every run. For large
+corpora, `ferrum-cli tokenize` runs `tokenize_file` once instead. It reads the text in
+64 MB blocks and cuts each block at its last document separator, so documents are wrapped
+exactly as `tokenize_documents` would wrap them, and memory stays bounded whatever the
+corpus size. The token file is a 16-byte header (magic `FERRTOK1`, vocabulary size as a
+little-endian `u32`, a reserved `u32`) followed by little-endian `u32` ids.
+
+`from_token_file` memory-maps it. It checks the vocabulary size against the tokenizer and
+checks every id once, then samples batches straight from the map. Only the pages that
+batches touch are read, and the OS can evict them. `pretrain` and `eval` recognise a token
+file by its magic, so `--data` takes either kind of file. On a 104 MB text corpus
+(41.8M tokens), starting training from the token file takes 0.25 s at 181 MB peak RSS,
+against 1.4 s and 543 MB from text.
+
+### Validation
+
+```rust
+dataset.split_validation(fraction) -> Result<Vec<u32>>
+evaluate(&model, tokens, seq_len, batch_size, max_windows) -> Result<EvalStats { loss, perplexity, tokens }>
+```
+
+`split_validation` moves the last `fraction` of the stream out of the training set. The cut
+is moved forward to the next `<BOS>`, so the two sets share no document. `evaluate` cuts the
+held-out stream into non-overlapping `T`-token windows and runs them under `no_grad`, so
+it builds no graph and leaves gradients untouched. It reports the token-weighted mean
+cross-entropy and its exponential, the perplexity. With `max_windows` it evaluates that many
+evenly spaced windows.
+
+`pretrain` holds out `--val-fraction` (default 5%). Every `--eval-every` steps it evaluates
+`--eval-windows` windows, and at the end it evaluates the whole held-out set. When the
+validation loss rises while the training loss keeps falling, the model is overfitting.
+`ferrum-cli eval` reports the same numbers for any checkpoint on any text file.
+
 ## 2. Cross-entropy with a stable log-softmax
 
 ```rust
@@ -200,8 +240,27 @@ out-of-range `optimizer_steps` is a clean error.
 `--steps` is the total for the whole run, so the learning-rate schedule continues where it
 stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
 
+### Gradient accumulation
+
+`train_step_accumulated(model, opt, micro_batches, ...)` runs forward and backward on each
+micro-batch in turn. Each loss is scaled by `1/N` before `backward()`, and parameter
+gradients add up across backward passes. The summed gradient therefore equals that of one
+batch `N` times larger, and only one micro-batch's graph is alive at a time. Then come one
+clip, one AdamW update and one zero-grad. `pretrain --grad-accum N` uses it. The effective
+batch is `--batch-size × N` sequences, and the peak memory is that of `--batch-size`.
+`train_step` is the `N = 1` case.
+
 ## 7. Tests
 
+* **Gradient accumulation:** two micro-batches of 2 give the same loss, gradient norm and
+  updated weights as one batch of 4 (to `1e-5`).
+* **Token files:** streamed in blocks of 1, 7 and 64 bytes and 1 MB, for two separators,
+  the file holds exactly the tokens of `tokenize_documents` on the whole text. The mapped
+  dataset splits and samples like an in-memory one. A wrong vocabulary, a text file and a
+  truncated file are rejected.
+* **Validation:** the split starts at a `<BOS>`, loses no tokens, and refuses a corpus too
+  small for a window on each side. `evaluate` equals the training loss on the same windows
+  and leaves every gradient empty.
 * **SafeTensors round trip:** save a randomly initialised tiny model, load it, and check
   that every parameter is bit-identical and the logits for a fixed input are identical.
 * **Overfitting:** a tiny model trained on one fixed 16-token sequence for a few hundred

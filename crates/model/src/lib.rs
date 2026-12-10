@@ -123,7 +123,12 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.vocab_size > 0 && self.d_model > 0 && self.n_layers > 0, "sizes must be positive");
         ensure!(self.n_q_heads > 0 && self.n_kv_heads > 0, "head counts must be positive");
-        ensure!(self.d_model.is_multiple_of(self.n_q_heads), "d_model {} not divisible by n_q_heads {}", self.d_model, self.n_q_heads);
+        ensure!(
+            self.d_model.is_multiple_of(self.n_q_heads),
+            "d_model {} not divisible by n_q_heads {}",
+            self.d_model,
+            self.n_q_heads
+        );
         ensure!(
             self.n_q_heads.is_multiple_of(self.n_kv_heads),
             "n_q_heads {} not divisible by n_kv_heads {}",
@@ -319,7 +324,12 @@ impl Rope {
     /// position `start_pos + t`. `inverse` rotates by `−angle` (the backward pass).
     fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, start_pos: usize, inverse: bool) {
         let dh = self.d_head();
-        assert!(start_pos + seq <= self.max_seq_len, "position {} exceeds RoPE table ({})", start_pos + seq, self.max_seq_len);
+        assert!(
+            start_pos + seq <= self.max_seq_len,
+            "position {} exceeds RoPE table ({})",
+            start_pos + seq,
+            self.max_seq_len
+        );
         let sign = if inverse { -1.0 } else { 1.0 };
         for (row_idx, row) in data.chunks_mut(dh).enumerate() {
             let t = (row_idx / heads) % seq;
@@ -397,9 +407,7 @@ impl SwiGlu {
 
     /// Graph path: `x` is `[..., d_model]`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let gate = x.matmul(&self.w_gate).silu();
-        let up = x.matmul(&self.w_up);
-        gate.mul(&up).matmul(&self.w_down)
+        swiglu(&x.matmul(&self.w_gate), &x.matmul(&self.w_up)).matmul(&self.w_down)
     }
 
     /// Kernel path over `n` rows of `x` (`[n, d_model]`) into `out` (`[n, d_model]`).
@@ -493,6 +501,53 @@ fn scatter_head(dst: &mut [f32], head: &[f32], bi: usize, t: usize, heads: usize
     }
 }
 
+/// Fused SwiGLU gate: `silu(gate) ⊙ up`, elementwise over equal shapes. The analytical
+/// backward is `d gate = dh ⊙ up ⊙ σ(g)(1 + g(1 − σ(g)))` and `d up = dh ⊙ silu(g)`. It
+/// replaces the `silu` and `mul` graph nodes, so the `silu(gate)` intermediate is never
+/// stored and each backward is one streaming pass.
+pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
+    assert_eq!(gate.shape(), up.shape(), "swiglu: gate and up shapes differ");
+    use rayon::prelude::*;
+    const CHUNK: usize = 4096;
+    let out: Vec<f32> = {
+        let (g, u) = (gate.data(), up.data());
+        let mut out = vec![0.0; g.len()];
+        out.par_chunks_mut(CHUNK).zip(g.par_chunks(CHUNK).zip(u.par_chunks(CHUNK))).for_each(|(o, (g, u))| {
+            for ((o, &g), &u) in o.iter_mut().zip(g).zip(u) {
+                *o = kernels::silu(g) * u;
+            }
+        });
+        out
+    };
+    Tensor::from_op(out, &gate.shape(), vec![gate.clone(), up.clone()], "swiglu", |dh, inputs| {
+        let (g, u) = (inputs[0].data(), inputs[1].data());
+        let (want_g, want_u) = (inputs[0].is_requires_grad(), inputs[1].is_requires_grad());
+        let mut dg = if want_g { vec![0.0; g.len()] } else { Vec::new() };
+        let mut du = if want_u { vec![0.0; g.len()] } else { Vec::new() };
+        // One streaming pass per requested gradient.
+        if want_g {
+            dg.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dg)| {
+                let base = c * CHUNK;
+                for (i, d) in dg.iter_mut().enumerate() {
+                    let (x, y, t) = (g[base + i], u[base + i], dh[base + i]);
+                    let s = kernels::sigmoid(x);
+                    // d silu(x)/dx = σ(x) (1 + x (1 − σ(x)))
+                    *d = t * y * s * (1.0 + x * (1.0 - s));
+                }
+            });
+        }
+        if want_u {
+            du.par_chunks_mut(CHUNK).enumerate().for_each(|(c, du)| {
+                let base = c * CHUNK;
+                for (i, d) in du.iter_mut().enumerate() {
+                    *d = dh[base + i] * kernels::silu(g[base + i]);
+                }
+            });
+        }
+        vec![want_g.then_some(dg), want_u.then_some(du)]
+    })
+}
+
 /// Fused causal grouped-query attention with an analytical backward pass.
 ///
 /// `q` is `[B, T, H_q, d_head]`; `k` and `v` are `[B, T, H_kv, d_head]` with `H_kv` dividing
@@ -524,8 +579,11 @@ pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
             .map(|(bh, p)| {
                 let (bi, h) = (bh / hq, bh % hq);
                 let kh = h / n_rep;
-                let (qh, kk, vv) =
-                    (gather_head(&qd, bi, t, hq, dh, h), gather_head(&kd, bi, t, hkv, dh, kh), gather_head(&vd, bi, t, hkv, dh, kh));
+                let (qh, kk, vv) = (
+                    gather_head(&qd, bi, t, hq, dh, h),
+                    gather_head(&kd, bi, t, hkv, dh, kh),
+                    gather_head(&vd, bi, t, hkv, dh, kh),
+                );
                 kernels::gemm_cpu(t, dh, t, &qh, false, &kk, true, p, false); // Q·Kᵀ
                 for (i, row) in p.chunks_mut(t).enumerate() {
                     let live = &mut row[..=i];
@@ -562,7 +620,7 @@ pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
                     let (qh, go) = (gather_head(&qd, bi, t, hq, dh, h), gather_head(g, bi, t, hq, dh, h));
                     kernels::gemm_cpu(t, t, dh, p, true, &go, false, &mut gv, true); // dV += Pᵀ·dO
                     kernels::gemm_cpu(t, dh, t, &go, false, &vv, true, &mut dp, false); // dP = dO·Vᵀ
-                    // dS = P ⊙ (dP − rowsum(dP ⊙ P)), times the score scale.
+                                                                                        // dS = P ⊙ (dP − rowsum(dP ⊙ P)), times the score scale.
                     for (prow, drow) in p.chunks(t).zip(dp.chunks_mut(t)) {
                         let dot: f32 = prow.iter().zip(drow.iter()).map(|(a, b)| a * b).sum();
                         for (d, &pv) in drow.iter_mut().zip(prow) {
@@ -1148,6 +1206,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fused_swiglu_matches_unfused_graph_and_gradients() {
+        let g = rand_tensor(&[3, 5, 7], 81);
+        let u = rand_tensor(&[3, 5, 7], 82);
+        let fused = swiglu(&g, &u);
+        let reference = g.silu().mul(&u);
+        let diff = fused.to_vec().iter().zip(reference.to_vec()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(diff < 1e-6, "forward differs by {diff}");
+        // Gradients against the unfused composition, through a non-trivial downstream use.
+        let w = rand_tensor(&[3, 5, 7], 83);
+        fused.mul(&w).sum().backward();
+        let (fg, fu) = (g.grad().unwrap(), u.grad().unwrap());
+        g.zero_grad();
+        u.zero_grad();
+        reference.mul(&w).sum().backward();
+        for (a, b) in fg.iter().zip(g.grad().unwrap()).chain(fu.iter().zip(u.grad().unwrap())) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert_grads(&[rand_tensor(&[2, 9], 84), rand_tensor(&[2, 9], 85)], |t| swiglu(&t[0], &t[1]));
+        // Only inputs that require gradients receive one.
+        let frozen = Tensor::new(u.to_vec(), &u.shape());
+        let g2 = rand_tensor(&[3, 5, 7], 86);
+        swiglu(&g2, &frozen).sum().backward();
+        assert!(g2.grad().is_some() && frozen.grad().is_none());
     }
 
     #[test]

@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.90"
 
 [workspace.dependencies]
 # Internal crates
@@ -30,6 +30,8 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 pollster = "1"
+memmap2 = "0.9"
+half = "2"
 matrixmultiply = { version = "0.3", features = ["threading"] }
 rand = "0.8"
 rayon = "1"

@@ -1,7 +1,9 @@
 //! `ferrum-cli`: unified command-line interface for FerrumLM.
 //!
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
+//! * `tokenize`: pre-tokenize a corpus into a memory-mappable token file.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
+//! * `eval`: report the loss and perplexity of a checkpoint on a text file.
 //! * `chat`: stream a KV-cached completion from a checkpoint.
 //! * `bench`: measure prefill latency, decode throughput and KV-cache footprint.
 
@@ -11,14 +13,15 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use rand::{Rng, SeedableRng};
-use ferrum_infer::{InferenceEngine, Sampler};
+use ferrum_infer::{GpuWeights, InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
-    load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset,
+    evaluate, load_checkpoint, load_training_state, save_training_state, train_step_accumulated, AdamW, AdamWConfig,
+    CosineScheduler, TextDataset,
 };
+use rand::{Rng, SeedableRng};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -45,8 +48,25 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Pre-tokenize a text corpus into a token file that pretrain and eval memory-map.
+    Tokenize {
+        /// UTF-8 text corpus.
+        #[arg(long)]
+        input: PathBuf,
+        /// Tokenizer JSON produced by `train-tok`.
+        #[arg(long)]
+        tokenizer: PathBuf,
+        /// Output token file (e.g. corpus.bin).
+        #[arg(long)]
+        out: PathBuf,
+        /// String that separates documents (see `pretrain --doc-separator`).
+        #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+        doc_separator: String,
+    },
     /// Pre-train a model from scratch.
     Pretrain(PretrainArgs),
+    /// Report a checkpoint's loss and perplexity on a text file.
+    Eval(EvalArgs),
     /// Generate a streamed completion from a checkpoint.
     Chat(ChatArgs),
     /// Benchmark prefill and decode on a randomly initialised model.
@@ -67,6 +87,10 @@ struct BenchArgs {
     /// Seed for weights and the synthetic prompt.
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
+    /// traffic) or f32 (exact). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    gpu_weights: String,
 }
 
 #[derive(Args)]
@@ -74,6 +98,10 @@ struct ChatArgs {
     /// Checkpoint directory (config.json + model.safetensors).
     #[arg(long)]
     checkpoint: PathBuf,
+    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
+    /// traffic) or f32 (exact). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    gpu_weights: String,
     /// Tokenizer JSON used for training.
     #[arg(long)]
     tokenizer: PathBuf,
@@ -102,7 +130,7 @@ fn main() -> Result<()> {
     if let Some(d) = &cli.device {
         device::set_preference(d.parse::<DevicePreference>().map_err(anyhow::Error::msg)?);
     }
-    if !matches!(cli.command, Command::TrainTok { .. }) {
+    if !matches!(cli.command, Command::TrainTok { .. } | Command::Tokenize { .. }) {
         if device::preference() == DevicePreference::Gpu && device::gpu().is_none() {
             bail!("--device gpu requested but {}", device::gpu_unavailable_reason().unwrap_or_default());
         }
@@ -110,9 +138,19 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
+        Command::Tokenize { input, tokenizer, out, doc_separator } => tokenize(input, tokenizer, out, doc_separator),
         Command::Pretrain(args) => pretrain(args),
+        Command::Eval(args) => eval(args),
         Command::Chat(args) => chat(args),
         Command::Bench(args) => bench(args),
+    }
+}
+
+fn gpu_weights(name: &str) -> GpuWeights {
+    if name == "f32" {
+        GpuWeights::F32
+    } else {
+        GpuWeights::F16
     }
 }
 
@@ -123,9 +161,34 @@ fn preset_config(name: &str) -> Result<ModelConfig> {
     }
 }
 
+fn tokenize(input: PathBuf, tokenizer: PathBuf, out: PathBuf, separator: String) -> Result<()> {
+    let tok = ByteLevelBpeTokenizer::load(&tokenizer)?;
+    let start = Instant::now();
+    let n = ferrum_train::tokenize_file(&input, &tok, &separator.replace("\\n", "\n"), &out)?;
+    println!("{n} tokens written to {} in {:.1}s", out.display(), start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Loads `--data`: a token file from `tokenize` (memory-mapped) or UTF-8 text.
+fn load_dataset(
+    path: &std::path::Path,
+    tok: &ByteLevelBpeTokenizer,
+    separator: &str,
+    seq_len: usize,
+    batch_size: usize,
+    seed: u64,
+) -> Result<TextDataset> {
+    if ferrum_train::is_token_file(path) {
+        TextDataset::from_token_file(path, tok.vocab_size(), seq_len, batch_size, seed)
+    } else {
+        let separator = separator.replace("\\n", "\n");
+        TextDataset::from_file_with_separator(path, tok, &separator, seq_len, batch_size, seed)
+    }
+}
+
 #[derive(Args)]
 struct PretrainArgs {
-    /// UTF-8 training corpus.
+    /// Training corpus: UTF-8 text, or a token file written by `tokenize`.
     #[arg(long)]
     data: PathBuf,
     /// Tokenizer JSON produced by `train-tok`.
@@ -143,6 +206,10 @@ struct PretrainArgs {
     /// Tokens per sequence.
     #[arg(long, default_value_t = 128)]
     seq_len: usize,
+    /// Micro-batches per optimisation step (gradient accumulation). The effective batch is
+    /// --batch-size × --grad-accum sequences, with the memory of one micro-batch.
+    #[arg(long, default_value_t = 1)]
+    grad_accum: usize,
     /// Checkpoint directory.
     #[arg(long)]
     out_dir: PathBuf,
@@ -169,6 +236,16 @@ struct PretrainArgs {
     /// A literal `\n` in the value stands for a newline.
     #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
     doc_separator: String,
+    /// Fraction of the corpus (its last documents) held out for validation; 0 disables.
+    #[arg(long, default_value_t = 0.05)]
+    val_fraction: f64,
+    /// Report the validation loss every N steps (0 = only at the end).
+    #[arg(long, default_value_t = 100)]
+    eval_every: usize,
+    /// Windows of --seq-len tokens per periodic evaluation, evenly spaced over the held-out
+    /// set (the final evaluation uses all of them).
+    #[arg(long, default_value_t = 64)]
+    eval_windows: usize,
     /// Continue from the weights, optimizer state and step saved in --out-dir.
     /// --steps is the total for the whole run, including the steps already done.
     #[arg(long)]
@@ -177,10 +254,17 @@ struct PretrainArgs {
 
 fn pretrain(a: PretrainArgs) -> Result<()> {
     ensure!(a.steps > 0, "--steps must be positive");
+    ensure!(a.grad_accum > 0, "--grad-accum must be positive");
     let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
     let mut cfg = preset_config(&a.preset)?;
     cfg.vocab_size = tok.vocab_size();
-    ensure!(a.seq_len <= cfg.max_seq_len, "--seq-len {} exceeds the {} context of {}", a.seq_len, cfg.max_seq_len, a.preset);
+    ensure!(
+        a.seq_len <= cfg.max_seq_len,
+        "--seq-len {} exceeds the {} context of {}",
+        a.seq_len,
+        cfg.max_seq_len,
+        a.preset
+    );
 
     let (model, mut opt, start_step) = if a.resume {
         let model = load_checkpoint(&a.out_dir).with_context(|| format!("resuming from {}", a.out_dir.display()))?;
@@ -203,28 +287,45 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     // A resumed run draws a fresh batch stream (seeded by the start step) rather than
     // replaying the batches the interrupted run would have seen.
     let data_seed = a.seed.wrapping_add(start_step as u64);
-    let separator = a.doc_separator.replace("\\n", "\n");
-    let mut data = TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
+    let mut data = load_dataset(&a.data, &tok, &a.doc_separator, a.seq_len, a.batch_size, data_seed)?;
+    let val = if a.val_fraction > 0.0 {
+        Some(data.split_validation(a.val_fraction).context("holding out validation data (--val-fraction 0 disables)")?)
+    } else {
+        None
+    };
     eprintln!(
-        "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
+        "preset {} | {:.2}M params | vocab {} | {} train + {} validation tokens | batch {}x{}{}",
         a.preset,
         model.num_parameters() as f64 / 1e6,
         cfg.vocab_size,
         data.num_tokens(),
+        val.as_ref().map_or(0, Vec::len),
         a.batch_size,
-        a.seq_len
+        a.seq_len,
+        if a.grad_accum > 1 { format!(" x {} accumulated", a.grad_accum) } else { String::new() }
     );
+    let run_eval = |step: usize, windows: Option<usize>| -> Result<()> {
+        if let Some(val) = &val {
+            let s = evaluate(&model, val, a.seq_len, a.batch_size, windows)?;
+            println!(
+                "eval {step:>6}/{} | val loss {:.4} | val ppl {:.2} | {} tokens",
+                a.steps, s.loss, s.perplexity, s.tokens
+            );
+        }
+        Ok(())
+    };
 
     let warmup = ((a.steps as f32) * 0.05).ceil() as usize;
     let sched = CosineScheduler::new(a.lr, a.min_lr, warmup, a.steps);
-    let tokens_per_step = (a.batch_size * a.seq_len) as f64;
+    let tokens_per_step = (a.batch_size * a.seq_len * a.grad_accum) as f64;
     let start = Instant::now();
     let mut window = Instant::now();
     let mut last_logged = start_step;
     for step in start_step..a.steps {
-        let (inputs, targets) = data.next_batch();
+        let batches: Vec<(Vec<u32>, Vec<u32>)> = (0..a.grad_accum).map(|_| data.next_batch()).collect();
+        let micro: Vec<(&[u32], &[u32])> = batches.iter().map(|(i, t)| (&i[..], &t[..])).collect();
         let lr = sched.lr(step);
-        let stats = train_step(&model, &mut opt, &inputs, &targets, a.batch_size, a.seq_len, lr, a.clip);
+        let stats = train_step_accumulated(&model, &mut opt, &micro, a.batch_size, a.seq_len, lr, a.clip);
         ensure!(stats.loss.is_finite(), "loss diverged at step {step}");
         let done = step + 1;
         if done % a.log_every.max(1) == 0 || done == a.steps || step == start_step {
@@ -236,18 +337,76 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
             );
             window = Instant::now();
         }
+        if a.eval_every > 0 && done % a.eval_every == 0 && done != a.steps {
+            run_eval(done, Some(a.eval_windows))?;
+        }
         if a.save_every > 0 && done % a.save_every == 0 && done != a.steps {
             save_training_state(&a.out_dir, &model, &opt, done)?;
             eprintln!("checkpoint saved to {} at step {done}", a.out_dir.display());
         }
     }
     save_training_state(&a.out_dir, &model, &opt, a.steps)?;
+    run_eval(a.steps, None)?;
     println!(
         "trained steps {}..{} in {:.1}s; checkpoint written to {}",
         start_step + 1,
         a.steps,
         start.elapsed().as_secs_f64(),
         a.out_dir.display()
+    );
+    Ok(())
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    /// Checkpoint directory.
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Tokenizer JSON the checkpoint was trained with.
+    #[arg(long)]
+    tokenizer: PathBuf,
+    /// Text to evaluate on, or a token file (ideally data the model did not train on).
+    #[arg(long)]
+    data: PathBuf,
+    /// Tokens per window.
+    #[arg(long, default_value_t = 128)]
+    seq_len: usize,
+    /// Windows per forward pass.
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    /// Evaluate at most this many evenly spaced windows (default: all).
+    #[arg(long)]
+    max_windows: Option<usize>,
+    /// String that separates documents in --data (see `pretrain --doc-separator`).
+    #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+    doc_separator: String,
+}
+
+fn eval(a: EvalArgs) -> Result<()> {
+    let model = load_checkpoint(&a.checkpoint)?;
+    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
+    ensure!(
+        tok.vocab_size() == model.config.vocab_size,
+        "tokenizer vocab {} does not match checkpoint vocab {}",
+        tok.vocab_size(),
+        model.config.vocab_size
+    );
+    ensure!(
+        a.seq_len <= model.config.max_seq_len,
+        "--seq-len {} exceeds the model's {} context",
+        a.seq_len,
+        model.config.max_seq_len
+    );
+    ensure!(!a.doc_separator.is_empty(), "--doc-separator must not be empty");
+    let data = load_dataset(&a.data, &tok, &a.doc_separator, a.seq_len, a.batch_size, 0)?;
+    let start = Instant::now();
+    let s = evaluate(&model, data.tokens(), a.seq_len, a.batch_size, a.max_windows)?;
+    println!(
+        "loss {:.4} | perplexity {:.2} | {} tokens in {:.1}s",
+        s.loss,
+        s.perplexity,
+        s.tokens,
+        start.elapsed().as_secs_f64()
     );
     Ok(())
 }
@@ -262,7 +421,8 @@ fn chat(a: ChatArgs) -> Result<()> {
         model.config.vocab_size
     );
     let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
-    let mut engine = InferenceEngine::new(model, tok, sampler);
+    let mut engine =
+        InferenceEngine::on_device_with(model, tok, sampler, device::current(), gpu_weights(&a.gpu_weights));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write!(out, "{}", a.prompt)?;
@@ -305,7 +465,13 @@ fn bench(a: BenchArgs) -> Result<()> {
     let params = model.num_parameters();
     let mut rng = rand::rngs::StdRng::seed_from_u64(a.seed);
     let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.gen_range(0..cfg.vocab_size as u32)).collect();
-    let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+    let mut engine = InferenceEngine::on_device_with(
+        model,
+        ByteLevelBpeTokenizer::new(),
+        Sampler::greedy(),
+        device::current(),
+        gpu_weights(&a.gpu_weights),
+    );
 
     // Untimed warm-up: grows scratch to the prompt length and spins up worker threads.
     engine.prefill_into(&prompt);
