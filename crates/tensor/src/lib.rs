@@ -760,6 +760,34 @@ impl Tensor {
         })
     }
 
+    // ----- embedding --------------------------------------------------------------------------
+
+    /// Gathers rows of `weights` (`[V, D]`) for `indices`, producing `[indices.len(), D]`.
+    /// Backward scatter-adds into only the referenced rows.
+    pub fn embedding_lookup(weights: &Tensor, indices: &[u32]) -> Tensor {
+        let shape = weights.shape();
+        assert_eq!(shape.len(), 2, "embedding weights must be [V, D], got {shape:?}");
+        let (vocab, dim) = (shape[0], shape[1]);
+        let mut out = Vec::with_capacity(indices.len() * dim);
+        {
+            let w = weights.data();
+            for &id in indices {
+                let id = id as usize;
+                assert!(id < vocab, "token id {id} out of range for vocabulary of {vocab}");
+                out.extend_from_slice(&w[id * dim..(id + 1) * dim]);
+            }
+        }
+        let idx = indices.to_vec();
+        Tensor::from_op(out, &[indices.len(), dim], vec![weights.clone()], "embedding_lookup", move |g, _| {
+            let mut gw = vec![0.0; vocab * dim];
+            for (t, &id) in idx.iter().enumerate() {
+                let dst = &mut gw[id as usize * dim..][..dim];
+                dst.iter_mut().zip(&g[t * dim..(t + 1) * dim]).for_each(|(d, v)| *d += v);
+            }
+            vec![Some(gw)]
+        })
+    }
+
     // ----- elementary ops ---------------------------------------------------------------------
 
     /// `s · self`.
@@ -1013,7 +1041,7 @@ pub mod gradcheck {
                 continue;
             }
             let analytic = x.grad().unwrap_or_else(|| vec![0.0; x.numel()]);
-            for i in 0..x.numel() {
+            for (i, &a) in analytic.iter().enumerate() {
                 let orig = x.data()[i];
                 x.data_mut()[i] = orig + eps;
                 let plus = eval();
@@ -1021,7 +1049,6 @@ pub mod gradcheck {
                 let minus = eval();
                 x.data_mut()[i] = orig;
                 let numeric = ((plus - minus) / (2.0 * eps as f64)) as f32;
-                let a = analytic[i];
                 if (a - numeric).abs() > tol * (1.0 + numeric.abs()) {
                     return Err(format!("input {xi} element {i}: analytic {a} vs numeric {numeric}"));
                 }
@@ -1051,7 +1078,7 @@ mod tests {
     #[test]
     fn scale_sum_mean_gradients() {
         let x = param(&[3, 4], 1);
-        assert_grads(&[x.clone()], |t| t[0].scale(-2.5));
+        assert_grads(std::slice::from_ref(&x), |t| t[0].scale(-2.5));
         let s = x.sum();
         assert_eq!(s.shape(), Vec::<usize>::new());
         x.zero_grad();
@@ -1247,9 +1274,9 @@ mod tests {
     #[test]
     fn activation_gradients() {
         let x = param(&[3, 7], 30).scale(3.0).detach().requires_grad(true);
-        assert_grads(&[x.clone()], |t| t[0].silu());
-        assert_grads(&[x.clone()], |t| t[0].softmax());
-        assert_grads(&[x.clone()], |t| t[0].log_softmax());
+        assert_grads(std::slice::from_ref(&x), |t| t[0].silu());
+        assert_grads(std::slice::from_ref(&x), |t| t[0].softmax());
+        assert_grads(std::slice::from_ref(&x), |t| t[0].log_softmax());
         // Composition: softmax feeding a matmul, as in attention.
         let v = param(&[7, 2], 31);
         assert_grads(&[x, v], |t| t[0].softmax().matmul(&t[1]));
@@ -1296,10 +1323,10 @@ mod tests {
     #[test]
     fn shape_op_gradients() {
         let x = param(&[2, 3, 4], 40);
-        assert_grads(&[x.clone()], |t| t[0].transpose(1, 2));
-        assert_grads(&[x.clone()], |t| t[0].transpose(0, 2));
-        assert_grads(&[x.clone()], |t| t[0].reshape(&[6, 4]).transpose(0, 1));
-        assert_grads(&[x.clone()], |t| t[0].repeat_interleave(1, 2));
+        assert_grads(std::slice::from_ref(&x), |t| t[0].transpose(1, 2));
+        assert_grads(std::slice::from_ref(&x), |t| t[0].transpose(0, 2));
+        assert_grads(std::slice::from_ref(&x), |t| t[0].reshape(&[6, 4]).transpose(0, 1));
+        assert_grads(std::slice::from_ref(&x), |t| t[0].repeat_interleave(1, 2));
         assert_grads(&[x], |t| t[0].repeat_interleave(2, 3).mul(&t[0].repeat_interleave(2, 3)));
     }
 
@@ -1307,6 +1334,26 @@ mod tests {
     #[should_panic(expected = "changes element count")]
     fn reshape_rejects_wrong_numel() {
         let _ = Tensor::zeros(&[2, 3]).reshape(&[4]);
+    }
+
+    #[test]
+    fn embedding_lookup_gathers_and_scatter_adds() {
+        let w = Tensor::from_fn(&[4, 2], |i| i as f32).requires_grad(true);
+        let e = Tensor::embedding_lookup(&w, &[2, 0, 2]);
+        assert_eq!(e.shape(), vec![3, 2]);
+        assert_eq!(e.to_vec(), vec![4., 5., 0., 1., 4., 5.]);
+        e.sum().backward();
+        // Row 2 used twice, row 0 once, rows 1 and 3 untouched.
+        assert_eq!(w.grad().unwrap(), vec![1., 1., 0., 0., 2., 2., 0., 0.]);
+
+        let w2 = param(&[5, 3], 50);
+        assert_grads(&[w2], |t| Tensor::embedding_lookup(&t[0], &[4, 1, 1, 0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn embedding_lookup_rejects_bad_ids() {
+        let _ = Tensor::embedding_lookup(&Tensor::zeros(&[3, 2]), &[3]);
     }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
