@@ -365,6 +365,7 @@ dependencies = [
  "ferrum-model",
  "ferrum-tensor",
  "ferrum-tokenizer",
+ "half",
  "rand",
 ]
 
