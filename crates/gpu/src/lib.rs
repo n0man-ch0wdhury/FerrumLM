@@ -159,6 +159,8 @@ pub struct GpuContext {
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
     /// Once set, the device is treated as unusable and every operation returns it.
     fault: Arc<Mutex<Option<String>>>,
+    /// Whether the kernels' workgroup reductions use subgroup operations.
+    subgroups: bool,
 }
 
 /// A device-resident buffer of `f32` (or `u32`) elements.
@@ -194,6 +196,14 @@ impl fmt::Debug for GpuContext {
 /// count as a GPU. Only for testing the GPU code paths on machines without a GPU (CI): a
 /// software adapter is far slower than the CPU backend.
 pub const ALLOW_SOFTWARE_GPU_ENV: &str = "FERRUM_ALLOW_SOFTWARE_GPU";
+
+/// `FERRUM_GPU_SUBGROUPS=0` makes the kernels use shared-memory reductions even when the
+/// adapter supports subgroups (to compare the two, or to work around a driver bug).
+pub const GPU_SUBGROUPS_ENV: &str = "FERRUM_GPU_SUBGROUPS";
+
+fn subgroups_disabled() -> bool {
+    std::env::var(GPU_SUBGROUPS_ENV).is_ok_and(|v| v == "0")
+}
 
 fn software_gpu_allowed() -> bool {
     std::env::var(ALLOW_SOFTWARE_GPU_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
@@ -235,8 +245,10 @@ impl GpuContext {
             .ok_or_else(|| GpuError::Unavailable("no hardware Vulkan/Metal/DX12 adapter found".into()))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
+        let subgroups = adapter.features().contains(wgpu::Features::SUBGROUP) && !subgroups_disabled();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ferrum"),
+            required_features: if subgroups { wgpu::Features::SUBGROUP } else { wgpu::Features::empty() },
             required_limits: limits.clone(),
             ..Default::default()
         }))
@@ -285,7 +297,8 @@ impl GpuContext {
         });
         let matmul_f16 = pipeline(&module_f16, "main");
         // Kernels with whole-workgroup reductions get the prelude that implements them.
-        let reduce = include_str!("shaders/reduce.wgsl");
+        let reduce =
+            if subgroups { include_str!("shaders/reduce_subgroup.wgsl") } else { include_str!("shaders/reduce.wgsl") };
         let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("transformer"),
             source: wgpu::ShaderSource::Wgsl(format!("{reduce}{}", include_str!("shaders/transformer.wgsl")).into()),
@@ -333,6 +346,7 @@ impl GpuContext {
             kernels,
             pool: Mutex::new(HostPool::default()),
             fault,
+            subgroups,
         })
     }
 
@@ -346,13 +360,20 @@ impl GpuContext {
     }
 
     /// Adapter name, e.g. "NVIDIA GeForce RTX 2050".
+    /// Whether the kernels reduce with subgroup operations (adapter support, unless
+    /// `FERRUM_GPU_SUBGROUPS=0`) rather than shared-memory trees.
+    pub fn uses_subgroups(&self) -> bool {
+        self.subgroups
+    }
+
     pub fn adapter_name(&self) -> &str {
         &self.info.name
     }
 
     /// Human-readable adapter description: name, type and API.
     pub fn description(&self) -> String {
-        format!("{} ({:?}, {:?})", self.info.name, self.info.device_type, self.info.backend)
+        let subgroups = if self.subgroups { ", subgroups" } else { "" };
+        format!("{} ({:?}, {:?}{subgroups})", self.info.name, self.info.device_type, self.info.backend)
     }
 
     /// Largest storage buffer the device can bind, in bytes.

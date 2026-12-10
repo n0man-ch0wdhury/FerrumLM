@@ -92,7 +92,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --release --locked
+      - name: Test (subgroup reductions, if the driver has them)
+        run: cargo test --workspace --release --locked
+      - name: Test GPU code with shared-memory reductions
+        env:
+          FERRUM_GPU_SUBGROUPS: "0"
+        run: cargo test --release --locked -p ferrum-gpu -p ferrum-tensor -p ferrum-infer
 
   msrv:
     name: build on the minimum supported Rust (1.90)
