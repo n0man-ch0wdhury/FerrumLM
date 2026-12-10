@@ -137,7 +137,7 @@ through host memory. These figures depend on the machine, so run `bench` to meas
 
 ## Testing
 
-`cargo test --workspace` runs 120 unit tests, including:
+`cargo test --workspace` runs 132 unit tests, including:
 
 * finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE,
   cross-entropy, causal attention), and the fused attention matching the unfused graph,
