@@ -11,7 +11,7 @@
 //! See `docs/04-transformer-blocks.md`.
 
 use anyhow::{ensure, Result};
-use ferrum_tensor::Tensor;
+use ferrum_tensor::{kernels, Tensor};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -341,6 +341,66 @@ impl Rope {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// SwiGLU feed-forward
+// ---------------------------------------------------------------------------------------------
+
+/// Scratch buffers for the SwiGLU kernel path (`[capacity, ffn_dim]` each).
+#[derive(Debug, Default)]
+pub struct FfnScratch {
+    /// Gate activations, then `silu(gate) ⊙ up`.
+    pub gate: Vec<f32>,
+    /// Up-projection activations.
+    pub up: Vec<f32>,
+}
+
+/// `(silu(x W_gate) ⊙ (x W_up)) W_down`, no biases.
+#[derive(Clone)]
+pub struct SwiGlu {
+    /// `[d_model, ffn_dim]`
+    pub w_gate: Tensor,
+    /// `[d_model, ffn_dim]`
+    pub w_up: Tensor,
+    /// `[ffn_dim, d_model]`
+    pub w_down: Tensor,
+    d_model: usize,
+    ffn_dim: usize,
+}
+
+impl SwiGlu {
+    /// Initialises the three projections; `w_down` uses the depth-scaled std.
+    pub fn new(cfg: &ModelConfig, init: &mut Initializer) -> Self {
+        let resid_std = INIT_STD / (2.0 * cfg.n_layers as f32).sqrt();
+        Self {
+            w_gate: init.normal(&[cfg.d_model, cfg.ffn_dim], INIT_STD),
+            w_up: init.normal(&[cfg.d_model, cfg.ffn_dim], INIT_STD),
+            w_down: init.normal(&[cfg.ffn_dim, cfg.d_model], resid_std),
+            d_model: cfg.d_model,
+            ffn_dim: cfg.ffn_dim,
+        }
+    }
+
+    /// Graph path: `x` is `[..., d_model]`.
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let gate = x.matmul(&self.w_gate).silu();
+        let up = x.matmul(&self.w_up);
+        gate.mul(&up).matmul(&self.w_down)
+    }
+
+    /// Kernel path over `n` rows of `x` (`[n, d_model]`) into `out` (`[n, d_model]`).
+    pub fn forward_rows(&self, n: usize, x: &[f32], s: &mut FfnScratch, out: &mut [f32]) {
+        let (wg, wu, wd) = (self.w_gate.data(), self.w_up.data(), self.w_down.data());
+        let (d, ffn) = (self.d_model, self.ffn_dim);
+        let (gate, up) = (&mut s.gate[..n * ffn], &mut s.up[..n * ffn]);
+        kernels::gemm(n, d, ffn, x, false, &wg, false, gate, false);
+        kernels::gemm(n, d, ffn, x, false, &wu, false, up, false);
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            *g = kernels::silu(*g) * u;
+        }
+        kernels::gemm(n, ffn, d, gate, false, &wd, false, &mut out[..n * d], false);
+    }
+}
+
 /// `1 / sqrt(mean(row²) + ε)`.
 #[inline]
 fn rms_inverse(row: &[f32], eps: f32) -> f32 {
@@ -472,6 +532,25 @@ mod tests {
         let rope = Rope::new(6, 16, 10_000.0);
         let x = rand_tensor(&[2, 3, 2, 6], 6);
         assert_grads(&[x], |t| rope.apply(&t[0], 3));
+    }
+
+    #[test]
+    fn swiglu_graph_and_kernel_paths_agree_and_backprop() {
+        let cfg = ModelConfig::tiny_test();
+        let ffn = SwiGlu::new(&cfg, &mut Initializer::new(1));
+        let x = rand_tensor(&[2, 3, cfg.d_model], 7);
+        let y = ffn.forward(&x);
+        assert_eq!(y.shape(), vec![2, 3, cfg.d_model]);
+        let mut s = FfnScratch { gate: vec![0.0; 6 * cfg.ffn_dim], up: vec![0.0; 6 * cfg.ffn_dim] };
+        let mut out = vec![0.0; 6 * cfg.d_model];
+        ffn.forward_rows(6, &x.to_vec(), &mut s, &mut out);
+        for (a, b) in out.iter().zip(y.to_vec()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        y.sum().backward();
+        for w in [&ffn.w_gate, &ffn.w_up, &ffn.w_down] {
+            assert!(w.grad().unwrap().iter().any(|g| *g != 0.0));
+        }
     }
 
     #[test]
