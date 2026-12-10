@@ -366,7 +366,7 @@ impl GpuRunner {
     }
 
     /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
-    /// Single-token decode replays a cached [`GpuPlan`]; prompts are recorded once.
+    /// Single-token decode replays a cached [`GpuPlan`]; a prompt is recorded into a one-off plan.
     fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
         let n = tokens.len();
         if n > self.act.cap {
@@ -385,9 +385,8 @@ impl GpuRunner {
             plan.run(self.ctx);
             self.decode_plan = Some(plan);
         } else {
-            let mut batch = self.ctx.batch();
-            self.record(&mut batch, n, start_pos)?;
-            batch.submit();
+            // One-off plan: a single compute pass and one parameter buffer for the prompt.
+            GpuPlan::build(self.ctx, |b| self.record(b, n, start_pos))?.run(self.ctx);
         }
         self.ctx.read(&self.logits, 0, &mut logits_out[..self.cfg.vocab_size])
     }
