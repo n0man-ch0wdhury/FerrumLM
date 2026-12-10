@@ -56,16 +56,20 @@ depends on the path:
   where it really runs. A CPU request never opens the GPU.
 * **Inference forward passes**: a GPU error returned to the engine switches it to the CPU for
   good. It rebuilds the KV-cache from the token history and returns the correct logits for
-  the failing call, with a warning on stderr. Three kinds of error are returned this way:
+  the failing call, with a warning on stderr. Four kinds of error are returned this way:
   * an allocation failing with out-of-memory (for example when a longer prompt grows the
     activation buffers), caught with an error scope,
   * a dispatch or buffer exceeding a device limit,
-  * a failed readback.
+  * a failed readback,
+  * an asynchronous device error (below).
 
-  Errors that wgpu raises asynchronously after a submit, such as a validation error or a
-  lost device, are not returned to the engine. They reach wgpu's default uncaptured-error
-  handler, which panics. Covering those would need an error scope around every submit, or
-  a device-lost callback.
+  Errors that wgpu raises asynchronously, such as a validation error found at submit or a
+  lost device, would by default reach wgpu's uncaptured-error handler, which panics.
+  `GpuContext` installs its own handler and a device-lost callback, which record the first
+  such error. `GpuContext::health()` reports it, and every later operation returns it,
+  including the readback that ends each inference step. The engine therefore falls back on
+  the very step that hit the error, and a context that failed this way stays failed
+  instead of returning results from a broken device.
 
 `ferrum-cli --device gpu` exits with an error if no GPU can be opened at all.
 

@@ -13,7 +13,7 @@
 //! See `docs/07-gpu-backend.md`.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
@@ -145,6 +145,9 @@ pub struct GpuContext {
     matmul: wgpu::ComputePipeline,
     kernels: Pipelines,
     pool: Mutex<HostPool>,
+    /// First asynchronous device error (validation error, device loss) reported by wgpu.
+    /// Once set, the device is treated as unusable and every operation returns it.
+    fault: Arc<Mutex<Option<String>>>,
 }
 
 /// A device-resident buffer of `f32` (or `u32`) elements.
@@ -214,6 +217,18 @@ impl GpuContext {
         }))
         .map_err(|e| GpuError::Unavailable(format!("{}: {e}", info.name)))?;
 
+        // wgpu's default handlers panic. Record the first error instead: the next operation
+        // (normally the readback that ends every GPU step) returns it, and callers fall back
+        // to the CPU.
+        let fault: Arc<Mutex<Option<String>>> = Arc::default();
+        let record = |fault: &Arc<Mutex<Option<String>>>, msg: String| {
+            fault.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(msg);
+        };
+        let f = fault.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| record(&f, e.to_string())));
+        let f = fault.clone();
+        device.set_device_lost_callback(move |reason, msg| record(&f, format!("device lost ({reason:?}): {msg}")));
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("matmul"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/matmul.wgsl").into()),
@@ -242,7 +257,16 @@ impl GpuContext {
             add_assign: pipeline(&tf, "add_assign"),
             embed: pipeline(&tf, "embed"),
         };
-        Ok(Self { device, queue, info, limits, matmul, kernels, pool: Mutex::new(HostPool::default()) })
+        Ok(Self { device, queue, info, limits, matmul, kernels, pool: Mutex::new(HostPool::default()), fault })
+    }
+
+    /// `Err` once wgpu has reported an asynchronous error (a validation error or a lost
+    /// device). The context then stays unusable: every later operation fails the same way.
+    pub fn health(&self) -> Result<(), GpuError> {
+        match &*self.fault.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => Ok(()),
+            Some(msg) => Err(GpuError::Device(msg.clone())),
+        }
     }
 
     /// Adapter name, e.g. "NVIDIA GeForce RTX 2050".
@@ -352,6 +376,7 @@ impl GpuContext {
             }
             return Ok(());
         }
+        self.health()?;
         self.check_len("A", a_len)?;
         self.check_len("B", b_len)?;
         self.check_len("C", c_len)?;
@@ -372,12 +397,14 @@ impl GpuContext {
         self.encode_matmul(&mut encoder, dims, (0, 0, 0), &ab, &bb, &cb)?;
         encoder.copy_buffer_to_buffer(&cb, 0, &sb, 0, c_len as u64 * 4);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)
+        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)?;
+        self.health()
     }
 
     // ----- device-resident buffers -----------------------------------------------------------
 
     fn create(&self, len: usize, label: &str) -> Result<wgpu::Buffer, GpuError> {
+        self.health()?;
         self.check_len(label, len)?;
         use wgpu::BufferUsages as U;
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -418,8 +445,12 @@ impl GpuContext {
     }
 
     /// Waits for queued work and copies elements `offset..offset + out.len()` into `out`.
+    ///
+    /// Also returns any asynchronous error raised by work submitted before it (see
+    /// [`GpuContext::health`]), so a step that ends in a readback never yields bad data.
     pub fn read(&self, buf: &GpuBuffer, offset: usize, out: &mut [f32]) -> Result<(), GpuError> {
         assert!(offset + out.len() <= buf.len, "read past the end of a GPU buffer");
+        self.health()?;
         if out.is_empty() {
             return Ok(());
         }
@@ -434,7 +465,8 @@ impl GpuContext {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
         encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)
+        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)?;
+        self.health()
     }
 
     /// Starts recording a batch of kernels.
@@ -939,6 +971,47 @@ mod tests {
             }
         })
         .as_ref()
+    }
+
+    /// A private context, for tests that deliberately break the device.
+    fn own_gpu(what: &str) -> Option<GpuContext> {
+        gpu()?; // honours FERRUM_REQUIRE_GPU and prints the skip message once
+        match GpuContext::new() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("skipping {what}: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn asynchronous_validation_error_is_returned_not_panicked() {
+        let Some(ctx) = own_gpu("validation error test") else { return };
+        let (a, b) = (ctx.upload(&[1.0; 8], "a").unwrap(), ctx.zeros(4, "b").unwrap());
+        let mut out = [0.0f32; 4];
+        ctx.read(&a, 0, &mut out).unwrap();
+        // A copy past the end of `b` fails wgpu validation when the batch is submitted.
+        let mut batch = ctx.batch();
+        batch.copy((&a, 0), (&b, 0), 8);
+        batch.submit();
+        let err = ctx.read(&b, 0, &mut out).unwrap_err();
+        assert!(matches!(err, GpuError::Device(_)), "{err}");
+        // The context stays failed rather than returning results from a broken device.
+        assert!(ctx.read(&a, 0, &mut out).is_err());
+        assert!(ctx.zeros(4, "c").is_err());
+        let dims = MatmulDims::single(2, 2, 2, false, false, false);
+        assert!(ctx.matmul(&dims, &[1.0; 4], &[1.0; 4], &mut [0.0; 4]).is_err());
+    }
+
+    #[test]
+    fn lost_device_is_returned_not_panicked() {
+        let Some(ctx) = own_gpu("device loss test") else { return };
+        let a = ctx.upload(&[1.0; 4], "a").unwrap();
+        ctx.device.destroy();
+        let mut out = [0.0f32; 4];
+        let err = ctx.read(&a, 0, &mut out).unwrap_err();
+        assert!(matches!(err, GpuError::Device(_)), "{err}");
     }
 
     pub(crate) fn pseudo(n: usize, seed: u32) -> Vec<f32> {
