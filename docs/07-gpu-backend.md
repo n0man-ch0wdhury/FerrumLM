@@ -136,12 +136,38 @@ Per forward pass, only token ids go up (`n × 4` bytes) and one logits row comes
 | Kernel (`transformer.wgsl`) | Work split |
 | --- | --- |
 | `embed` | one invocation per output element |
-| `rms_norm` | one 256-wide workgroup per row, tree reduction in shared memory |
+| `rms_norm` | one 256-wide workgroup per row, `wg_sum` reduction |
 | `gemv` (decode, `m = 1`) | 16 output columns × 16 k-slices per workgroup, shared-memory reduction |
 | SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
 | `rope` | one invocation per rotated pair, in place |
-| `attention` | one workgroup per (query head, token): scores → max → exp/sum → weighted V, causal over cache rows `0..=pos` |
+| `attention` | one workgroup per (query head, token): scores → `wg_max` → exp/`wg_sum` → weighted V, causal over cache rows `0..=pos` |
 | `silu_mul`, `add_assign` | one invocation per element |
+
+**Fused decode kernels (`decode.wgsl`).** A single-token step does not use the table above
+layer by layer. It runs four dispatches per layer instead of thirteen:
+
+| Dispatch | Replaces |
+| --- | --- |
+| `norm_qkv_rope` | `rms_norm`, Q/K/V `gemv`s, two `rope`s; K and V land in their cache rows |
+| `attention` | (unchanged) |
+| output projection, accumulating into `x` | `gemv` + `add_assign` |
+| `norm_swiglu` | `rms_norm`, gate and up `gemv`s, `silu_mul` |
+| down projection, accumulating into `x` | `gemv` + `add_assign` |
+
+RMSNorm folds into the product: `Σ_q (x_q·r·γ_q)·W_qj = r·Σ_q (x_q·γ_q)·W_qj`, so the
+reciprocal RMS is reduced alongside the dot products and applied once. Each invocation
+computes a column pair, which RoPE needs and which is exactly one packed word with f16
+weights. They therefore require even widths and offsets, which every preset has. A model
+with an odd width keeps the general kernels; a test covers that fallback. Prompts
+(prefill) also keep them, since the SGEMM is the better shape there.
+
+**Workgroup reductions.** Whole-workgroup sums and maxima (`wg_sum`, `wg_max`) come from a
+prelude prepended to the kernel modules. When the adapter supports subgroups
+(`wgpu::Features::SUBGROUP`; most Vulkan, DX12 and Metal GPUs, and lavapipe), it is
+`reduce_subgroup.wgsl`: `subgroupAdd`/`subgroupMax`, then one barrier to combine one
+partial per subgroup. Otherwise it is `reduce.wgsl`, an 8-level shared-memory tree.
+`FERRUM_GPU_SUBGROUPS=0` forces the tree; CI tests both. The adapter description ends in
+`, subgroups` when they are in use.
 
 **f16 weights.** `InferenceEngine::on_device_with(.., GpuWeights::F16)` (`chat` and
 `bench --gpu-weights f16`, their default) stores the projection buffer as f16 pairs packed
@@ -205,11 +231,28 @@ RTX 2050 (4 GB GDDR6, Vulkan) against a 12-thread CPU:
 | nano  | 7.8 ms  | 626 tok/s | 32 ms | 372 tok/s |
 | small | 14.6 ms | 310 tok/s | 68 ms | 145 tok/s |
 
+(Measured before the fused decode kernels; see below.)
+
 With f16 projection weights (`--gpu-weights f16`), decode rises to about 640–670 tok/s
 (nano) and 385–395 tok/s (small), and prefill is unchanged. These models are small enough
 that per-dispatch overhead, not weight bandwidth, bounds decode. The gain therefore grows
 with model size (+7% for nano, +24% for small), and is far from the 2× that halving the
 bytes would give a bandwidth-bound model.
+
+**Fused decode.** Cutting dispatches per layer from 13 to 4 (residual adds folded into the
+projections, then the two fused kernels) raised GPU decode, measured with
+`--prompt-len 128 --gen-tokens 256` (median of three runs):
+
+| Preset, weights | Before | Residual fold | Fused kernels |
+| --- | --- | --- | --- |
+| nano, f32  | 545 tok/s | 553 | 657 (+21%) |
+| nano, f16  | 591 tok/s | 609 | 743 (+26%) |
+| small, f32 | 303 tok/s | 326 | 361 (+19%) |
+| small, f16 | 348 tok/s | 383 | 449 (+29%) |
+
+Subgroup reductions change little on this GPU: within run-to-run noise at a 128-token
+prompt, and about +2% for `small` decoding at 256–1016 tokens of context, where attention's
+reductions grow. The barriers they remove were not the bottleneck.
 
 `cargo run --release -p ferrum-gpu --example matmul_bench` reports 0.9–1.3 TFLOP/s for
 device-resident SGEMM (1024³: about 1.07 TFLOP/s).

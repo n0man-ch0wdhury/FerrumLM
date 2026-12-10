@@ -160,8 +160,11 @@ package `mesa-vulkan-drivers`). Software adapters are never chosen by default, s
 FERRUM_ALLOW_SOFTWARE_GPU=1 FERRUM_REQUIRE_GPU=1 cargo test --workspace --release
 ```
 
+GPU reductions use subgroup operations when the adapter has them; `FERRUM_GPU_SUBGROUPS=0`
+forces the shared-memory fallback.
+
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, docs, the tests on the CPU and on
-lavapipe, a build on the minimum Rust (1.90), Windows and macOS, and `cargo deny`.
+lavapipe (with and without subgroups), a build on the minimum Rust (1.90), Windows and macOS, and `cargo deny`.
 
 ## Documentation
 
