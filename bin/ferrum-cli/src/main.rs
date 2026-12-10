@@ -17,7 +17,7 @@ use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
-    evaluate, load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig,
+    evaluate, load_checkpoint, load_training_state, save_training_state, train_step_accumulated, AdamW, AdamWConfig,
     CosineScheduler, TextDataset,
 };
 use rand::{Rng, SeedableRng};
@@ -148,6 +148,10 @@ struct PretrainArgs {
     /// Tokens per sequence.
     #[arg(long, default_value_t = 128)]
     seq_len: usize,
+    /// Micro-batches per optimisation step (gradient accumulation). The effective batch is
+    /// --batch-size × --grad-accum sequences, with the memory of one micro-batch.
+    #[arg(long, default_value_t = 1)]
+    grad_accum: usize,
     /// Checkpoint directory.
     #[arg(long)]
     out_dir: PathBuf,
@@ -192,6 +196,7 @@ struct PretrainArgs {
 
 fn pretrain(a: PretrainArgs) -> Result<()> {
     ensure!(a.steps > 0, "--steps must be positive");
+    ensure!(a.grad_accum > 0, "--grad-accum must be positive");
     let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
     let mut cfg = preset_config(&a.preset)?;
     cfg.vocab_size = tok.vocab_size();
@@ -233,14 +238,15 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
         None
     };
     eprintln!(
-        "preset {} | {:.2}M params | vocab {} | {} train + {} validation tokens | batch {}x{}",
+        "preset {} | {:.2}M params | vocab {} | {} train + {} validation tokens | batch {}x{}{}",
         a.preset,
         model.num_parameters() as f64 / 1e6,
         cfg.vocab_size,
         data.num_tokens(),
         val.as_ref().map_or(0, Vec::len),
         a.batch_size,
-        a.seq_len
+        a.seq_len,
+        if a.grad_accum > 1 { format!(" x {} accumulated", a.grad_accum) } else { String::new() }
     );
     let run_eval = |step: usize, windows: Option<usize>| -> Result<()> {
         if let Some(val) = &val {
@@ -255,14 +261,15 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
 
     let warmup = ((a.steps as f32) * 0.05).ceil() as usize;
     let sched = CosineScheduler::new(a.lr, a.min_lr, warmup, a.steps);
-    let tokens_per_step = (a.batch_size * a.seq_len) as f64;
+    let tokens_per_step = (a.batch_size * a.seq_len * a.grad_accum) as f64;
     let start = Instant::now();
     let mut window = Instant::now();
     let mut last_logged = start_step;
     for step in start_step..a.steps {
-        let (inputs, targets) = data.next_batch();
+        let batches: Vec<(Vec<u32>, Vec<u32>)> = (0..a.grad_accum).map(|_| data.next_batch()).collect();
+        let micro: Vec<(&[u32], &[u32])> = batches.iter().map(|(i, t)| (&i[..], &t[..])).collect();
         let lr = sched.lr(step);
-        let stats = train_step(&model, &mut opt, &inputs, &targets, a.batch_size, a.seq_len, lr, a.clip);
+        let stats = train_step_accumulated(&model, &mut opt, &micro, a.batch_size, a.seq_len, lr, a.clip);
         ensure!(stats.loss.is_finite(), "loss diverged at step {step}");
         let done = step + 1;
         if done % a.log_every.max(1) == 0 || done == a.steps || step == start_step {

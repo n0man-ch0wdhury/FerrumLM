@@ -33,6 +33,8 @@ cargo run --release -p ferrum-cli -- pretrain \
 #    Add --save-every N to checkpoint during the run, and --resume to continue an
 #    interrupted run from --out-dir. --doc-separator '<|endoftext|>' keeps blank lines
 #    (paragraph breaks) inside documents; the default separator is a blank line.
+#    --grad-accum N trains on N micro-batches per step: an N× larger effective batch with
+#    the memory of one micro-batch.
 #    The last 5% of the corpus is held out (--val-fraction) and the validation loss and
 #    perplexity are printed every --eval-every steps and at the end.
 

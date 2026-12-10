@@ -219,8 +219,20 @@ out-of-range `optimizer_steps` is a clean error.
 `--steps` is the total for the whole run, so the learning-rate schedule continues where it
 stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
 
+### Gradient accumulation
+
+`train_step_accumulated(model, opt, micro_batches, ...)` runs forward and backward on each
+micro-batch in turn. Each loss is scaled by `1/N` before `backward()`, and parameter
+gradients add up across backward passes. The summed gradient therefore equals that of one
+batch `N` times larger, and only one micro-batch's graph is alive at a time. Then come one
+clip, one AdamW update and one zero-grad. `pretrain --grad-accum N` uses it. The effective
+batch is `--batch-size × N` sequences, and the peak memory is that of `--batch-size`.
+`train_step` is the `N = 1` case.
+
 ## 7. Tests
 
+* **Gradient accumulation:** two micro-batches of 2 give the same loss, gradient norm and
+  updated weights as one batch of 4 (to `1e-5`).
 * **Validation:** the split starts at a `<BOS>`, loses no tokens, and refuses a corpus too
   small for a window on each side. `evaluate` equals the training loss on the same windows
   and leaves every gradient empty.

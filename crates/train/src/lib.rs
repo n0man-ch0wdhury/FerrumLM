@@ -424,16 +424,41 @@ pub fn train_step(
     lr: f32,
     max_grad_norm: f32,
 ) -> StepStats {
-    let logits = model.forward(inputs, batch, seq);
-    let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
-    let value = loss.item();
-    loss.backward();
-    drop(loss);
-    drop(logits);
+    train_step_accumulated(model, opt, &[(inputs, targets)], batch, seq, lr, max_grad_norm)
+}
+
+/// One optimisation step over several micro-batches (gradient accumulation): each
+/// micro-batch's loss is scaled by `1 / micro_batches.len()` and back-propagated, so the
+/// gradients add up to those of one batch `micro_batches.len()` times larger, while only one
+/// micro-batch's activations are alive at a time. Then clip, AdamW update and zero-grad.
+/// The returned loss is the mean over the micro-batches.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_accumulated(
+    model: &FerrumForCausalLM,
+    opt: &mut AdamW,
+    micro_batches: &[(&[u32], &[u32])],
+    batch: usize,
+    seq: usize,
+    lr: f32,
+    max_grad_norm: f32,
+) -> StepStats {
+    assert!(!micro_batches.is_empty(), "need at least one micro-batch");
+    let scale = 1.0 / micro_batches.len() as f32;
+    let mut total = 0.0f64;
+    for &(inputs, targets) in micro_batches {
+        let logits = model.forward(inputs, batch, seq);
+        let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
+        total += loss.item() as f64;
+        if micro_batches.len() == 1 {
+            loss.backward();
+        } else {
+            loss.scale(scale).backward();
+        }
+    }
     let grad_norm = clip_grad_norm(&model.parameters(), max_grad_norm);
     opt.step(lr);
     opt.zero_grad();
-    StepStats { loss: value, grad_norm }
+    StepStats { loss: (total * scale as f64) as f32, grad_norm }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -960,6 +985,32 @@ mod tests {
         save_checkpoint(plain.path(), &model).unwrap();
         let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
         assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
+    }
+
+    #[test]
+    fn gradient_accumulation_matches_one_large_batch() {
+        let cfg = ModelConfig::tiny_test();
+        let seq: Vec<u32> = (0..64).map(|i| ((i * 11 + 5) % 250) as u32).collect();
+        let (rows_in, rows_tg): (Vec<&[u32]>, Vec<&[u32]>) =
+            (0..4).map(|r| (&seq[r * 15..r * 15 + 8], &seq[r * 15 + 1..r * 15 + 9])).unzip();
+
+        let big = FerrumForCausalLM::new(cfg.clone(), 4).unwrap();
+        let mut big_opt = AdamW::new(big.parameters(), AdamWConfig::default());
+        let (inputs, targets) = (rows_in.concat(), rows_tg.concat());
+        let big_stats = train_step(&big, &mut big_opt, &inputs, &targets, 4, 8, 1e-2, 1.0);
+
+        let acc = FerrumForCausalLM::new(cfg, 4).unwrap();
+        let mut acc_opt = AdamW::new(acc.parameters(), AdamWConfig::default());
+        let (i01, t01, i23, t23) =
+            (rows_in[..2].concat(), rows_tg[..2].concat(), rows_in[2..].concat(), rows_tg[2..].concat());
+        let acc_stats = train_step_accumulated(&acc, &mut acc_opt, &[(&i01, &t01), (&i23, &t23)], 2, 8, 1e-2, 1.0);
+
+        assert!((big_stats.loss - acc_stats.loss).abs() < 1e-5, "{big_stats:?} vs {acc_stats:?}");
+        assert!((big_stats.grad_norm - acc_stats.grad_norm).abs() < 1e-4, "{big_stats:?} vs {acc_stats:?}");
+        for ((name, a), (_, b)) in big.named_parameters().iter().zip(acc.named_parameters()) {
+            let diff = a.to_vec().iter().zip(b.to_vec()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(diff < 1e-5, "{name} differs by {diff}");
+        }
     }
 
     #[test]
