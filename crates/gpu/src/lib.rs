@@ -448,10 +448,86 @@ impl GpuContext {
     }
 }
 
-/// Records kernels into one command buffer; [`GpuBatch::submit`] sends them to the queue.
-pub struct GpuBatch<'a> {
-    ctx: &'a GpuContext,
-    encoder: wgpu::CommandEncoder,
+// ---------------------------------------------------------------------------------------------
+// Kernel recording
+// ---------------------------------------------------------------------------------------------
+
+/// A compute kernel of this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    /// Tiled, batched SGEMM.
+    Matmul,
+    /// Single-row matrix product.
+    Gemv,
+    /// Row-wise RMSNorm.
+    RmsNorm,
+    /// Rotary position embedding (in place).
+    Rope,
+    /// Causal GQA over the KV-cache.
+    Attention,
+    /// SwiGLU gating `a = silu(a) · b`.
+    SiluMul,
+    /// Residual add `a += b`.
+    AddAssign,
+    /// Embedding gather.
+    Embed,
+}
+
+/// Every kernel takes a 16-word uniform block (kernels using fewer words ignore the rest).
+pub type KernelParams = [u32; 16];
+
+/// Bytes of one uniform parameter block.
+const PARAM_BYTES: u64 = 64;
+
+fn params8(p: [u32; 8]) -> KernelParams {
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&p);
+    out
+}
+
+impl GpuContext {
+    fn pipeline(&self, kernel: Kernel) -> &wgpu::ComputePipeline {
+        let k = &self.kernels;
+        match kernel {
+            Kernel::Matmul => &self.matmul,
+            Kernel::Gemv => &k.gemv,
+            Kernel::RmsNorm => &k.rms_norm,
+            Kernel::Rope => &k.rope,
+            Kernel::Attention => &k.attention,
+            Kernel::SiluMul => &k.silu_mul,
+            Kernel::AddAssign => &k.add_assign,
+            Kernel::Embed => &k.embed,
+        }
+    }
+
+    /// Bind group: binding 0 = 64-byte parameter block at `uniform_offset`, then `buffers`.
+    fn bind_group(&self, kernel: Kernel, uniform: &wgpu::Buffer, uniform_offset: u64, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: uniform,
+                offset: uniform_offset,
+                size: wgpu::BufferSize::new(PARAM_BYTES),
+            }),
+        }];
+        for (i, b) in buffers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.as_entire_binding() });
+        }
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline(kernel).get_bind_group_layout(0),
+            entries: &entries,
+        })
+    }
+}
+
+/// Destination for recorded kernels: an immediate command buffer ([`GpuBatch`]) or a
+/// replayable plan ([`PlanBuilder`] / [`PlanUpdater`]).
+pub trait KernelSink {
+    /// The device kernels are recorded for.
+    fn context(&self) -> &GpuContext;
+    /// Records one dispatch of `kernel` over `groups` workgroups.
+    fn emit(&mut self, kernel: Kernel, params: KernelParams, buffers: &[&GpuBuffer], groups: (u32, u32, u32));
 }
 
 /// Workgroups needed to cover `n` invocations of a 256-wide 1-D kernel.
@@ -459,62 +535,44 @@ fn groups_256(n: usize) -> u32 {
     n.div_ceil(256) as u32
 }
 
-impl GpuBatch<'_> {
-    fn dispatch(&mut self, pipeline: &wgpu::ComputePipeline, params: [u32; 8], buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
-        if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
-            return;
-        }
-        let uniform = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params"),
-            contents: bytemuck::cast_slice(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }];
-        for (i, b) in buffers.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.buf.as_entire_binding() });
-        }
-        let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
-    }
-
+/// The transformer kernels, available on every [`KernelSink`].
+pub trait Kernels: KernelSink {
     /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
     /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
-    pub fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
+    fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
-            let params = [dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0];
-            self.dispatch(&self.ctx.kernels.gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(64) as u32, 1, 1));
+            let params = params8([dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0]);
+            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(64) as u32, 1, 1));
             return Ok(());
         }
-        self.ctx.encode_matmul(&mut self.encoder, dims, (a.1, b.1, c.1), &a.0.buf, &b.0.buf, &c.0.buf)
+        let (gx, gy) = (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE));
+        let max = self.context().limits.max_compute_workgroups_per_dimension as usize;
+        if gx > max || gy > max || dims.batch > max {
+            return Err(GpuError::TooLarge(format!("dispatch {gx}x{gy}x{} exceeds {max}", dims.batch)));
+        }
+        self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], (gx as u32, gy as u32, dims.batch as u32));
+        Ok(())
     }
 
     /// RMSNorm of `rows` rows of width `d`: `out[out_off..] = x[x_off..] · r ⊙ w[w_off..]`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) {
-        let params = [rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0];
-        self.dispatch(&self.ctx.kernels.rms_norm, params, &[x.0, w.0, out.0], (rows as u32, 1, 1));
+    fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) {
+        let params = params8([rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0]);
+        self.emit(Kernel::RmsNorm, params, &[x.0, w.0, out.0], (rows as u32, 1, 1));
     }
 
     /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
     /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) {
+    fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) {
         let pairs = n * heads * (d_head / 2);
-        let params = [pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0];
-        self.dispatch(&self.ctx.kernels.rope, params, &[x.0, tables], (groups_256(pairs), 1, 1));
+        let params = params8([pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0]);
+        self.emit(Kernel::Rope, params, &[x.0, tables], (groups_256(pairs), 1, 1));
     }
 
     /// Causal GQA for `n` new tokens at positions `start_pos..`: `q` is `[n, H_q, d_head]`,
     /// the caches are `[T_max, H_kv, d_head]` at `k_off`/`v_off`, `out` is `[n, H_q, d_head]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention(
+    fn attention(
         &mut self,
         q: &GpuBuffer,
         k_cache: (&GpuBuffer, usize),
@@ -530,27 +588,70 @@ impl GpuBatch<'_> {
             return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", start_pos + n)));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
-        let params = [start_pos as u32, n_q_heads as u32, n_kv_heads as u32, d_head as u32, k_cache.1 as u32, v_cache.1 as u32, scale.to_bits(), 0];
-        self.dispatch(&self.ctx.kernels.attention, params, &[q, k_cache.0, v_cache.0, out], (n_q_heads as u32, n as u32, 1));
+        let params = params8([
+            start_pos as u32,
+            n_q_heads as u32,
+            n_kv_heads as u32,
+            d_head as u32,
+            k_cache.1 as u32,
+            v_cache.1 as u32,
+            scale.to_bits(),
+            0,
+        ]);
+        self.emit(Kernel::Attention, params, &[q, k_cache.0, v_cache.0, out], (n_q_heads as u32, n as u32, 1));
         Ok(())
     }
 
     /// `gate[i] = silu(gate[i]) · up[i]` for `len` elements.
-    pub fn silu_mul(&mut self, gate: &GpuBuffer, up: &GpuBuffer, len: usize) {
-        self.dispatch(&self.ctx.kernels.silu_mul, [len as u32, 0, 0, 0, 0, 0, 0, 0], &[gate, up], (groups_256(len), 1, 1));
+    fn silu_mul(&mut self, gate: &GpuBuffer, up: &GpuBuffer, len: usize) {
+        self.emit(Kernel::SiluMul, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[gate, up], (groups_256(len), 1, 1));
     }
 
     /// `a[i] += b[i]` for `len` elements.
-    pub fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) {
-        self.dispatch(&self.ctx.kernels.add_assign, [len as u32, 0, 0, 0, 0, 0, 0, 0], &[a, b], (groups_256(len), 1, 1));
+    fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) {
+        self.emit(Kernel::AddAssign, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[a, b], (groups_256(len), 1, 1));
     }
 
     /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
-    pub fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) {
-        let params = [(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0];
-        self.dispatch(&self.ctx.kernels.embed, params, &[ids, table.0, out], (groups_256(n * d), 1, 1));
+    fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) {
+        let params = params8([(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0]);
+        self.emit(Kernel::Embed, params, &[ids, table.0, out], (groups_256(n * d), 1, 1));
+    }
+}
+
+impl<T: KernelSink + ?Sized> Kernels for T {}
+
+/// Records kernels into one command buffer; [`GpuBatch::submit`] sends them to the queue.
+/// Each dispatch creates its own parameter buffer and bind group (fine for one-off work).
+pub struct GpuBatch<'a> {
+    ctx: &'a GpuContext,
+    encoder: wgpu::CommandEncoder,
+}
+
+impl KernelSink for GpuBatch<'_> {
+    fn context(&self) -> &GpuContext {
+        self.ctx
     }
 
+    fn emit(&mut self, kernel: Kernel, params: KernelParams, buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
+        if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+            return;
+        }
+        let uniform = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let raw: Vec<&wgpu::Buffer> = buffers.iter().map(|b| &b.buf).collect();
+        let bind = self.ctx.bind_group(kernel, &uniform, 0, &raw);
+        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        pass.set_pipeline(self.ctx.pipeline(kernel));
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+    }
+}
+
+impl GpuBatch<'_> {
     /// Copies `len` elements between buffers (must be different buffers).
     pub fn copy(&mut self, src: (&GpuBuffer, usize), dst: (&GpuBuffer, usize), len: usize) {
         self.encoder.copy_buffer_to_buffer(&src.0.buf, (src.1 * 4) as u64, &dst.0.buf, (dst.1 * 4) as u64, (len * 4) as u64);
@@ -559,6 +660,131 @@ impl GpuBatch<'_> {
     /// Submits the recorded work.
     pub fn submit(self) {
         self.ctx.queue.submit([self.encoder.finish()]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replayable plans
+// ---------------------------------------------------------------------------------------------
+
+struct PlanStep {
+    kernel: Kernel,
+    bind: wgpu::BindGroup,
+    groups: (u32, u32, u32),
+}
+
+/// A recorded sequence of dispatches whose bind groups are created once. Replaying it only
+/// rewrites one uniform buffer holding every dispatch's parameters and encodes all dispatches
+/// in a single compute pass — the per-token decode path.
+pub struct GpuPlan {
+    steps: Vec<PlanStep>,
+    uniform: wgpu::Buffer,
+    params: Vec<u32>,
+    stride_words: usize,
+}
+
+/// One dispatch captured by a [`PlanBuilder`]: kernel, parameters, bound buffers, workgroups.
+type RecordedDispatch = (Kernel, KernelParams, Vec<wgpu::Buffer>, (u32, u32, u32));
+
+/// Collects dispatches for [`GpuPlan::build`].
+pub struct PlanBuilder<'a> {
+    ctx: &'a GpuContext,
+    recorded: Vec<RecordedDispatch>,
+}
+
+impl KernelSink for PlanBuilder<'_> {
+    fn context(&self) -> &GpuContext {
+        self.ctx
+    }
+
+    fn emit(&mut self, kernel: Kernel, params: KernelParams, buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
+        self.recorded.push((kernel, params, buffers.iter().map(|b| b.buf.clone()).collect(), groups));
+    }
+}
+
+/// Rewrites a plan's parameters by replaying the same recording sequence.
+pub struct PlanUpdater<'a> {
+    ctx: &'a GpuContext,
+    plan: &'a mut GpuPlan,
+    cursor: usize,
+}
+
+impl KernelSink for PlanUpdater<'_> {
+    fn context(&self) -> &GpuContext {
+        self.ctx
+    }
+
+    fn emit(&mut self, kernel: Kernel, params: KernelParams, _buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
+        let step = &self.plan.steps[self.cursor];
+        assert!(step.kernel == kernel && step.groups == groups, "plan update diverged from the recorded plan at step {}", self.cursor);
+        let base = self.cursor * self.plan.stride_words;
+        self.plan.params[base..base + 16].copy_from_slice(&params);
+        self.cursor += 1;
+    }
+}
+
+impl GpuPlan {
+    /// Records a plan by running `record` once against a [`PlanBuilder`].
+    pub fn build(ctx: &GpuContext, record: impl FnOnce(&mut PlanBuilder<'_>) -> Result<(), GpuError>) -> Result<Self, GpuError> {
+        let mut builder = PlanBuilder { ctx, recorded: Vec::new() };
+        record(&mut builder)?;
+        let align = ctx.limits.min_uniform_buffer_offset_alignment as u64;
+        let stride = PARAM_BYTES.max(align).next_multiple_of(align);
+        let stride_words = (stride / 4) as usize;
+        let count = builder.recorded.len().max(1);
+        let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("plan-params"),
+            size: stride * count as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut params = vec![0u32; stride_words * count];
+        let mut steps = Vec::with_capacity(builder.recorded.len());
+        for (i, (kernel, p, buffers, groups)) in builder.recorded.into_iter().enumerate() {
+            params[i * stride_words..i * stride_words + 16].copy_from_slice(&p);
+            let raw: Vec<&wgpu::Buffer> = buffers.iter().collect();
+            let bind = ctx.bind_group(kernel, &uniform, i as u64 * stride, &raw);
+            steps.push(PlanStep { kernel, bind, groups });
+        }
+        Ok(Self { steps, uniform, params, stride_words })
+    }
+
+    /// Number of recorded dispatches.
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// `true` if the plan records nothing.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    /// Re-runs the recording sequence to refresh every dispatch's parameters. The sequence
+    /// must issue the same kernels with the same workgroup counts as when the plan was built.
+    pub fn update(&mut self, ctx: &GpuContext, record: impl FnOnce(&mut PlanUpdater<'_>) -> Result<(), GpuError>) -> Result<(), GpuError> {
+        let mut updater = PlanUpdater { ctx, plan: self, cursor: 0 };
+        record(&mut updater)?;
+        let recorded = updater.cursor;
+        assert_eq!(recorded, self.steps.len(), "plan update recorded {recorded} of {} dispatches", self.steps.len());
+        Ok(())
+    }
+
+    /// Uploads the parameters and submits every dispatch in one compute pass.
+    pub fn run(&self, ctx: &GpuContext) {
+        ctx.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.params));
+        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("plan") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("plan"), timestamp_writes: None });
+            for step in &self.steps {
+                if step.groups.0 == 0 || step.groups.1 == 0 || step.groups.2 == 0 {
+                    continue;
+                }
+                pass.set_pipeline(ctx.pipeline(step.kernel));
+                pass.set_bind_group(0, &step.bind, &[]);
+                pass.dispatch_workgroups(step.groups.0, step.groups.1, step.groups.2);
+            }
+        }
+        ctx.queue.submit([encoder.finish()]);
     }
 }
 
@@ -797,6 +1023,29 @@ mod tests {
         assert_close(&read_all(ctx, &ob), &want, 1e-4, "attention");
         let mut batch = ctx.batch();
         assert!(batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, 1, MAX_ATTENTION_CONTEXT, hq, hkv, dh).is_err());
+    }
+
+    #[test]
+    fn plan_replays_with_updated_parameters() {
+        let Some(ctx) = gpu() else { return };
+        let (k, n) = (16, 8);
+        let x = pseudo(2 * k, 40);
+        let w = pseudo(k * n, 41);
+        let (xb, wb, out) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(2 * n, "out").unwrap());
+        let record = |row: usize, sink: &mut dyn KernelSink| {
+            // Row `row` of x times W, written to output row `row`.
+            sink.matmul(&MatmulDims::single(1, k, n, false, false, false), (&xb, row * k), (&wb, 0), (&out, row * n))
+        };
+        let mut plan = GpuPlan::build(ctx, |b| record(0, b)).unwrap();
+        assert_eq!(plan.len(), 1);
+        plan.run(ctx);
+        plan.update(ctx, |u| record(1, u)).unwrap();
+        plan.run(ctx);
+        let got = read_all(ctx, &out);
+        for row in 0..2 {
+            let want: Vec<f32> = (0..n).map(|j| (0..k).map(|q| x[row * k + q] * w[q * n + j]).sum()).collect();
+            assert_close(&got[row * n..(row + 1) * n], &want, 1e-5, "plan");
+        }
     }
 
     #[test]

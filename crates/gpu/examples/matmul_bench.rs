@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use ferrum_gpu::{GpuContext, MatmulDims};
+use ferrum_gpu::{GpuContext, Kernels, MatmulDims};
 
 fn main() {
     let ctx = match GpuContext::new() {

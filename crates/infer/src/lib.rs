@@ -11,7 +11,7 @@
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
 use std::time::Instant;
 
-use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, MatmulDims, MAX_ATTENTION_CONTEXT};
+use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, Kernels, MatmulDims, MAX_ATTENTION_CONTEXT};
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
