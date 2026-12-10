@@ -8,10 +8,14 @@
 //!
 //! See `docs/02-tokenizer.md` for the full design.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
 
+use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 /// Number of raw byte tokens.
 pub const NUM_BYTE_TOKENS: u32 = 256;
@@ -169,6 +173,49 @@ impl ByteLevelBpeTokenizer {
             .reduce(HashMap::new, merge_count_maps)
     }
 
+    /// Rebuilds a tokenizer from an ordered merge table, validating every entry.
+    pub fn from_merges(merges: &[(u32, u32, u32)]) -> Result<Self> {
+        let mut tok = Self::new();
+        for (rank, &(left, right, new_id)) in merges.iter().enumerate() {
+            let expected = FIRST_MERGE_ID + rank as u32;
+            ensure!(new_id == expected, "merge {rank}: id {new_id} != expected {expected}");
+            for part in [left, right] {
+                ensure!(part < new_id, "merge {rank}: operand {part} is not an earlier id");
+                ensure!(!is_special(part), "merge {rank}: operand {part} is a special token");
+            }
+            ensure!(!tok.merge_map.contains_key(&(left, right)), "merge {rank}: duplicate pair");
+            tok.push_merge(left, right);
+        }
+        Ok(tok)
+    }
+
+    /// Saves the tokenizer as JSON (`version`, `special_tokens`, `merges`).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let file = TokenizerFile {
+            version: TOKENIZER_FILE_VERSION,
+            special_tokens: SPECIAL_TOKENS.iter().map(|&(s, id)| (s.to_string(), id)).collect(),
+            merges: self.merges.iter().map(|&(l, r, id)| [l, r, id]).collect(),
+        };
+        let json = serde_json::to_string(&file)?;
+        fs::write(path, json).with_context(|| format!("writing tokenizer to {}", path.display()))
+    }
+
+    /// Loads a tokenizer saved with [`ByteLevelBpeTokenizer::save`].
+    pub fn load(path: &Path) -> Result<Self> {
+        let json = fs::read_to_string(path).with_context(|| format!("reading tokenizer {}", path.display()))?;
+        let file: TokenizerFile = serde_json::from_str(&json).context("parsing tokenizer JSON")?;
+        ensure!(file.version == TOKENIZER_FILE_VERSION, "unsupported tokenizer version {}", file.version);
+        for &(name, id) in &SPECIAL_TOKENS {
+            match file.special_tokens.get(name) {
+                Some(&found) if found == id => {}
+                Some(&found) => bail!("special token {name} has id {found}, expected {id}"),
+                None => bail!("special token {name} missing"),
+            }
+        }
+        let merges: Vec<(u32, u32, u32)> = file.merges.iter().map(|m| (m[0], m[1], m[2])).collect();
+        Self::from_merges(&merges)
+    }
+
     /// Appends the merge `(left, right)` with the next rank and returns its new id.
     fn push_merge(&mut self, left: u32, right: u32) -> u32 {
         let rank = self.merges.len();
@@ -225,6 +272,17 @@ impl ByteLevelBpeTokenizer {
 
 /// Text length (bytes) from which [`ByteLevelBpeTokenizer::encode`] runs in parallel.
 pub const PARALLEL_ENCODE_THRESHOLD: usize = 64 * 1024;
+
+/// On-disk format version written by [`ByteLevelBpeTokenizer::save`].
+pub const TOKENIZER_FILE_VERSION: u32 = 1;
+
+/// Serialized form. Only merges are stored; `vocab` and `merge_map` are derived on load.
+#[derive(Serialize, Deserialize)]
+struct TokenizerFile {
+    version: u32,
+    special_tokens: BTreeMap<String, u32>,
+    merges: Vec<[u32; 3]>,
+}
 
 /// Approximate size of the corpus slices that word counting distributes over threads.
 const TRAIN_SLICE_BYTES: usize = 256 * 1024;
@@ -450,5 +508,35 @@ mod tests {
                 assert!(s.ends_with('\n'));
             }
         }
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let tok = ByteLevelBpeTokenizer::train(&CORPUS.repeat(10), 420);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        tok.save(&path).unwrap();
+        let loaded = ByteLevelBpeTokenizer::load(&path).unwrap();
+        assert_eq!(loaded.merges(), tok.merges());
+        assert_eq!(loaded.vocab_size(), tok.vocab_size());
+        for id in 0..tok.vocab_size() as u32 {
+            assert_eq!(loaded.token_bytes(id), tok.token_bytes(id));
+        }
+        assert_eq!(loaded.encode(CORPUS, true, true), tok.encode(CORPUS, true, true));
+    }
+
+    #[test]
+    fn load_rejects_corrupt_merge_tables() {
+        assert!(ByteLevelBpeTokenizer::from_merges(&[(97, 98, 300)]).is_err()); // wrong id
+        assert!(ByteLevelBpeTokenizer::from_merges(&[(97, 259, 259)]).is_err()); // self-reference
+        assert!(ByteLevelBpeTokenizer::from_merges(&[(256, 97, 259)]).is_err()); // special operand
+        assert!(ByteLevelBpeTokenizer::from_merges(&[(97, 98, 259), (97, 98, 260)]).is_err()); // duplicate
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        fs::write(&path, r#"{"version":1,"special_tokens":{"<BOS>":1},"merges":[]}"#).unwrap();
+        assert!(ByteLevelBpeTokenizer::load(&path).is_err());
+        fs::write(&path, "not json").unwrap();
+        assert!(ByteLevelBpeTokenizer::load(&path).is_err());
     }
 }
