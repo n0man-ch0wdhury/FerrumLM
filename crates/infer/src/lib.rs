@@ -432,6 +432,71 @@ pub fn argmax(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Global allocator that counts allocations made by the current thread while armed.
+    struct CountingAlloc;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn record() {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record();
+            System.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record();
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record();
+            System.realloc(ptr, layout, new_size)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    #[test]
+    fn decode_loop_performs_zero_heap_allocations() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg, 8).unwrap();
+        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::new(0.9, 20, 0.9, 1));
+        engine.prefill_into(&[1, 2, 3, 4, 5]);
+        ALLOCS.with(|n| n.set(0));
+        ARMED.with(|a| a.set(true));
+        for _ in 0..50 {
+            let next = engine.sample_current();
+            let pos = engine.cache().pos();
+            engine.decode_step_into(next, pos);
+        }
+        ARMED.with(|a| a.set(false));
+        assert_eq!(ALLOCS.with(Cell::get), 0, "decode loop allocated on the heap");
+        assert_eq!(engine.cache().pos(), 55);
+    }
+
+    #[test]
+    fn allocation_counter_detects_allocations() {
+        ALLOCS.with(|n| n.set(0));
+        ARMED.with(|a| a.set(true));
+        let v: Vec<u64> = Vec::with_capacity(16);
+        ARMED.with(|a| a.set(false));
+        drop(v);
+        assert_eq!(ALLOCS.with(Cell::get), 1);
+    }
 
     #[test]
     fn greedy_picks_argmax() {
