@@ -909,11 +909,11 @@ mod tests {
             assert!(max_err < 1e-4, "{device:?} position {p}: max |Δ| = {max_err}");
         };
 
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), device);
-        if engine.device() != device {
-            eprintln!("skipping {device:?} engine check: {}", device::describe());
+        if device == Device::Gpu && !device::gpu_for_test("the GPU engine check") {
             return;
         }
+        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), device);
+        assert_eq!(engine.device(), device, "engine did not start on the requested device");
         let prompt_len = 7;
         let logits = engine.prefill(&ids[..prompt_len]);
         assert_close(&logits, prompt_len - 1);
@@ -950,11 +950,11 @@ mod tests {
             let _g = ferrum_tensor::no_grad();
             model.forward(&ids, 1, ids.len()).to_vec()
         });
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
-        if engine.device() != Device::Gpu {
-            eprintln!("skipping GPU fallback check: {}", device::describe());
+        if !device::gpu_for_test("the GPU fallback check") {
             return;
         }
+        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        assert_eq!(engine.device(), Device::Gpu);
         engine.prefill(&ids[..5]);
         for (pos, &tok) in ids.iter().enumerate().take(8).skip(5) {
             engine.decode_step(tok, pos);
@@ -970,6 +970,63 @@ mod tests {
         }
         assert_eq!(engine.device(), Device::Cpu);
         assert_eq!(engine.pos(), ids.len());
+    }
+
+    #[test]
+    fn gpu_decode_then_longer_prefill_then_decode_matches_reference() {
+        if !device::gpu_for_test("the GPU plan rebuild check") {
+            return;
+        }
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 91).unwrap();
+        let ids: Vec<u32> = (0..40).map(|i| ((i * 29 + 3) % cfg.vocab_size) as u32).collect();
+        let reference = with_device(Device::Cpu, || {
+            let _g = ferrum_tensor::no_grad();
+            model.forward(&ids, 1, ids.len()).to_vec()
+        });
+        let check = |got: &[f32], p: usize| {
+            let want = &reference[p * cfg.vocab_size..(p + 1) * cfg.vocab_size];
+            let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
+        };
+        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        assert_eq!(engine.device(), Device::Gpu);
+        // Short prompt, a few decode steps (records the decode plan) ...
+        check(&engine.prefill(&ids[..3]), 2);
+        for (pos, &tok) in ids.iter().enumerate().take(6).skip(3) {
+            check(&engine.decode_step(tok, pos), pos);
+        }
+        // ... then a longer prompt grows the activation buffers and must drop the stale
+        // plan, and decoding afterwards must still be correct.
+        check(&engine.prefill(&ids[..30]), 29);
+        for (pos, &tok) in ids.iter().enumerate().skip(30) {
+            check(&engine.decode_step(tok, pos), pos);
+        }
+        assert_eq!(engine.device(), Device::Gpu, "no fallback should have happened");
+    }
+
+    #[test]
+    fn generate_stream_is_identical_on_cpu_and_gpu() {
+        if !device::gpu_for_test("the GPU generate_stream check") {
+            return;
+        }
+        let run = |device: Device| {
+            let corpus = "the cat sat on the mat. the dog ran to the cat.\n".repeat(30);
+            let tok = ByteLevelBpeTokenizer::train(&corpus, 300);
+            let mut cfg = ModelConfig::tiny_test();
+            cfg.vocab_size = tok.vocab_size();
+            cfg.max_seq_len = 48;
+            let model = FerrumForCausalLM::new(cfg, 12).unwrap();
+            let mut engine = InferenceEngine::on_device(model, tok, Sampler::greedy(), device);
+            assert_eq!(engine.device(), device);
+            let mut text = String::new();
+            // A long prompt also exercises truncation to the context window.
+            let stats = engine.generate_stream(&"the cat sat ".repeat(30), 100, |s| text.push_str(s));
+            (text, stats.prompt_tokens, stats.generated_tokens, engine.pos())
+        };
+        let (cpu, gpu) = (run(Device::Cpu), run(Device::Gpu));
+        assert_eq!(cpu, gpu);
+        assert!(cpu.3 <= 48);
     }
 
     #[test]

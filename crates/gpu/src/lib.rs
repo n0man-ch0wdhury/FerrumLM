@@ -836,6 +836,9 @@ mod tests {
                 Some(c)
             }
             Err(e) => {
+                if std::env::var("FERRUM_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0") {
+                    panic!("FERRUM_REQUIRE_GPU is set but no GPU is usable: {e}");
+                }
                 eprintln!("skipping GPU tests: {e}");
                 None
             }
