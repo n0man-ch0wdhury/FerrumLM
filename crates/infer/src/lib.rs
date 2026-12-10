@@ -2,10 +2,13 @@
 //!
 //! KV-cached inference for `FerrumForCausalLM`:
 //! * [`KvCache`]: static per-layer K/V buffers `[max_seq_len, n_kv_heads, d_head]`.
+//! * [`Sampler`]: temperature → top-k → top-p → multinomial, allocation-free per call.
 //!
 //! See `docs/06-inference-kv-cache.md`.
 
 use ferrum_model::{KvCacheStorage, ModelConfig};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 // ---------------------------------------------------------------------------------------------
 // KV-cache
@@ -95,9 +98,179 @@ impl KvCacheStorage for KvCache {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------------------------
+
+/// Token sampler with seeded randomness and reusable buffers.
+pub struct Sampler {
+    /// Softmax temperature; `<= 1e-6` means greedy argmax.
+    pub temperature: f32,
+    /// Keep only the `top_k` most likely tokens (`0` disables).
+    pub top_k: usize,
+    /// Keep the smallest set with cumulative probability `>= top_p` (`>= 1` disables).
+    pub top_p: f32,
+    rng: StdRng,
+    indices: Vec<u32>,
+    probs: Vec<f32>,
+}
+
+impl Sampler {
+    /// Creates a sampler.
+    pub fn new(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Self {
+        Self { temperature, top_k, top_p, rng: StdRng::seed_from_u64(seed), indices: Vec::new(), probs: Vec::new() }
+    }
+
+    /// Greedy decoding.
+    pub fn greedy() -> Self {
+        Self::new(0.0, 0, 1.0, 0)
+    }
+
+    /// Sizes the internal buffers for a vocabulary (called once; sampling then never allocates).
+    pub fn reserve(&mut self, vocab: usize) {
+        if self.indices.len() < vocab {
+            self.indices.resize(vocab, 0);
+            self.probs.resize(vocab, 0.0);
+        }
+    }
+
+    /// Draws one token id from `logits`.
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        let n = logits.len();
+        assert!(n > 0, "cannot sample from empty logits");
+        if self.temperature <= 1e-6 {
+            return argmax(logits);
+        }
+        self.reserve(n);
+        let idx = &mut self.indices[..n];
+        for (i, slot) in idx.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+        let by_logit_desc = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+
+        // Top-k: partition so the k largest come first (O(n) average, in place).
+        let k = if self.top_k == 0 || self.top_k >= n { n } else { self.top_k };
+        if k < n {
+            idx.select_nth_unstable_by(k - 1, by_logit_desc);
+        }
+        let cand = &mut idx[..k];
+
+        // Top-p needs candidates in descending order; sorting by logit == sorting by prob.
+        let nucleus = self.top_p < 1.0;
+        if nucleus {
+            cand.sort_unstable_by(by_logit_desc);
+        }
+
+        // Temperature-scaled, max-shifted softmax over the candidates.
+        let inv_t = 1.0 / self.temperature;
+        let max = cand.iter().map(|&i| logits[i as usize]).fold(f32::NEG_INFINITY, f32::max);
+        let probs = &mut self.probs[..k];
+        let mut total = 0.0;
+        for (p, &i) in probs.iter_mut().zip(cand.iter()) {
+            *p = ((logits[i as usize] - max) * inv_t).exp();
+            total += *p;
+        }
+
+        let mut kept = k;
+        let mut kept_mass = total;
+        if nucleus {
+            let threshold = self.top_p.max(0.0) * total;
+            let mut cum = 0.0;
+            for (j, &p) in probs.iter().enumerate() {
+                cum += p;
+                if cum >= threshold {
+                    kept = j + 1;
+                    kept_mass = cum;
+                    break;
+                }
+            }
+        }
+
+        let u = self.rng.gen::<f32>() * kept_mass;
+        let mut acc = 0.0;
+        for j in 0..kept {
+            acc += probs[j];
+            if u < acc {
+                return cand[j];
+            }
+        }
+        cand[kept - 1]
+    }
+}
+
+/// Index of the largest logit (first on ties).
+pub fn argmax(logits: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greedy_picks_argmax() {
+        let mut s = Sampler::greedy();
+        assert_eq!(s.sample(&[0.1, 3.0, -1.0, 2.9]), 1);
+        assert_eq!(argmax(&[1.0, 1.0]), 0);
+    }
+
+    #[test]
+    fn top_k_restricts_support() {
+        let logits = [5.0, 4.9, 4.8, 0.0, -1.0, 4.7];
+        let mut s = Sampler::new(1.0, 2, 1.0, 1);
+        for _ in 0..500 {
+            assert!(matches!(s.sample(&logits), 0 | 1));
+        }
+        let mut s = Sampler::new(1.0, 1, 1.0, 2);
+        assert!((0..50).all(|_| s.sample(&logits) == 0));
+    }
+
+    #[test]
+    fn top_p_keeps_smallest_nucleus() {
+        // Probabilities ≈ [0.64, 0.24, 0.09, 0.03].
+        let logits = [3.0f32, 2.0, 1.0, 0.0];
+        let mut s = Sampler::new(1.0, 0, 0.8, 3);
+        let mut seen = [0usize; 4];
+        for _ in 0..2000 {
+            seen[s.sample(&logits) as usize] += 1;
+        }
+        assert!(seen[0] > 0 && seen[1] > 0);
+        assert_eq!(seen[2] + seen[3], 0, "tokens outside the 0.8 nucleus were sampled: {seen:?}");
+        // A tiny top_p always keeps at least the most likely token.
+        let mut s = Sampler::new(1.0, 0, 1e-6, 4);
+        assert!((0..50).all(|_| s.sample(&logits) == 0));
+    }
+
+    #[test]
+    fn multinomial_frequencies_follow_softmax() {
+        let logits = [0.0f32, 2f32.ln()]; // p = [1/3, 2/3]
+        let mut s = Sampler::new(1.0, 0, 1.0, 5);
+        let ones = (0..30_000).filter(|_| s.sample(&logits) == 1).count();
+        let frac = ones as f32 / 30_000.0;
+        assert!((frac - 2.0 / 3.0).abs() < 0.02, "observed {frac}");
+    }
+
+    #[test]
+    fn temperature_sharpens_and_seed_reproduces() {
+        let logits = [1.0f32, 0.0, 0.0, 0.0];
+        let count = |t: f32| {
+            let mut s = Sampler::new(t, 0, 1.0, 6);
+            (0..5000).filter(|_| s.sample(&logits) == 0).count()
+        };
+        assert!(count(0.25) > count(1.0) && count(1.0) > count(4.0));
+        let mut a = Sampler::new(0.9, 3, 0.9, 77);
+        let mut b = Sampler::new(0.9, 3, 0.9, 77);
+        let logits: Vec<f32> = (0..50).map(|i| ((i * 13) % 7) as f32 * 0.3).collect();
+        for _ in 0..100 {
+            assert_eq!(a.sample(&logits), b.sample(&logits));
+        }
+    }
 
     #[test]
     fn kv_cache_memory_matches_equation() {
