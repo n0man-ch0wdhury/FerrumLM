@@ -5,8 +5,8 @@
 //! * [`cross_entropy_loss`]: fused, numerically stable next-token loss.
 //! * [`AdamW`], [`clip_grad_norm`], [`CosineScheduler`]: optimisation.
 //! * [`save_checkpoint`] / [`load_checkpoint`]: `model.safetensors` + `config.json`.
-//! * [`save_training_state`] / [`load_training_state`]: AdamW moments and the step count,
-//!   so an interrupted run can resume.
+//! * [`save_training_state`] / [`load_training_state`]: weights, AdamW moments and the step
+//!   count, committed as a set under `train-state/`, so an interrupted run can resume.
 //!
 //! See `docs/05-training-pipeline.md`.
 
@@ -482,16 +482,34 @@ pub fn load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM> {
     Ok(model)
 }
 
-/// Saves everything needed to resume training into `dir`: the model (as
-/// [`save_checkpoint`]), the AdamW moments, and `trainer_state.json` with the number of
-/// completed steps.
+/// Directory (inside a checkpoint directory) holding the resumable training state.
+pub const TRAIN_STATE_DIR: &str = "train-state";
+/// File inside [`TRAIN_STATE_DIR`] naming the newest complete save, e.g. `step-200`.
+pub const LATEST_FILE: &str = "LATEST";
+
+/// Saves everything needed to resume training into `dir`.
 ///
-/// Each file is replaced atomically, but the three are not replaced together: a crash
-/// between them leaves files from two different saves. Both SafeTensors files therefore
-/// record `step` in their metadata, and [`load_training_state`] refuses a set whose steps
-/// disagree instead of resuming from mismatched weights and moments.
+/// The resumable set (weights, AdamW moments and `trainer_state.json`) goes into a fresh
+/// `train-state/step-<step>-<pid>/` directory. Only once all three files are on disk is
+/// `train-state/LATEST` atomically switched to name it, and older step directories are
+/// removed. A crash at any point therefore leaves `LATEST` naming a complete save: the
+/// new one or the previous one. Afterwards the weights are also written to `dir` itself
+/// (as [`save_checkpoint`]) for `chat` and [`load_checkpoint`].
 pub fn save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, step: usize) -> Result<()> {
-    save_checkpoint_at(dir, model, Some(step))?;
+    let state_root = dir.join(TRAIN_STATE_DIR);
+    // The pid keeps the name unique even when a new run reuses an old output directory.
+    let name = format!("step-{step}-{}", std::process::id());
+    let step_dir = state_root.join(&name);
+    if step_dir.exists() {
+        // Left over from an interrupted save of the same step; LATEST never names it
+        // (if it did, the step would be complete and training would not redo it).
+        let latest = std::fs::read_to_string(state_root.join(LATEST_FILE)).unwrap_or_default();
+        ensure!(latest.trim() != name, "refusing to overwrite the current training state {}", step_dir.display());
+        std::fs::remove_dir_all(&step_dir).with_context(|| format!("removing {}", step_dir.display()))?;
+    }
+    std::fs::create_dir_all(&step_dir).with_context(|| format!("creating {}", step_dir.display()))?;
+
+    save_checkpoint_at(&step_dir, model, Some(step))?;
     let named = model.named_parameters();
     let (m, v) = opt.moments();
     ensure!(m.len() == named.len(), "optimizer tracks {} tensors, model has {}", m.len(), named.len());
@@ -500,15 +518,43 @@ pub fn save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, s
         tensors.push((format!("{name}.exp_avg"), t.shape(), mi.as_slice()));
         tensors.push((format!("{name}.exp_avg_sq"), t.shape(), vi.as_slice()));
     }
-    write_atomic(&dir.join(OPTIMIZER_FILE), &serialize_f32_with_step(&tensors, Some(step))?)?;
+    write_atomic(&step_dir.join(OPTIMIZER_FILE), &serialize_f32_with_step(&tensors, Some(step))?)?;
     let state = serde_json::json!({ "step": step, "optimizer_steps": opt.step_count() });
-    write_atomic(&dir.join(TRAINER_STATE_FILE), serde_json::to_string_pretty(&state)?.as_bytes())
+    write_atomic(&step_dir.join(TRAINER_STATE_FILE), serde_json::to_string_pretty(&state)?.as_bytes())?;
+
+    // Commit point: every file of the new set is synced, so switch LATEST to it.
+    write_atomic(&state_root.join(LATEST_FILE), name.as_bytes())?;
+
+    // Best-effort cleanup of superseded saves and interrupted ones.
+    for entry in std::fs::read_dir(&state_root)?.flatten() {
+        let file_name = entry.file_name();
+        let other = file_name.to_string_lossy();
+        if other != name && other.starts_with("step-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    save_checkpoint_at(dir, model, Some(step))
 }
 
-/// Restores the AdamW moments saved by [`save_training_state`] into `opt` (which must track
-/// `model.parameters()`) and returns the number of completed training steps.
+/// Restores the training state saved by [`save_training_state`] into `model` (weights)
+/// and `opt` (AdamW moments, which must track `model.parameters()`), and returns the
+/// number of completed steps. `model` must have the checkpoint's configuration, e.g. from
+/// [`load_checkpoint`] on the same `dir`; its weights are replaced by the saved set's.
 pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut AdamW) -> Result<usize> {
-    let path = dir.join(TRAINER_STATE_FILE);
+    let state_root = dir.join(TRAIN_STATE_DIR);
+    let latest_path = state_root.join(LATEST_FILE);
+    let latest = std::fs::read_to_string(&latest_path).with_context(|| {
+        format!("reading {} (no resumable training state in {})", latest_path.display(), dir.display())
+    })?;
+    let name = latest.trim();
+    ensure!(
+        name.strip_prefix("step-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'-')),
+        "{}: `{name}` is not a step directory (corrupt file?)",
+        latest_path.display()
+    );
+    let step_dir = state_root.join(name);
+
+    let path = step_dir.join(TRAINER_STATE_FILE);
     let json = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let state: serde_json::Value = serde_json::from_str(&json).context("parsing trainer_state.json")?;
     let field = |k: &str| state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"));
@@ -519,33 +565,40 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
         "trainer_state.json: optimizer_steps {opt_steps} is out of range (corrupt file?)"
     );
 
-    let named = model.named_parameters();
-    let mut expected = Vec::with_capacity(2 * named.len());
-    for (name, t) in &named {
-        expected.push((format!("{name}.exp_avg"), t.shape()));
-        expected.push((format!("{name}.exp_avg_sq"), t.shape()));
-    }
-    let bytes = std::fs::read(dir.join(OPTIMIZER_FILE))
-        .with_context(|| format!("reading {}", dir.join(OPTIMIZER_FILE).display()))?;
-    // All three files must come from the same save (see `save_training_state`).
-    let weights = std::fs::read(dir.join(WEIGHTS_FILE))
-        .with_context(|| format!("reading {}", dir.join(WEIGHTS_FILE).display()))?;
-    let (weights_step, opt_step) = (recorded_step(&weights)?, recorded_step(&bytes)?);
+    let read = |file: &str| {
+        let p = step_dir.join(file);
+        std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+    };
+    let (weights, moments) = (read(WEIGHTS_FILE)?, read(OPTIMIZER_FILE)?);
+    // Defence in depth: the three files must come from the same save.
+    let (weights_step, opt_step) = (recorded_step(&weights)?, recorded_step(&moments)?);
     ensure!(
         weights_step == Some(step) && opt_step == Some(step),
-        "checkpoint in {} is inconsistent (an interrupted save?): trainer_state.json is at step {step}, \
-         {WEIGHTS_FILE} at {}, {OPTIMIZER_FILE} at {}",
-        dir.display(),
+        "training state in {} is inconsistent: trainer_state.json is at step {step}, {WEIGHTS_FILE} at {}, \
+         {OPTIMIZER_FILE} at {}",
+        step_dir.display(),
         weights_step.map_or("no recorded step".into(), |s| s.to_string()),
         opt_step.map_or("no recorded step".into(), |s| s.to_string()),
     );
-    let mut values = deserialize_f32(&bytes, &expected).context("loading optimizer state")?.into_iter();
+
+    let named = model.named_parameters();
+    let param_shapes: Vec<(String, Vec<usize>)> = named.iter().map(|(n, t)| (n.clone(), t.shape())).collect();
+    let params = deserialize_f32(&weights, &param_shapes).context("loading model weights")?;
+    let mut expected = Vec::with_capacity(2 * named.len());
+    for (name, shape) in &param_shapes {
+        expected.push((format!("{name}.exp_avg"), shape.clone()));
+        expected.push((format!("{name}.exp_avg_sq"), shape.clone()));
+    }
+    let mut values = deserialize_f32(&moments, &expected).context("loading optimizer state")?.into_iter();
     let (mut m, mut v) = (Vec::with_capacity(named.len()), Vec::with_capacity(named.len()));
     while let (Some(mi), Some(vi)) = (values.next(), values.next()) {
         m.push(mi);
         v.push(vi);
     }
     opt.restore(opt_steps, m, v)?;
+    for ((_, param), values) in named.iter().zip(params) {
+        param.copy_from_slice(&values);
+    }
     Ok(step)
 }
 
@@ -782,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn torn_training_state_is_rejected() {
+    fn interrupted_save_resumes_from_the_previous_complete_one() {
         let cfg = ModelConfig::tiny_test();
         let model = FerrumForCausalLM::new(cfg, 6).unwrap();
         let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
@@ -790,25 +843,49 @@ mod tests {
         train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
         let dir = tempfile::tempdir().unwrap();
         save_training_state(dir.path(), &model, &opt, 1).unwrap();
+        let saved_at_1: Vec<Vec<f32>> = model.parameters().iter().map(|p| p.to_vec()).collect();
         let fresh = |m: &FerrumForCausalLM| AdamW::new(m.parameters(), AdamWConfig::default());
-        assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 1);
+        let state = dir.path().join(TRAIN_STATE_DIR);
 
-        // Simulate a crash after the new weights were renamed into place but before the
-        // optimizer state and trainer_state.json of the same save were written.
+        let step_dir = |step: usize| state.join(format!("step-{step}-{}", std::process::id()));
+        // Crash during the step-2 save: its weights (and newer top-level weights) are on
+        // disk, but LATEST was never switched.
         train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
-        save_checkpoint_at(dir.path(), &model, Some(2)).unwrap();
-        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
-        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
-        // Weights saved without a step (plain save_checkpoint) are not resumable either.
+        std::fs::create_dir_all(step_dir(2)).unwrap();
+        save_checkpoint_at(&step_dir(2), &model, Some(2)).unwrap();
         save_checkpoint(dir.path(), &model).unwrap();
-        assert!(load_training_state(dir.path(), &model, &mut fresh(&model)).is_err());
-        // A corrupt optimizer step count is rejected up front.
-        std::fs::write(dir.path().join(TRAINER_STATE_FILE), r#"{"step": 1, "optimizer_steps": 18446744073709551615}"#).unwrap();
-        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
-        assert!(format!("{err:#}").contains("out of range"), "{err:#}");
-        // A complete save is accepted again.
+        let resumed = load_checkpoint(dir.path()).unwrap();
+        let mut resumed_opt = fresh(&resumed);
+        assert_eq!(load_training_state(dir.path(), &resumed, &mut resumed_opt).unwrap(), 1);
+        assert_eq!(resumed_opt.step_count(), 1);
+        let got: Vec<Vec<f32>> = resumed.parameters().iter().map(|p| p.to_vec()).collect();
+        assert_eq!(got, saved_at_1, "weights must come from the step-1 save, not the torn one");
+
+        // Redoing step 2 replaces the partial directory and cleans up step 1.
         save_training_state(dir.path(), &model, &opt, 2).unwrap();
         assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 2);
+        let mut entries: Vec<String> =
+            std::fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        entries.sort();
+        assert_eq!(entries, vec![LATEST_FILE.to_string(), format!("step-2-{}", std::process::id())]);
+
+        // Files from different saves inside one set are still rejected.
+        save_checkpoint_at(&step_dir(2), &model, Some(3)).unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+        save_training_state(dir.path(), &model, &opt, 3).unwrap();
+        // A corrupt optimizer step count or LATEST pointer is rejected up front.
+        std::fs::write(step_dir(3).join(TRAINER_STATE_FILE), r#"{"step": 3, "optimizer_steps": 18446744073709551615}"#)
+            .unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("out of range"), "{err:#}");
+        std::fs::write(state.join(LATEST_FILE), "../../etc").unwrap();
+        assert!(load_training_state(dir.path(), &model, &mut fresh(&model)).is_err());
+        // A plain checkpoint (no training state) is not resumable.
+        let plain = tempfile::tempdir().unwrap();
+        save_checkpoint(plain.path(), &model).unwrap();
+        let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
     }
 
     #[test]

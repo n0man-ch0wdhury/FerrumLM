@@ -169,19 +169,32 @@ mismatch is a hard error, never a silent partial load.
 renamed over the old file, and then the directory is synced. A crash during a periodic
 save therefore never leaves a truncated file.
 
-**Resuming.** `save_training_state` writes the checkpoint above plus:
+**Resuming.** Atomic files alone are not enough: weights, moments and step must change
+together, or a crash between two renames resumes from newer weights with older moments.
+`save_training_state` therefore commits a whole set at once:
 
-* `optimizer.safetensors`: the AdamW moments, `<param>.exp_avg` and `<param>.exp_avg_sq`
-  for every parameter,
-* `trainer_state.json`: `{ "step": <completed steps>, "optimizer_steps": <AdamW t> }`, written
-  last.
+```text
+<out-dir>/
+  config.json, model.safetensors        latest weights, for chat (written last)
+  train-state/
+    LATEST                              "step-200-<pid>", replaced atomically
+    step-200-<pid>/
+      model.safetensors                 weights
+      optimizer.safetensors             AdamW moments: <param>.exp_avg, <param>.exp_avg_sq
+      trainer_state.json                { "step": 200, "optimizer_steps": <AdamW t> }
+```
 
-Each file is replaced atomically, but the three are not replaced together. A crash between
-them can leave, for example, new weights next to the previous save's moments and step. So
-`model.safetensors` and `optimizer.safetensors` both record the step in their SafeTensors
-metadata (`ferrum.step`). `load_training_state` rejects a set whose steps disagree with an
-"inconsistent (an interrupted save?)" error instead of resuming from mismatched state. In
-that case, resume from the previous `--save-every` copy, or start again.
+The three files go into a new step directory and are synced. Only then is `LATEST`
+switched to name it, which is the commit point, and superseded step directories are
+deleted. A crash before the switch leaves `LATEST` on the previous complete save. A crash
+after it leaves the new one. Either way, `--resume` continues without losing the run; at
+worst it repeats one `--save-every` interval. The pid in the directory name keeps a new run
+in an old output directory from clashing with that directory's saves.
+
+`load_training_state` follows `LATEST` and restores the weights as well as the moments. As
+a second check, both SafeTensors files record their step in metadata (`ferrum.step`), and a
+set whose steps disagree is rejected as inconsistent. A corrupt `LATEST` or an
+out-of-range `optimizer_steps` is a clean error.
 
 `pretrain --resume` loads all of it from `--out-dir` and continues at the saved step.
 `--steps` is the total for the whole run, so the learning-rate schedule continues where it
@@ -202,7 +215,8 @@ stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
   curve never increases after the peak.
 * **Clipping:** the post-clip global norm equals `max_norm`.
 * **Resume:** 4 steps, save, reload into fresh objects, then 4 more steps gives weights and
-  a loss bit-identical to 8 uninterrupted steps. Repeated saves leave no temporary files. A
-  torn save (weights from a later step than the optimizer state) is rejected.
+  a loss bit-identical to 8 uninterrupted steps. Repeated saves leave no temporary files.
+  After a crash partway through a save, loading returns the previous save's step, weights
+  and moments, and the next save cleans up the partial directory.
 * **Documents:** each document is wrapped `<BOS> … <EOS>`, and a custom separator keeps
   blank lines inside documents.

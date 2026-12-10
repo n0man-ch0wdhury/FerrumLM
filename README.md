@@ -76,8 +76,8 @@ ferrum-cli
 * **Attention (training):** one fused causal GQA op with an analytical backward pass. It
   keeps only the `[B, H, T, T]` probabilities and needs no mask tensor or repeated K/V.
 * **Checkpoints:** `model.safetensors` plus `config.json`, with Llama-style tensor names.
-  `pretrain` also writes `optimizer.safetensors` (AdamW moments) and `trainer_state.json`
-  so `--resume` can continue a run. Every file is replaced atomically.
+  `pretrain` also keeps a resumable set (weights, AdamW moments, step) under `train-state/`,
+  committed through a `LATEST` pointer. A crash mid-save resumes from the previous save.
 
 ### Presets
 
