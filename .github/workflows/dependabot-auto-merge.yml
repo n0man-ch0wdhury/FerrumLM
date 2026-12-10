@@ -1,0 +1,38 @@
+name: Dependabot auto-merge
+
+# Turns on GitHub auto-merge for Dependabot's patch and minor updates. GitHub then merges
+# such a pull request only after every required status check (the CI workflow) has passed,
+# and leaves it open if any check fails. Major updates are left for a human to review.
+#
+# Requires, in the repository settings: "Allow auto-merge", and a branch protection rule or
+# ruleset on main that requires the CI checks. Without required checks, auto-merge would
+# merge immediately.
+
+on: pull_request
+
+# Nothing by default; the job below asks only for what enabling auto-merge needs.
+permissions: {}
+
+jobs:
+  enable-auto-merge:
+    # The pull request's author, not whoever triggered this run: a human pushing to a
+    # Dependabot branch must not get their changes auto-merged.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'n0man-ch0wdhury/FerrumLM'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read the update's metadata
+        id: meta
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2.5.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge for patch and minor updates
+        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
