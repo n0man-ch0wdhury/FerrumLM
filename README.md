@@ -1,16 +1,18 @@
 # FerrumLM
 
 **FerrumLM** (`ferrum-lm`) is a decoder-only Large Language Model engine written from
-scratch in Rust. It does not call into PyTorch, candle, ndarray or BLAS. It covers the whole lifecycle of a small
-Llama-3 / Qwen-style model:
+scratch in Rust. It does not call into PyTorch, candle, ndarray or BLAS. It runs on the **GPU** (Vulkan, Metal
+or DX12 through `wgpu`) whenever one can be used, and on the CPU only when it cannot. It covers the whole lifecycle
+of a small Llama-3 / Qwen-style model:
 
 | Stage          | Crate               | What it does                                                                 |
 | -------------- | ------------------- | ---------------------------------------------------------------------------- |
 | Tokenization   | `ferrum-tokenizer`  | Byte-level BPE trainer (Rayon-parallel), rank-ordered encoder, O(1) decoder |
-| Math           | `ferrum-tensor`     | Strided `f32` tensors, broadcasting, SGEMM matmul, reverse-mode autograd     |
+| GPU            | `ferrum-gpu`        | wgpu device selection, WGSL SGEMM/GEMV, attention and norm kernels          |
+| Math           | `ferrum-tensor`     | Strided `f32` tensors, broadcasting, GPU/CPU matmul, reverse-mode autograd   |
 | Architecture   | `ferrum-model`      | RMSNorm, RoPE, Grouped-Query Attention, SwiGLU, `FerrumForCausalLM`          |
 | Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O    |
-| Inference      | `ferrum-infer`      | Pre-allocated KV-cache, prefill/decode split, temperature/top-k/top-p        |
+| Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, temperature/top-k/top-p  |
 | Interface      | `ferrum-cli`        | `train-tok`, `pretrain`, `chat`, `bench`                                     |
 
 ## Quickstart
@@ -37,14 +39,20 @@ cargo run --release -p ferrum-cli -- chat \
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
 ```
 
+Every subcommand takes `--device auto|gpu|cpu`. `FERRUM_DEVICE` sets the same thing, and
+`auto` is the default. `auto` uses the GPU and falls back to the CPU only when no hardware
+GPU can be opened. `gpu` makes a missing GPU an error. The chosen device is printed at
+start-up. Building requires Rust 1.87 or newer.
+
 ## Architecture summary
 
 ```text
 ferrum-cli
  ├── tokenizer
- ├── train ──▶ model ──▶ tensor
+ ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
- └── infer ──▶ model ──▶ tensor
+ └── infer ──▶ model ──▶ tensor ──▶ gpu
+       ├────▶ gpu
        └────▶ tokenizer
 ```
 
@@ -52,9 +60,13 @@ ferrum-cli
   (`x + GQA(RMSNorm(x))`, then `x + SwiGLU(RMSNorm(x))`) → final RMSNorm → untied `lm_head`.
 * **Training path:** every op builds a node in a dynamic autograd graph. `loss.backward()`
   sorts the graph topologically and runs each node's analytical backward closure in reverse order.
-* **Inference path:** a separate kernel path works on raw slices. It reads the same weights
-  and keeps K/V in a static cache sized `[max_seq_len, n_kv_heads, d_head]` per layer. After
-  the first call, the decode loop allocates nothing on the heap.
+  Every matrix product, forward and backward, runs on the GPU when one is available.
+* **Inference path (GPU):** weights, activations and the KV-cache stay in device memory.
+  Each decode step replays a pre-recorded plan of compute dispatches, and only the token
+  id and one row of logits cross the bus.
+* **Inference path (CPU):** slice kernels over the same weights, with a static KV-cache
+  sized `[max_seq_len, n_kv_heads, d_head]` per layer. After the first call, the decode
+  loop allocates nothing on the heap.
 * **Checkpoints:** `model.safetensors` plus `config.json`, with Llama-style tensor names.
 
 ### Presets
@@ -70,30 +82,42 @@ During `pretrain`, the vocabulary size always comes from the tokenizer you pass 
 ## Hardware notes
 
 The project targets a Linux workstation with a multi-core CPU and a 4 GB GPU
-(RTX 2050-class). The current compute backend is **CPU only**: SGEMM comes from the
-pure-Rust `matrixmultiply` crate, and Rayon spreads row-wise kernels across cores.
-Training micro-batches and KV-cache buffers are sized so that the same workloads
-would fit in 4 GB of VRAM. The budgets are in [`docs/01-architecture.md`](docs/01-architecture.md).
+(RTX 2050-class). The GPU backend uses `wgpu`, so it runs on NVIDIA through the Vulkan
+driver and also on AMD and Intel GPUs, with no CUDA toolkit needed. Software
+rasterisers such as llvmpipe are never chosen. When no hardware GPU is usable, SGEMM
+comes from the pure-Rust `matrixmultiply` crate, and Rayon spreads row-wise kernels
+across cores. Training micro-batches and KV-cache buffers are sized to fit in 4 GB of
+VRAM. The budgets are in [`docs/01-architecture.md`](docs/01-architecture.md), and the
+GPU design is in [`docs/07-gpu-backend.md`](docs/07-gpu-backend.md).
+
+> On a hybrid-graphics laptop the NVIDIA GPU must be visible to Linux, with its driver
+> installed and the Vulkan ICD present. If `ferrum-cli` reports an integrated or
+> CPU-only device, check `vulkaninfo --summary`.
 
 ### Measured performance
 
-`ferrum-cli bench --prompt-len 128 --gen-tokens 128` on a 16-thread Linux workstation (CPU backend, release build):
+`ferrum-cli --device <d> bench --prompt-len 128 --gen-tokens 128`, release build. GPU: AMD
+Radeon 780M (integrated, Vulkan). CPU: 16-thread Zen 4. Both were measured in the same session:
 
-| Preset | Prefill (128 tok) | Decode         | KV-cache |
-| ------ | ----------------- | -------------- | -------- |
-| nano   | 28 ms (4.6k tok/s) | 403 tok/s (2.5 ms/token) | 3.15 MB |
-| small  | 53 ms (2.4k tok/s) | 155 tok/s (6.4 ms/token) | 8.39 MB |
+| Preset | GPU prefill | GPU decode | CPU prefill | CPU decode | KV-cache |
+| ------ | ----------- | ---------- | ----------- | ---------- | -------- |
+| nano   | 51 ms       | 290 tok/s  | 27 ms       | 333 tok/s  | 3.15 MB  |
+| small  | 63 ms       | 133 tok/s  | 66 ms       | 131 tok/s  | 8.39 MB  |
 
-These figures depend on the machine. Run `bench` to measure your own.
+An integrated GPU shares memory bandwidth with the CPU, so the two backends are close on
+this machine. A discrete GPU with its own VRAM is where the GPU path pays off. These
+figures depend on the machine, so run `bench` to measure your own.
 
 ## Testing
 
-`cargo test --workspace` runs 96 unit tests, including:
+`cargo test --workspace` runs 108 unit tests (GPU tests skip themselves when no GPU is present), including:
 
 * finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE, cross-entropy),
 * a SafeTensors round trip and a tiny-model overfit (loss < 0.05),
 * prefill + decode logits matching the uncached forward pass to within `1e-4`,
-* a counting global allocator proving that the decode loop makes zero heap allocations.
+* GPU kernels (SGEMM, GEMV, RMSNorm, RoPE, attention, SwiGLU) checked against CPU references,
+  and the GPU engine matching CPU logits to within `1e-4`,
+* a counting global allocator proving that the CPU decode loop makes zero heap allocations.
 
 ## Documentation
 
@@ -103,6 +127,7 @@ These figures depend on the machine. Run `bench` to measure your own.
 4. [Transformer Blocks](docs/04-transformer-blocks.md)
 5. [Training Pipeline](docs/05-training-pipeline.md)
 6. [Inference & KV-Cache](docs/06-inference-kv-cache.md)
+7. [GPU Backend](docs/07-gpu-backend.md)
 
 ## License
 
