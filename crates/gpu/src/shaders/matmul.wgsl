@@ -31,10 +31,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let a_base = p.a_off + wg.z * p.a_bs;
     let b_base = p.b_off + wg.z * p.b_bs;
 
-    var acc: array<f32, 16>;
-    for (var i = 0u; i < 16u; i++) {
-        acc[i] = 0.0;
-    }
+    // The 4×4 register block lives in four vec4 rows. Function-local arrays indexed by loop
+    // variables get bounds-checked dynamic indexing from the shader compiler, which pushes
+    // them out of registers into local memory and made this kernel ~10× slower.
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
 
     for (var k0 = 0u; k0 < p.k; k0 += BK) {
         for (var e = 0u; e < 4u; e++) {
@@ -62,37 +65,47 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         workgroupBarrier();
         for (var kk = 0u; kk < BK; kk++) {
-            var a: array<f32, 4>;
-            var b: array<f32, 4>;
-            for (var i = 0u; i < 4u; i++) {
-                a[i] = As[kk * BM + lid.y * 4u + i];
-                b[i] = Bs[kk * BN + lid.x * 4u + i];
-            }
-            for (var i = 0u; i < 4u; i++) {
-                for (var j = 0u; j < 4u; j++) {
-                    acc[i * 4u + j] += a[i] * b[j];
-                }
-            }
+            let ai = kk * BM + lid.y * 4u;
+            let bi = kk * BN + lid.x * 4u;
+            let a = vec4<f32>(As[ai], As[ai + 1u], As[ai + 2u], As[ai + 3u]);
+            let b = vec4<f32>(Bs[bi], Bs[bi + 1u], Bs[bi + 2u], Bs[bi + 3u]);
+            acc0 += a.x * b;
+            acc1 += a.y * b;
+            acc2 += a.z * b;
+            acc3 += a.w * b;
         }
         workgroupBarrier();
     }
 
     let c_base = p.c_off + wg.z * p.c_bs;
-    for (var i = 0u; i < 4u; i++) {
-        let r = row0 + lid.y * 4u + i;
-        if (r >= p.m) {
-            continue;
-        }
-        for (var j = 0u; j < 4u; j++) {
-            let c = col0 + lid.x * 4u + j;
-            if (c < p.n) {
-                let idx = c_base + r * p.n + c;
-                if (p.accumulate == 1u) {
-                    C[idx] = C[idx] + acc[i * 4u + j];
-                } else {
-                    C[idx] = acc[i * 4u + j];
-                }
-            }
-        }
+    let r0 = row0 + lid.y * 4u;
+    let c0 = col0 + lid.x * 4u;
+    store_row(c_base, r0, c0, acc0);
+    store_row(c_base, r0 + 1u, c0, acc1);
+    store_row(c_base, r0 + 2u, c0, acc2);
+    store_row(c_base, r0 + 3u, c0, acc3);
+}
+
+// Writes (or adds) the four values of `v` to C[r, c0..c0+4], skipping out-of-range cells.
+fn store_row(c_base: u32, r: u32, c0: u32, v: vec4<f32>) {
+    if (r >= p.m) {
+        return;
+    }
+    let base = c_base + r * p.n;
+    store_cell(base, c0, v.x);
+    store_cell(base, c0 + 1u, v.y);
+    store_cell(base, c0 + 2u, v.z);
+    store_cell(base, c0 + 3u, v.w);
+}
+
+fn store_cell(row_base: u32, c: u32, value: f32) {
+    if (c >= p.n) {
+        return;
+    }
+    let idx = row_base + c;
+    if (p.accumulate == 1u) {
+        C[idx] = C[idx] + value;
+    } else {
+        C[idx] = value;
     }
 }
