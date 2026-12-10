@@ -1,0 +1,21 @@
+[package]
+name = "ferrum-cli"
+description = "FerrumLM command-line interface: train-tok, pretrain, chat, bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ferrum-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ferrum-infer.workspace = true
+ferrum-model.workspace = true
+ferrum-tensor.workspace = true
+ferrum-tokenizer.workspace = true
+ferrum-train.workspace = true
+rand.workspace = true

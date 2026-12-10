@@ -6,6 +6,7 @@ members = [
     "crates/model",
     "crates/train",
     "crates/infer",
+    "bin/ferrum-cli",
 ]
 
 [workspace.package]
