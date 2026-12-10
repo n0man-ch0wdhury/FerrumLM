@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, MAX_ATTENTION_CONTEXT};
 use ferrum_tensor::device::{self, with_device, Device};
-use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
+use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -269,6 +269,9 @@ struct GpuRunner {
     logits: GpuBuffer,
     act: GpuActivations,
     decode_plan: Option<GpuPlan>,
+    /// Test hook: makes the next [`GpuRunner::forward`] fail as a device error would.
+    #[cfg(test)]
+    fail_next_forward: bool,
 }
 
 impl GpuRunner {
@@ -317,6 +320,8 @@ impl GpuRunner {
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             decode_plan: None,
+            #[cfg(test)]
+            fail_next_forward: false,
             ctx,
             embed,
             norm,
@@ -368,6 +373,10 @@ impl GpuRunner {
     /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
     /// Single-token decode replays a cached [`GpuPlan`]; a prompt is recorded into a one-off plan.
     fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_forward) {
+            return Err(GpuError::Device("injected test failure".into()));
+        }
         let n = tokens.len();
         if n > self.act.cap {
             self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
@@ -412,6 +421,11 @@ pub struct InferenceEngine {
     backend: Backend,
     logits: Vec<f32>,
     pos: usize,
+    /// Tokens at positions `0..pos` (capacity `max_seq_len`, so pushing never allocates).
+    /// Used to rebuild the KV-cache on the CPU if the GPU fails mid-sequence.
+    history: Vec<u32>,
+    /// Longest token in bytes, which bounds the UTF-8 stream's pending buffer.
+    longest_token: usize,
 }
 
 impl InferenceEngine {
@@ -448,7 +462,17 @@ impl InferenceEngine {
             Some(r) => Backend::Gpu(r),
             None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
         };
-        Self { logits: vec![0.0; cfg.vocab_size], model, tokenizer, sampler, backend, pos: 0 }
+        let longest_token = (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
+        Self {
+            logits: vec![0.0; cfg.vocab_size],
+            history: Vec::with_capacity(cfg.max_seq_len),
+            longest_token,
+            model,
+            tokenizer,
+            sampler,
+            backend,
+            pos: 0,
+        }
     }
 
     /// The device the forward passes actually run on.
@@ -507,24 +531,56 @@ impl InferenceEngine {
     }
 
     /// Runs `tokens` at `start_pos` on the active backend into `self.logits`.
+    ///
+    /// If the GPU fails (out of memory, device lost, a limit exceeded), the engine switches
+    /// to the CPU for good and rebuilds the KV-cache there from the token history, so the
+    /// call still returns the right logits.
     fn run(&mut self, tokens: &[u32], start_pos: usize) {
-        let (model, logits) = (&self.model, &mut self.logits);
-        match &mut self.backend {
+        let vocab = self.model.config.vocab_size;
+        if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= vocab) {
+            // The GPU embed kernel does not range-check ids, so reject them on the host.
+            panic!("token id {bad} out of range for vocabulary of {vocab}");
+        }
+        if start_pos == 0 {
+            self.history.clear();
+        }
+        debug_assert_eq!(self.history.len(), start_pos);
+        self.history.extend_from_slice(tokens);
+
+        let Self { model, logits, backend, history, .. } = self;
+        let gpu_error = match backend {
             Backend::Cpu { cache, scratch } => {
-                if start_pos == 0 {
-                    cache.reset();
-                }
-                // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
-                with_device(Device::Cpu, || model.forward_cached(tokens, start_pos, cache, scratch, logits));
-                cache.advance(tokens.len());
+                Self::run_cpu(model, cache, scratch, logits, tokens, start_pos);
+                None
             }
-            Backend::Gpu(runner) => {
-                if let Err(e) = runner.forward(tokens, start_pos, logits) {
-                    panic!("GPU forward pass failed: {e}");
-                }
-            }
+            Backend::Gpu(runner) => runner.forward(tokens, start_pos, logits).err(),
+        };
+        if let Some(e) = gpu_error {
+            eprintln!("ferrum: GPU forward pass failed ({e}); continuing inference on the CPU");
+            let cfg = &model.config;
+            let mut cache = KvCache::new(cfg);
+            let mut scratch = Box::new(InferenceScratch::new(cfg, history.len()));
+            Self::run_cpu(model, &mut cache, &mut scratch, logits, history, 0);
+            *backend = Backend::Cpu { cache, scratch };
         }
         self.pos = start_pos + tokens.len();
+    }
+
+    /// CPU forward over `tokens` at `start_pos` (the cache is reset when `start_pos == 0`).
+    fn run_cpu(
+        model: &FerrumForCausalLM,
+        cache: &mut KvCache,
+        scratch: &mut InferenceScratch,
+        logits: &mut [f32],
+        tokens: &[u32],
+        start_pos: usize,
+    ) {
+        if start_pos == 0 {
+            cache.reset();
+        }
+        // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
+        with_device(Device::Cpu, || model.forward_cached(tokens, start_pos, cache, scratch, logits));
+        cache.advance(tokens.len());
     }
 
     /// Resets the cache and runs the whole prompt in one batched pass, filling cache rows
@@ -573,12 +629,8 @@ impl InferenceEngine {
     /// scratch, sampler buffers and the UTF-8 pending buffer are all sized up front.
     pub fn generate_stream(&mut self, prompt: &str, max_tokens: usize, mut callback: impl FnMut(&str)) -> GenerationStats {
         let mut tokens = self.tokenizer.encode(prompt, true, false);
-        let max_prompt = self.max_seq_len().saturating_sub(1).max(1);
-        if tokens.len() > max_prompt {
-            tokens.drain(..tokens.len() - max_prompt); // keep the most recent context
-        }
-        let longest_token = (0..self.tokenizer.vocab_size() as u32).map(|id| self.tokenizer.token_bytes(id).len()).max();
-        let mut stream = Utf8Stream::with_capacity(longest_token.unwrap_or(1) + 4);
+        truncate_prompt(&mut tokens, self.max_seq_len().saturating_sub(1).max(1));
+        let mut stream = Utf8Stream::with_capacity(self.longest_token + 4);
 
         let t0 = Instant::now();
         self.prefill_into(&tokens);
@@ -610,6 +662,16 @@ impl InferenceEngine {
             stopped_on_eos,
         }
     }
+}
+
+/// Shortens an encoded prompt to at most `max_len` tokens, keeping the leading `<BOS>` and
+/// the most recent context (the model was trained on documents that start with `<BOS>`).
+fn truncate_prompt(tokens: &mut Vec<u32>, max_len: usize) {
+    if tokens.len() <= max_len {
+        return;
+    }
+    let keep_bos = usize::from(tokens.first() == Some(&BOS_ID) && max_len > 1);
+    tokens.drain(keep_bos..tokens.len() - (max_len - keep_bos));
 }
 
 /// Timing and token counts of one [`InferenceEngine::generate_stream`] call.
@@ -877,6 +939,62 @@ mod tests {
     #[test]
     fn prefill_and_decode_match_uncached_forward_on_gpu() {
         check_cached_matches_uncached(Device::Gpu);
+    }
+
+    #[test]
+    fn gpu_failure_mid_sequence_falls_back_to_cpu_with_correct_logits() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 77).unwrap();
+        let ids: Vec<u32> = (0..12).map(|i| ((i * 53 + 5) % cfg.vocab_size) as u32).collect();
+        let reference = with_device(Device::Cpu, || {
+            let _g = ferrum_tensor::no_grad();
+            model.forward(&ids, 1, ids.len()).to_vec()
+        });
+        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        if engine.device() != Device::Gpu {
+            eprintln!("skipping GPU fallback check: {}", device::describe());
+            return;
+        }
+        engine.prefill(&ids[..5]);
+        for (pos, &tok) in ids.iter().enumerate().take(8).skip(5) {
+            engine.decode_step(tok, pos);
+        }
+        let Backend::Gpu(runner) = &mut engine.backend else { unreachable!() };
+        runner.fail_next_forward = true;
+        // The failing step and every later one must still match the uncached forward pass.
+        for (pos, &tok) in ids.iter().enumerate().skip(8) {
+            let logits = engine.decode_step(tok, pos);
+            let want = &reference[pos * cfg.vocab_size..(pos + 1) * cfg.vocab_size];
+            let max_err = logits.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "position {pos}: max |Δ| = {max_err}");
+        }
+        assert_eq!(engine.device(), Device::Cpu);
+        assert_eq!(engine.pos(), ids.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range for vocabulary")]
+    fn out_of_range_token_ids_are_rejected_on_every_backend() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 0).unwrap();
+        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+        engine.prefill(&[1, cfg.vocab_size as u32]);
+    }
+
+    #[test]
+    fn prompt_truncation_keeps_bos_and_recent_context() {
+        let mut t = vec![BOS_ID, 1, 2, 3, 4, 5];
+        truncate_prompt(&mut t, 4);
+        assert_eq!(t, vec![BOS_ID, 3, 4, 5]);
+        let mut t = vec![BOS_ID, 1, 2];
+        truncate_prompt(&mut t, 1);
+        assert_eq!(t, vec![2]);
+        let mut t = vec![7, 8, 9];
+        truncate_prompt(&mut t, 2);
+        assert_eq!(t, vec![8, 9]);
+        let mut t = vec![BOS_ID, 1];
+        truncate_prompt(&mut t, 5);
+        assert_eq!(t, vec![BOS_ID, 1]);
     }
 
     #[test]
