@@ -4,12 +4,15 @@
 //! * [`TextDataset`]: tokenized text stream yielding shifted `(inputs, targets)` batches.
 //! * [`cross_entropy_loss`]: fused, numerically stable next-token loss.
 //! * [`AdamW`], [`clip_grad_norm`], [`CosineScheduler`]: optimisation.
+//! * [`save_checkpoint`] / [`load_checkpoint`]: `model.safetensors` + `config.json`.
 //!
 //! See `docs/05-training-pipeline.md`.
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use ferrum_model::{FerrumForCausalLM, ModelConfig};
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use ferrum_tensor::{kernels, Tensor};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
@@ -280,6 +283,66 @@ impl CosineScheduler {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Checkpointing
+// ---------------------------------------------------------------------------------------------
+
+/// File name of the weights inside a checkpoint directory.
+pub const WEIGHTS_FILE: &str = "model.safetensors";
+/// File name of the configuration inside a checkpoint directory.
+pub const CONFIG_FILE: &str = "config.json";
+
+/// Writes `config.json` and `model.safetensors` (all named parameters, F32 LE) into `dir`.
+pub fn save_checkpoint(dir: &Path, model: &FerrumForCausalLM) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let config = serde_json::to_string_pretty(&model.config)?;
+    std::fs::write(dir.join(CONFIG_FILE), config).context("writing config.json")?;
+
+    let named = model.named_parameters();
+    let buffers: Vec<(String, Vec<usize>, Vec<u8>)> = named
+        .iter()
+        .map(|(name, t)| (name.clone(), t.shape(), t.data().iter().flat_map(|v| v.to_le_bytes()).collect()))
+        .collect();
+    let views = buffers
+        .iter()
+        .map(|(name, shape, bytes)| Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?)))
+        .collect::<Result<Vec<_>>>()?;
+    safetensors::serialize_to_file(views, &None, &dir.join(WEIGHTS_FILE))
+        .with_context(|| format!("writing {}", dir.join(WEIGHTS_FILE).display()))?;
+    Ok(())
+}
+
+/// Loads a checkpoint written by [`save_checkpoint`]. Every parameter must be present with
+/// the exact shape and dtype; extra tensors are rejected.
+pub fn load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM> {
+    let config_json = std::fs::read_to_string(dir.join(CONFIG_FILE))
+        .with_context(|| format!("reading {}", dir.join(CONFIG_FILE).display()))?;
+    let config: ModelConfig = serde_json::from_str(&config_json).context("parsing config.json")?;
+    let model = FerrumForCausalLM::new(config, 0)?;
+
+    let bytes = std::fs::read(dir.join(WEIGHTS_FILE))
+        .with_context(|| format!("reading {}", dir.join(WEIGHTS_FILE).display()))?;
+    let st = SafeTensors::deserialize(&bytes).context("parsing safetensors")?;
+    let named = model.named_parameters();
+    ensure!(
+        st.names().len() == named.len(),
+        "checkpoint has {} tensors, model expects {}",
+        st.names().len(),
+        named.len()
+    );
+    for (name, param) in &named {
+        let view = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
+        if view.dtype() != Dtype::F32 {
+            bail!("tensor {name} has dtype {:?}, expected F32", view.dtype());
+        }
+        ensure!(view.shape() == param.shape().as_slice(), "tensor {name}: shape {:?} != {:?}", view.shape(), param.shape());
+        let values: Vec<f32> =
+            view.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        param.copy_from_slice(&values);
+    }
+    Ok(model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +486,35 @@ mod tests {
         for step in 0..4 {
             assert!(s.lr(step + 1) > s.lr(step), "increasing during warmup");
         }
+    }
+
+    #[test]
+    fn safetensors_round_trip_is_bit_exact() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 11).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        save_checkpoint(dir.path(), &model).unwrap();
+        assert!(dir.path().join(WEIGHTS_FILE).exists() && dir.path().join(CONFIG_FILE).exists());
+        let loaded = load_checkpoint(dir.path()).unwrap();
+        assert_eq!(loaded.config, model.config);
+        for ((n1, a), (n2, b)) in model.named_parameters().iter().zip(loaded.named_parameters()) {
+            assert_eq!(n1, &n2);
+            assert_eq!(a.to_vec(), b.to_vec(), "{n1} differs");
+        }
+        let ids = [4u32, 8, 15, 16, 23, 42];
+        let _g = ferrum_tensor::no_grad();
+        assert_eq!(model.forward(&ids, 1, 6).to_vec(), loaded.forward(&ids, 1, 6).to_vec());
+    }
+
+    #[test]
+    fn load_rejects_mismatched_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        save_checkpoint(dir.path(), &FerrumForCausalLM::new(ModelConfig::tiny_test(), 1).unwrap()).unwrap();
+        // Config claims a different vocabulary than the stored weights.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.vocab_size = 300;
+        std::fs::write(dir.path().join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(load_checkpoint(dir.path()).is_err());
+        assert!(load_checkpoint(&dir.path().join("missing")).is_err());
     }
 
     #[test]
