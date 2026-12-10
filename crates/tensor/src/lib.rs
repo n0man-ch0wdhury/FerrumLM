@@ -177,6 +177,28 @@ pub struct TensorInner {
     op: Option<Arc<BackwardOp>>,
 }
 
+impl Drop for TensorInner {
+    /// Dismantles the graph iteratively. The default recursive drop of a long
+    /// `op → inputs → op → …` chain would overflow the stack.
+    fn drop(&mut self) {
+        let Some(op) = self.op.take() else { return };
+        let mut pending = vec![op];
+        while let Some(op) = pending.pop() {
+            // Only nodes we hold the last reference to are dismantled here; shared ones
+            // stay alive for their other owners.
+            let Ok(BackwardOp { inputs, .. }) = Arc::try_unwrap(op) else { continue };
+            for input in inputs {
+                if let Ok(lock) = Arc::try_unwrap(input.0) {
+                    let mut inner = lock.into_inner().unwrap_or_else(|e| e.into_inner());
+                    if let Some(next) = inner.op.take() {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reference-counted, lock-protected n-dimensional `f32` tensor.
 #[derive(Clone)]
 pub struct Tensor(Arc<RwLock<TensorInner>>);
@@ -373,11 +395,297 @@ impl Tensor {
     pub fn ptr_eq(&self, other: &Tensor) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    fn node_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    // ----- autograd ---------------------------------------------------------------------------
+
+    /// Creates the output of an op. The backward closure is recorded only if gradient
+    /// recording is enabled and at least one input requires gradients.
+    ///
+    /// This is the extension point for fused kernels in downstream crates (RMSNorm, RoPE,
+    /// cross-entropy): `backward(grad_out, inputs)` must return one entry per input.
+    pub fn from_op(
+        data: Vec<f32>,
+        shape: &[usize],
+        inputs: Vec<Tensor>,
+        name: &'static str,
+        backward: impl Fn(&[f32], &[Tensor]) -> Vec<Option<Vec<f32>>> + Send + Sync + 'static,
+    ) -> Tensor {
+        let out = Tensor::new(data, shape);
+        if is_grad_enabled() && inputs.iter().any(Tensor::is_requires_grad) {
+            let mut inner = out.write();
+            inner.requires_grad = true;
+            inner.op = Some(Arc::new(BackwardOp { name, inputs, backward: Box::new(backward) }));
+        }
+        out
+    }
+
+    /// Adds `g` into this tensor's gradient buffer (allocating it on first use).
+    fn accumulate_grad(&self, g: &[f32]) {
+        let mut inner = self.write();
+        if !inner.requires_grad {
+            return;
+        }
+        assert_eq!(g.len(), inner.data.len(), "gradient length mismatch for shape {:?}", inner.shape);
+        match &mut inner.grad {
+            Some(existing) => existing.iter_mut().zip(g).for_each(|(e, v)| *e += v),
+            slot @ None => *slot = Some(g.to_vec()),
+        }
+    }
+
+    /// Nodes reachable from `self` through grad-requiring inputs, in post-order
+    /// (every node appears after all of its inputs).
+    fn topo_order(&self) -> Vec<Tensor> {
+        let mut visited = std::collections::HashSet::new();
+        let mut order = Vec::new();
+        let mut stack = vec![(self.clone(), false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                order.push(node);
+                continue;
+            }
+            if !visited.insert(node.node_id()) {
+                continue;
+            }
+            let op = node.read().op.clone();
+            stack.push((node, true));
+            if let Some(op) = op {
+                for input in &op.inputs {
+                    if input.is_requires_grad() && !visited.contains(&input.node_id()) {
+                        stack.push((input.clone(), false));
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Back-propagates from this tensor, seeding `∂self/∂self = 1`.
+    ///
+    /// Gradients accumulate (`+=`) into every reachable tensor with `requires_grad`, so
+    /// values used by several consumers (residual branches) receive the sum of all paths.
+    /// Intermediate gradients are released once propagated; leaf gradients persist until
+    /// [`Tensor::zero_grad`].
+    pub fn backward(&self) {
+        assert!(self.is_requires_grad(), "backward() called on a tensor that does not require grad");
+        let order = self.topo_order();
+        self.accumulate_grad(&vec![1.0; self.numel()]);
+        for node in order.iter().rev() {
+            let (grad, op) = {
+                let mut inner = node.write();
+                match inner.op.clone() {
+                    Some(op) => (inner.grad.take(), op),
+                    None => continue,
+                }
+            };
+            let Some(grad) = grad else { continue };
+            let input_grads = (op.backward)(&grad, &op.inputs);
+            assert_eq!(input_grads.len(), op.inputs.len(), "op `{}` returned wrong number of grads", op.name);
+            for (input, g) in op.inputs.iter().zip(input_grads) {
+                if let Some(g) = g {
+                    input.accumulate_grad(&g);
+                }
+            }
+        }
+    }
+
+    // ----- elementary ops ---------------------------------------------------------------------
+
+    /// `s · self`.
+    pub fn scale(&self, s: f32) -> Tensor {
+        let (data, shape) = {
+            let inner = self.read();
+            (inner.data.iter().map(|v| v * s).collect(), inner.shape.clone())
+        };
+        Tensor::from_op(data, &shape, vec![self.clone()], "scale", move |g, _| {
+            vec![Some(g.iter().map(|v| v * s).collect())]
+        })
+    }
+
+    /// Sum of all elements (scalar).
+    pub fn sum(&self) -> Tensor {
+        let (total, n) = {
+            let inner = self.read();
+            (inner.data.iter().sum::<f32>(), inner.data.len())
+        };
+        Tensor::from_op(vec![total], &[], vec![self.clone()], "sum", move |g, _| vec![Some(vec![g[0]; n])])
+    }
+
+    /// Mean of all elements (scalar).
+    pub fn mean(&self) -> Tensor {
+        let (total, n) = {
+            let inner = self.read();
+            (inner.data.iter().sum::<f32>(), inner.data.len())
+        };
+        let inv = 1.0 / n as f32;
+        Tensor::from_op(vec![total * inv], &[], vec![self.clone()], "mean", move |g, _| {
+            vec![Some(vec![g[0] * inv; n])]
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finite-difference gradient checking
+// ---------------------------------------------------------------------------------------------
+
+/// Numerical gradient verification, usable by any crate that defines differentiable ops.
+pub mod gradcheck {
+    use super::{no_grad, Tensor};
+
+    /// Deterministic pseudo-random weights in `[-1, 1)` (SplitMix64), independent of `rand`.
+    pub fn pseudo_random(n: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// `L = Σ_i y_i · w_i` as a differentiable scalar.
+    fn weighted_sum(y: &Tensor, w: &[f32]) -> Tensor {
+        let total: f32 = y.data().iter().zip(w).map(|(a, b)| a * b).sum();
+        let w = w.to_vec();
+        Tensor::from_op(vec![total], &[], vec![y.clone()], "weighted_sum", move |g, _| {
+            vec![Some(w.iter().map(|wi| wi * g[0]).collect())]
+        })
+    }
+
+    /// Compares autograd gradients of `L = Σ f(inputs) ⊙ w` (random fixed `w`) against
+    /// central differences with step `eps`, for every element of every input that
+    /// requires grad. Returns the worst violation as an error message.
+    pub fn check_gradients(inputs: &[Tensor], f: impl Fn(&[Tensor]) -> Tensor, eps: f32, tol: f32) -> Result<(), String> {
+        for x in inputs {
+            x.zero_grad();
+        }
+        let y = f(inputs);
+        let w = pseudo_random(y.numel(), 1234);
+        weighted_sum(&y, &w).backward();
+
+        let eval = || -> f64 {
+            let _g = no_grad();
+            let y = f(inputs);
+            let d = y.data();
+            d.iter().zip(&w).map(|(a, b)| *a as f64 * *b as f64).sum()
+        };
+
+        for (xi, x) in inputs.iter().enumerate() {
+            if !x.is_requires_grad() {
+                continue;
+            }
+            let analytic = x.grad().unwrap_or_else(|| vec![0.0; x.numel()]);
+            for i in 0..x.numel() {
+                let orig = x.data()[i];
+                x.data_mut()[i] = orig + eps;
+                let plus = eval();
+                x.data_mut()[i] = orig - eps;
+                let minus = eval();
+                x.data_mut()[i] = orig;
+                let numeric = ((plus - minus) / (2.0 * eps as f64)) as f32;
+                let a = analytic[i];
+                if (a - numeric).abs() > tol * (1.0 + numeric.abs()) {
+                    return Err(format!("input {xi} element {i}: analytic {a} vs numeric {numeric}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EPS: f32 = 1e-4;
+    const TOL: f32 = 2e-2;
+
+    fn param(shape: &[usize], seed: u64) -> Tensor {
+        Tensor::new(gradcheck::pseudo_random(shape.iter().product(), seed), shape).requires_grad(true)
+    }
+
+    fn assert_grads(inputs: &[Tensor], f: impl Fn(&[Tensor]) -> Tensor) {
+        if let Err(e) = gradcheck::check_gradients(inputs, f, EPS, TOL) {
+            panic!("gradient check failed: {e}");
+        }
+    }
+
+    #[test]
+    fn scale_sum_mean_gradients() {
+        let x = param(&[3, 4], 1);
+        assert_grads(&[x.clone()], |t| t[0].scale(-2.5));
+        let s = x.sum();
+        assert_eq!(s.shape(), Vec::<usize>::new());
+        x.zero_grad();
+        s.backward();
+        assert_eq!(x.grad().unwrap(), vec![1.0; 12]);
+        x.zero_grad();
+        x.mean().backward();
+        assert!(x.grad().unwrap().iter().all(|&g| (g - 1.0 / 12.0).abs() < 1e-7));
+    }
+
+    #[test]
+    fn gradients_accumulate_across_backward_calls_until_zeroed() {
+        let x = param(&[2], 2);
+        x.sum().backward();
+        x.scale(3.0).sum().backward();
+        assert_eq!(x.grad().unwrap(), vec![4.0, 4.0]);
+        x.zero_grad();
+        assert!(x.grad().is_none());
+    }
+
+    #[test]
+    fn shared_subexpression_receives_sum_of_paths() {
+        // y = a + b where a = 2x, b = 3x via one shared intermediate z = x.scale(1).
+        let x = param(&[3], 3);
+        let z = x.scale(1.0);
+        let y = Tensor::from_op(
+            z.data().iter().map(|v| 5.0 * v).collect(),
+            &[3],
+            vec![z.scale(2.0), z.scale(3.0)],
+            "add2",
+            |g, _| vec![Some(g.to_vec()), Some(g.to_vec())],
+        );
+        y.sum().backward();
+        assert_eq!(x.grad().unwrap(), vec![5.0; 3]);
+        assert!(z.grad().is_none(), "intermediate grads are released after propagation");
+    }
+
+    #[test]
+    fn no_grad_records_no_graph() {
+        let x = param(&[4], 4);
+        let y = {
+            let _g = no_grad();
+            x.scale(2.0).sum()
+        };
+        assert!(y.is_leaf() && !y.is_requires_grad());
+        let y2 = x.scale(2.0);
+        assert_eq!(y2.op_name(), Some("scale"));
+    }
+
+    #[test]
+    #[should_panic(expected = "does not require grad")]
+    fn backward_requires_grad_root() {
+        Tensor::ones(&[2]).sum().backward();
+    }
+
+    #[test]
+    fn deep_chain_does_not_overflow_stack() {
+        let x = param(&[1], 5);
+        let mut y = x.clone();
+        for _ in 0..20_000 {
+            y = y.scale(1.0);
+        }
+        y.sum().backward();
+        assert_eq!(x.grad().unwrap(), vec![1.0]);
+    }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
         let mut c = vec![0.0; m * n];
