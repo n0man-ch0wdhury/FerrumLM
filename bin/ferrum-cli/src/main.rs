@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use ferrum_infer::{InferenceEngine, Sampler};
+use ferrum_infer::{GpuWeights, InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
@@ -87,6 +87,10 @@ struct BenchArgs {
     /// Seed for weights and the synthetic prompt.
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
+    /// traffic) or f32 (exact). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    gpu_weights: String,
 }
 
 #[derive(Args)]
@@ -94,6 +98,10 @@ struct ChatArgs {
     /// Checkpoint directory (config.json + model.safetensors).
     #[arg(long)]
     checkpoint: PathBuf,
+    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
+    /// traffic) or f32 (exact). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    gpu_weights: String,
     /// Tokenizer JSON used for training.
     #[arg(long)]
     tokenizer: PathBuf,
@@ -135,6 +143,14 @@ fn main() -> Result<()> {
         Command::Eval(args) => eval(args),
         Command::Chat(args) => chat(args),
         Command::Bench(args) => bench(args),
+    }
+}
+
+fn gpu_weights(name: &str) -> GpuWeights {
+    if name == "f32" {
+        GpuWeights::F32
+    } else {
+        GpuWeights::F16
     }
 }
 
@@ -405,7 +421,8 @@ fn chat(a: ChatArgs) -> Result<()> {
         model.config.vocab_size
     );
     let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
-    let mut engine = InferenceEngine::new(model, tok, sampler);
+    let mut engine =
+        InferenceEngine::on_device_with(model, tok, sampler, device::current(), gpu_weights(&a.gpu_weights));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write!(out, "{}", a.prompt)?;
@@ -448,7 +465,13 @@ fn bench(a: BenchArgs) -> Result<()> {
     let params = model.num_parameters();
     let mut rng = rand::rngs::StdRng::seed_from_u64(a.seed);
     let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.gen_range(0..cfg.vocab_size as u32)).collect();
-    let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+    let mut engine = InferenceEngine::on_device_with(
+        model,
+        ByteLevelBpeTokenizer::new(),
+        Sampler::greedy(),
+        device::current(),
+        gpu_weights(&a.gpu_weights),
+    );
 
     // Untimed warm-up: grows scratch to the prompt length and spins up worker threads.
     engine.prefill_into(&prompt);

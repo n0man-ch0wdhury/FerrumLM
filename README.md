@@ -52,6 +52,9 @@ cargo run --release -p ferrum-cli -- chat \
     --checkpoint checkpoints/ --tokenizer tokenizer.json \
     --prompt "Once upon a time" --max-tokens 100 --temp 0.8 --top-k 40 --top-p 0.95
 
+#    chat and bench keep GPU projection weights in f16 by default (--gpu-weights f32 for
+#    exact parity with the CPU).
+
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
 ```
