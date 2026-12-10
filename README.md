@@ -48,7 +48,7 @@ Every subcommand takes `--device auto|gpu|cpu`. `FERRUM_DEVICE` sets the same th
 GPU can be opened. `gpu` makes a missing GPU an error. The chosen device is printed at
 start-up. If the GPU fails during inference (for example out of memory on a longer prompt),
 the engine prints a warning and continues on the CPU, rebuilding the KV-cache from the
-tokens seen so far. Building requires Rust 1.87 or newer.
+tokens seen so far. Building requires Rust 1.90 or newer.
 
 ## Architecture summary
 
