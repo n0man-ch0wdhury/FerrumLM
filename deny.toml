@@ -1,0 +1,41 @@
+# cargo-deny configuration, checked in CI (`cargo deny check`).
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+# Fail on any RustSec vulnerability or yanked crate in the dependency tree.
+yanked = "deny"
+# Unmaintained-crate notices fail the build only for direct dependencies; transitive ones
+# are reported without failing, since they can only be fixed upstream.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Every license in the current dependency tree (from `cargo metadata`). A dependency whose
+# license expression cannot be satisfied by this list fails the check.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Duplicate versions (common under wgpu) are reported, not fatal.
+multiple-versions = "warn"
+# The workspace crates depend on each other by path without a version.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

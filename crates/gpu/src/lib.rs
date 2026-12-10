@@ -185,12 +185,26 @@ impl fmt::Debug for GpuContext {
     }
 }
 
+/// Environment variable that lets a software (CPU) Vulkan adapter such as Mesa's lavapipe
+/// count as a GPU. Only for testing the GPU code paths on machines without a GPU (CI): a
+/// software adapter is far slower than the CPU backend.
+pub const ALLOW_SOFTWARE_GPU_ENV: &str = "FERRUM_ALLOW_SOFTWARE_GPU";
+
+fn software_gpu_allowed() -> bool {
+    std::env::var(ALLOW_SOFTWARE_GPU_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Preference order for adapter types; `None` means "never use".
 fn adapter_score(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> Option<u32> {
+    adapter_score_with(device_type, backend, software_gpu_allowed())
+}
+
+fn adapter_score_with(device_type: wgpu::DeviceType, backend: wgpu::Backend, allow_software: bool) -> Option<u32> {
     let kind = match device_type {
         wgpu::DeviceType::DiscreteGpu => 30,
         wgpu::DeviceType::IntegratedGpu => 20,
         wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 10,
+        wgpu::DeviceType::Cpu if allow_software => 1,
         wgpu::DeviceType::Cpu => return None,
     };
     let backend = match backend {
@@ -1531,10 +1545,14 @@ mod tests {
     #[test]
     fn software_adapters_are_rejected() {
         use wgpu::{Backend, DeviceType};
-        assert_eq!(adapter_score(DeviceType::Cpu, Backend::Vulkan), None);
-        let discrete = adapter_score(DeviceType::DiscreteGpu, Backend::Vulkan).unwrap();
-        let integrated = adapter_score(DeviceType::IntegratedGpu, Backend::Vulkan).unwrap();
+        let score = |t, b| adapter_score_with(t, b, false);
+        assert_eq!(score(DeviceType::Cpu, Backend::Vulkan), None);
+        let discrete = score(DeviceType::DiscreteGpu, Backend::Vulkan).unwrap();
+        let integrated = score(DeviceType::IntegratedGpu, Backend::Vulkan).unwrap();
         assert!(discrete > integrated);
-        assert!(integrated > adapter_score(DeviceType::IntegratedGpu, Backend::Gl).unwrap());
+        assert!(integrated > score(DeviceType::IntegratedGpu, Backend::Gl).unwrap());
+        // The opt-in accepts a software adapter, but any hardware adapter still wins.
+        let software = adapter_score_with(DeviceType::Cpu, Backend::Vulkan, true).unwrap();
+        assert!(software < adapter_score_with(DeviceType::VirtualGpu, Backend::Gl, true).unwrap());
     }
 }

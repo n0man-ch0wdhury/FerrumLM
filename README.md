@@ -153,6 +153,16 @@ through host memory. These figures depend on the machine, so run `bench` to meas
 GPU tests print a skip message on machines without a usable GPU. Set `FERRUM_REQUIRE_GPU=1`
 to make a missing GPU fail those tests instead (for CI runners that are meant to have one).
 
+Without a GPU, the GPU code can still be tested on Mesa's software Vulkan driver (lavapipe,
+package `mesa-vulkan-drivers`). Software adapters are never chosen by default, so opt in:
+
+```bash
+FERRUM_ALLOW_SOFTWARE_GPU=1 FERRUM_REQUIRE_GPU=1 cargo test --workspace --release
+```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, docs, the tests on the CPU and on
+lavapipe, a build on the minimum Rust (1.90), Windows and macOS, and `cargo deny`.
+
 ## Documentation
 
 1. [Architecture](docs/01-architecture.md)

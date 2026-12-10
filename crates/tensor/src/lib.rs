@@ -250,7 +250,7 @@ pub mod kernels {
 
 /// Selection of the compute device for heavy kernels (matrix products).
 ///
-/// The default preference is [`DevicePreference::Auto`]: use the GPU whenever a hardware
+/// The default preference is [`DevicePreference::Auto`](device::DevicePreference::Auto): use the GPU whenever a hardware
 /// adapter can be opened, and the CPU only when it cannot. `FERRUM_DEVICE=cpu|gpu|auto`
 /// or [`set_preference`](device::set_preference) change it before first use.
 pub mod device {
