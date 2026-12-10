@@ -542,7 +542,7 @@ pub trait Kernels: KernelSink {
     fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
             let params = params8([dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0]);
-            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(64) as u32, 1, 1));
+            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(16) as u32, 1, 1));
             return Ok(());
         }
         let (gx, gy) = (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE));

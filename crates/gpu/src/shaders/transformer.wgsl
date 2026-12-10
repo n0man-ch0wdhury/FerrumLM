@@ -12,7 +12,8 @@ struct Params {
 // ----------------------------------------------------------------------------------------
 // gemv: C[c_off + j] (+)= Σ_q X[x_off + q] · B[b_off + q·n + j]
 // p0 = k, p1 = n, p2 = x_off, p3 = b_off, p4 = c_off, p5 = accumulate
-// Workgroup (64, 4): 64 output columns, the k loop split 4 ways and reduced in shared memory.
+// Workgroup (16, 16): 16 output columns per workgroup, the k loop split 16 ways and reduced
+// in shared memory. Narrow outputs (d_model) still launch enough workgroups to fill the GPU.
 // ----------------------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read> gv_x: array<f32>;
@@ -21,24 +22,29 @@ struct Params {
 
 var<workgroup> gv_part: array<f32, 256>;
 
-@compute @workgroup_size(64, 4, 1)
+@compute @workgroup_size(16, 16, 1)
 fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let j = wg.x * 64u + lid.x;
+    let j = wg.x * 16u + lid.x;
     var s = 0.0;
     if (j < p.p1) {
-        for (var q = lid.y; q < p.p0; q += 4u) {
+        for (var q = lid.y; q < p.p0; q += 16u) {
             s += gv_x[p.p2 + q] * gv_b[p.p3 + q * p.p1 + j];
         }
     }
-    gv_part[lid.y * 64u + lid.x] = s;
+    gv_part[lid.y * 16u + lid.x] = s;
     workgroupBarrier();
+    for (var stride = 8u; stride > 0u; stride = stride / 2u) {
+        if (lid.y < stride) {
+            gv_part[lid.y * 16u + lid.x] += gv_part[(lid.y + stride) * 16u + lid.x];
+        }
+        workgroupBarrier();
+    }
     if (lid.y == 0u && j < p.p1) {
-        let total = gv_part[lid.x] + gv_part[64u + lid.x] + gv_part[128u + lid.x] + gv_part[192u + lid.x];
         let idx = p.p4 + j;
         if (p.p5 == 1u) {
-            gv_c[idx] = gv_c[idx] + total;
+            gv_c[idx] = gv_c[idx] + gv_part[lid.x];
         } else {
-            gv_c[idx] = total;
+            gv_c[idx] = gv_part[lid.x];
         }
     }
 }
