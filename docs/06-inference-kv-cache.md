@@ -26,7 +26,9 @@ computed exactly once.
 
 ```rust
 impl InferenceEngine {
-    fn new(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, sampler: Sampler) -> Self;
+    fn new(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, sampler: Sampler) -> Self; // GPU if usable
+    fn on_device(model, tokenizer, sampler, device: Device) -> Self;   // explicit backend
+    fn device(&self) -> Device;                                       // backend actually in use
     fn prefill(&mut self, prompt_tokens: &[u32]) -> Vec<f32>;          // logits of last prompt pos
     fn decode_step(&mut self, token: u32, pos: usize) -> Vec<f32>;     // owned copy
     fn decode_step_into(&mut self, token: u32, pos: usize) -> &[f32];  // zero-alloc hot path
@@ -36,8 +38,19 @@ impl InferenceEngine {
 
 `prefill` resets the cache (`pos = 0`) and runs every prompt token through all layers in
 one batched pass. Only the **last** row goes through the final norm and `lm_head`, which
-saves `(P−1)·d·V` FLOPs. `decode_step(token, pos)` requires `pos == cache.pos`, so tokens
+saves `(P−1)·d·V` FLOPs. `decode_step(token, pos)` requires `pos == engine.pos()`, so tokens
 cannot be appended out of order. It panics if `pos ≥ max_seq_len`.
+
+### Backends
+
+| Backend | Chosen when | Weights | KV-cache | Per-token host work |
+| --- | --- | --- | --- | --- |
+| **GPU** (`GpuRunner`) | a hardware GPU can be opened and the model fits | one packed device buffer | device buffers `[L, T_max, H_kv, d_head]` | upload 1 id, replay the decode plan, read `V` logits |
+| **CPU** (kernel path) | no usable GPU, or `--device cpu` | borrowed from the model's tensors | `KvCache` (host) | none; fully allocation-free |
+
+Both backends implement the same prefill/decode contract. A GPU request falls back to the
+CPU, with a warning, only if the GPU cannot be used. The details are in
+[`07-gpu-backend.md`](07-gpu-backend.md).
 
 ## 2. Static KV-cache
 
@@ -83,7 +96,7 @@ bytes = 2 × N_layers × H_kv × d_head × T_max × 4 bytes
 All of it is allocated once in `KvCache::new`. `KvCache::memory_bytes()` reports this figure,
 and `ferrum-cli bench` prints it.
 
-## 3. Zero-allocation decode
+## 3. Zero-allocation decode (CPU backend)
 
 `InferenceScratch` (in `ferrum-model`) owns every intermediate buffer, sized for `n` tokens
 of capacity. Before prefill the engine calls `scratch.ensure_capacity(P)`. Decode needs
@@ -134,17 +147,20 @@ character can be split across two BPE tokens. The engine appends
 
 `prefill(t[0..P])` followed by `decode_step(t[i], i)` for `i ∈ P..n` must produce the same
 logits as the graph path `model.forward(t[0..n])` at positions `P−1, P, …, n−1`, to within
-`1e-4` absolute. The two paths share only the weights. They use different kernels,
-different memory layouts and different attention implementations (masked batched matmul
-versus a cache scan), so agreement is strong evidence that both are correct.
+`1e-4` absolute. The test runs once on the CPU backend and once on the GPU backend; the
+GPU run skips itself on machines without a GPU. The paths share only the weights. They use
+different kernels, different memory layouts and different attention implementations
+(masked batched matmul, a CPU cache scan, a WGSL workgroup per head), so agreement is
+strong evidence that all three are correct.
 
 ## 7. Benchmark (`ferrum-cli bench`)
 
 ```text
-ferrum-cli bench --preset nano --prompt-len 128 --gen-tokens 128
+ferrum-cli bench --preset nano --prompt-len 128 --gen-tokens 128          # GPU if usable
+ferrum-cli --device cpu bench --preset nano --prompt-len 128 --gen-tokens 128
 ```
 
-It reports:
+It reports the device in use, and then:
 
 * **Prefill latency (ms)** for a `prompt-len` prompt, and the matching prefill tokens/s,
 * **Decode throughput (tokens/s)** over `gen-tokens` greedy steps,
