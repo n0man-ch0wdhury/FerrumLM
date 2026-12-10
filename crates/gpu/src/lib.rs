@@ -7,6 +7,8 @@
 //!   kernels beat them. A missing GPU is reported as an error so callers can fall back
 //!   to the CPU.
 //! * [`GpuContext::matmul`] runs a batched, strided SGEMM on host slices (training path).
+//! * [`GpuBuffer`] + [`GpuBatch`] keep tensors resident on the device and record whole
+//!   transformer forward passes (GEMV, RMSNorm, RoPE, attention, SwiGLU) in one submission.
 //!
 //! See `docs/07-gpu-backend.md`.
 
@@ -120,6 +122,20 @@ struct HostPool {
     staging: Option<wgpu::Buffer>,
 }
 
+/// Compiled compute pipelines.
+struct Pipelines {
+    gemv: wgpu::ComputePipeline,
+    rms_norm: wgpu::ComputePipeline,
+    rope: wgpu::ComputePipeline,
+    attention: wgpu::ComputePipeline,
+    silu_mul: wgpu::ComputePipeline,
+    add_assign: wgpu::ComputePipeline,
+    embed: wgpu::ComputePipeline,
+}
+
+/// Longest context the attention kernel supports (its score row lives in workgroup memory).
+pub const MAX_ATTENTION_CONTEXT: usize = 2048;
+
 /// An open GPU device with compiled FerrumLM kernels.
 pub struct GpuContext {
     device: wgpu::Device,
@@ -127,7 +143,31 @@ pub struct GpuContext {
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
     matmul: wgpu::ComputePipeline,
+    kernels: Pipelines,
     pool: Mutex<HostPool>,
+}
+
+/// A device-resident buffer of `f32` (or `u32`) elements.
+pub struct GpuBuffer {
+    buf: wgpu::Buffer,
+    len: usize,
+}
+
+impl GpuBuffer {
+    /// Number of 4-byte elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// `true` if the buffer holds no elements.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Allocated size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.buf.size()
+    }
 }
 
 impl fmt::Debug for GpuContext {
@@ -178,15 +218,31 @@ impl GpuContext {
             label: Some("matmul"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/matmul.wgsl").into()),
         });
-        let matmul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("matmul"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
+        let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let matmul = pipeline(&module, "main");
+        let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("transformer"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transformer.wgsl").into()),
         });
-        Ok(Self { device, queue, info, limits, matmul, pool: Mutex::new(HostPool::default()) })
+        let kernels = Pipelines {
+            gemv: pipeline(&tf, "gemv"),
+            rms_norm: pipeline(&tf, "rms_norm"),
+            rope: pipeline(&tf, "rope"),
+            attention: pipeline(&tf, "attention"),
+            silu_mul: pipeline(&tf, "silu_mul"),
+            add_assign: pipeline(&tf, "add_assign"),
+            embed: pipeline(&tf, "embed"),
+        };
+        Ok(Self { device, queue, info, limits, matmul, kernels, pool: Mutex::new(HostPool::default()) })
     }
 
     /// Adapter name, e.g. "NVIDIA GeForce RTX 2050".
@@ -307,6 +363,71 @@ impl GpuContext {
         self.read_staging(&sb, &mut c[..c_len])
     }
 
+    // ----- device-resident buffers -----------------------------------------------------------
+
+    fn create(&self, len: usize, label: &str) -> Result<wgpu::Buffer, GpuError> {
+        self.check_len(label, len)?;
+        use wgpu::BufferUsages as U;
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (len.max(1) * 4) as u64,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(GpuError::Device(format!("allocating {label} ({len} floats): {err}")));
+        }
+        Ok(buf)
+    }
+
+    /// A zero-initialised device buffer of `len` elements.
+    pub fn zeros(&self, len: usize, label: &str) -> Result<GpuBuffer, GpuError> {
+        Ok(GpuBuffer { buf: self.create(len, label)?, len })
+    }
+
+    /// Uploads `data` into a new device buffer.
+    pub fn upload(&self, data: &[f32], label: &str) -> Result<GpuBuffer, GpuError> {
+        let b = self.zeros(data.len(), label)?;
+        self.write(&b, 0, data);
+        Ok(b)
+    }
+
+    /// Overwrites elements `offset..offset + data.len()` of `buf`.
+    pub fn write(&self, buf: &GpuBuffer, offset: usize, data: &[f32]) {
+        assert!(offset + data.len() <= buf.len, "write past the end of a GPU buffer");
+        self.queue.write_buffer(&buf.buf, (offset * 4) as u64, bytemuck::cast_slice(data));
+    }
+
+    /// Overwrites elements `offset..` of `buf` with `u32` values (e.g. token ids).
+    pub fn write_u32(&self, buf: &GpuBuffer, offset: usize, data: &[u32]) {
+        assert!(offset + data.len() <= buf.len, "write past the end of a GPU buffer");
+        self.queue.write_buffer(&buf.buf, (offset * 4) as u64, bytemuck::cast_slice(data));
+    }
+
+    /// Waits for queued work and copies elements `offset..offset + out.len()` into `out`.
+    pub fn read(&self, buf: &GpuBuffer, offset: usize, out: &mut [f32]) -> Result<(), GpuError> {
+        assert!(offset + out.len() <= buf.len, "read past the end of a GPU buffer");
+        if out.is_empty() {
+            return Ok(());
+        }
+        let bytes = out.len() as u64 * 4;
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let staging = self.ensure(&mut pool.staging, bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "staging")?;
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
+        encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
+        self.queue.submit([encoder.finish()]);
+        self.read_staging(&staging, out)
+    }
+
+    /// Starts recording a batch of kernels.
+    pub fn batch(&self) -> GpuBatch<'_> {
+        GpuBatch {
+            ctx: self,
+            encoder: self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("batch") }),
+        }
+    }
+
     /// Maps `staging`, copies its first `out.len()` floats into `out`, and unmaps it.
     fn read_staging(&self, staging: &wgpu::Buffer, out: &mut [f32]) -> Result<(), GpuError> {
         let bytes = out.len() as u64 * 4;
@@ -324,6 +445,120 @@ impl GpuContext {
         }
         staging.unmap();
         Ok(())
+    }
+}
+
+/// Records kernels into one command buffer; [`GpuBatch::submit`] sends them to the queue.
+pub struct GpuBatch<'a> {
+    ctx: &'a GpuContext,
+    encoder: wgpu::CommandEncoder,
+}
+
+/// Workgroups needed to cover `n` invocations of a 256-wide 1-D kernel.
+fn groups_256(n: usize) -> u32 {
+    n.div_ceil(256) as u32
+}
+
+impl GpuBatch<'_> {
+    fn dispatch(&mut self, pipeline: &wgpu::ComputePipeline, params: [u32; 8], buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
+        if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+            return;
+        }
+        let uniform = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }];
+        for (i, b) in buffers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.buf.as_entire_binding() });
+        }
+        let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+    }
+
+    /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
+    /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
+    pub fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
+        if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
+            let params = [dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0];
+            self.dispatch(&self.ctx.kernels.gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(64) as u32, 1, 1));
+            return Ok(());
+        }
+        self.ctx.encode_matmul(&mut self.encoder, dims, (a.1, b.1, c.1), &a.0.buf, &b.0.buf, &c.0.buf)
+    }
+
+    /// RMSNorm of `rows` rows of width `d`: `out[out_off..] = x[x_off..] · r ⊙ w[w_off..]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) {
+        let params = [rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0];
+        self.dispatch(&self.ctx.kernels.rms_norm, params, &[x.0, w.0, out.0], (rows as u32, 1, 1));
+    }
+
+    /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
+    /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) {
+        let pairs = n * heads * (d_head / 2);
+        let params = [pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0];
+        self.dispatch(&self.ctx.kernels.rope, params, &[x.0, tables], (groups_256(pairs), 1, 1));
+    }
+
+    /// Causal GQA for `n` new tokens at positions `start_pos..`: `q` is `[n, H_q, d_head]`,
+    /// the caches are `[T_max, H_kv, d_head]` at `k_off`/`v_off`, `out` is `[n, H_q, d_head]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &mut self,
+        q: &GpuBuffer,
+        k_cache: (&GpuBuffer, usize),
+        v_cache: (&GpuBuffer, usize),
+        out: &GpuBuffer,
+        n: usize,
+        start_pos: usize,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        d_head: usize,
+    ) -> Result<(), GpuError> {
+        if start_pos + n > MAX_ATTENTION_CONTEXT {
+            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", start_pos + n)));
+        }
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let params = [start_pos as u32, n_q_heads as u32, n_kv_heads as u32, d_head as u32, k_cache.1 as u32, v_cache.1 as u32, scale.to_bits(), 0];
+        self.dispatch(&self.ctx.kernels.attention, params, &[q, k_cache.0, v_cache.0, out], (n_q_heads as u32, n as u32, 1));
+        Ok(())
+    }
+
+    /// `gate[i] = silu(gate[i]) · up[i]` for `len` elements.
+    pub fn silu_mul(&mut self, gate: &GpuBuffer, up: &GpuBuffer, len: usize) {
+        self.dispatch(&self.ctx.kernels.silu_mul, [len as u32, 0, 0, 0, 0, 0, 0, 0], &[gate, up], (groups_256(len), 1, 1));
+    }
+
+    /// `a[i] += b[i]` for `len` elements.
+    pub fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) {
+        self.dispatch(&self.ctx.kernels.add_assign, [len as u32, 0, 0, 0, 0, 0, 0, 0], &[a, b], (groups_256(len), 1, 1));
+    }
+
+    /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
+    pub fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) {
+        let params = [(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0];
+        self.dispatch(&self.ctx.kernels.embed, params, &[ids, table.0, out], (groups_256(n * d), 1, 1));
+    }
+
+    /// Copies `len` elements between buffers (must be different buffers).
+    pub fn copy(&mut self, src: (&GpuBuffer, usize), dst: (&GpuBuffer, usize), len: usize) {
+        self.encoder.copy_buffer_to_buffer(&src.0.buf, (src.1 * 4) as u64, &dst.0.buf, (dst.1 * 4) as u64, (len * 4) as u64);
+    }
+
+    /// Submits the recorded work.
+    pub fn submit(self) {
+        self.ctx.queue.submit([self.encoder.finish()]);
     }
 }
 
@@ -414,6 +649,154 @@ mod tests {
         let mut c = vec![5.0; 6];
         ctx.matmul(&MatmulDims::single(2, 0, 3, false, false, false), &[], &[], &mut c).unwrap();
         assert_eq!(c, vec![0.0; 6]);
+    }
+
+    fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+        assert_eq!(got.len(), want.len());
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= tol * (1.0 + w.abs()), "{what}[{i}]: {g} vs {w}");
+        }
+    }
+
+    fn read_all(ctx: &GpuContext, b: &GpuBuffer) -> Vec<f32> {
+        let mut out = vec![0.0; b.len()];
+        ctx.read(b, 0, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn resident_gemv_and_matmul_with_offsets() {
+        let Some(ctx) = gpu() else { return };
+        let (k, n) = (70, 130);
+        let x = pseudo(5 + k, 10);
+        let w = pseudo(3 + k * n, 11);
+        let (xb, wb) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap());
+        let cb = ctx.zeros(2 + n, "c").unwrap();
+        let mut batch = ctx.batch();
+        batch.matmul(&MatmulDims::single(1, k, n, false, false, false), (&xb, 5), (&wb, 3), (&cb, 2)).unwrap();
+        batch.submit();
+        let got = read_all(ctx, &cb);
+        let want: Vec<f32> = (0..n).map(|j| (0..k).map(|q| x[5 + q] * w[3 + q * n + j]).sum()).collect();
+        assert_close(&got[2..], &want, 1e-4, "gemv");
+        assert_eq!(&got[..2], &[0.0, 0.0]);
+
+        // Multi-row product through the tiled kernel with offsets.
+        let m = 3;
+        let xs = pseudo(m * k, 12);
+        let xsb = ctx.upload(&xs, "xs").unwrap();
+        let out = ctx.zeros(m * n, "out").unwrap();
+        let mut batch = ctx.batch();
+        batch.matmul(&MatmulDims::single(m, k, n, false, false, false), (&xsb, 0), (&wb, 3), (&out, 0)).unwrap();
+        batch.submit();
+        let got = read_all(ctx, &out);
+        for r in 0..m {
+            let want: Vec<f32> = (0..n).map(|j| (0..k).map(|q| xs[r * k + q] * w[3 + q * n + j]).sum()).collect();
+            assert_close(&got[r * n..(r + 1) * n], &want, 1e-4, "tiled");
+        }
+    }
+
+    #[test]
+    fn rms_norm_rope_silu_add_embed_kernels() {
+        let Some(ctx) = gpu() else { return };
+        let (rows, d) = (3, 300);
+        let x = pseudo(rows * d, 20);
+        let w = pseudo(7 + d, 21);
+        let (xb, wb, ob) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
+        let mut batch = ctx.batch();
+        batch.rms_norm((&xb, 0), (&wb, 7), (&ob, 0), rows, d, 1e-5);
+        batch.submit();
+        let mut want = vec![0.0; rows * d];
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / d as f32 + 1e-5).sqrt();
+            for i in 0..d {
+                want[r * d + i] = row[i] * inv * w[7 + i];
+            }
+        }
+        assert_close(&read_all(ctx, &ob), &want, 1e-4, "rms_norm");
+
+        // RoPE: [n=2, heads=3, d_head=4] starting at position 5; tables [16, 2].
+        let (n, heads, dh, start) = (2, 3, 4, 5);
+        let half = dh / 2;
+        let cos: Vec<f32> = (0..16 * half).map(|i| (i as f32 * 0.1).cos()).collect();
+        let sin: Vec<f32> = (0..16 * half).map(|i| (i as f32 * 0.1).sin()).collect();
+        let tables: Vec<f32> = cos.iter().chain(&sin).copied().collect();
+        let tb = ctx.upload(&tables, "tables").unwrap();
+        let q = pseudo(n * heads * dh, 22);
+        let qb = ctx.upload(&q, "q").unwrap();
+        let mut batch = ctx.batch();
+        batch.rope((&qb, 0), &tb, 0, 16 * half, n, heads, dh, start);
+        batch.submit();
+        let mut want = q.clone();
+        for t in 0..n {
+            for h in 0..heads {
+                for i in 0..half {
+                    let base = (t * heads + h) * dh + 2 * i;
+                    let (c, s) = (cos[(start + t) * half + i], sin[(start + t) * half + i]);
+                    let (a, b) = (q[base], q[base + 1]);
+                    want[base] = a * c - b * s;
+                    want[base + 1] = a * s + b * c;
+                }
+            }
+        }
+        assert_close(&read_all(ctx, &qb), &want, 1e-5, "rope");
+
+        let g = pseudo(1000, 23);
+        let u = pseudo(1000, 24);
+        let (gb, ub) = (ctx.upload(&g, "g").unwrap(), ctx.upload(&u, "u").unwrap());
+        let mut batch = ctx.batch();
+        batch.silu_mul(&gb, &ub, 1000);
+        batch.add_assign(&ub, &gb, 1000); // u += silu(g)·u
+        batch.submit();
+        let sm: Vec<f32> = g.iter().zip(&u).map(|(a, b)| a / (1.0 + (-a).exp()) * b).collect();
+        assert_close(&read_all(ctx, &gb), &sm, 1e-5, "silu_mul");
+        let added: Vec<f32> = u.iter().zip(&sm).map(|(a, b)| a + b).collect();
+        assert_close(&read_all(ctx, &ub), &added, 1e-5, "add_assign");
+
+        let table = pseudo(2 + 10 * 6, 25);
+        let tbl = ctx.upload(&table, "table").unwrap();
+        let ids = ctx.zeros(3, "ids").unwrap();
+        ctx.write_u32(&ids, 0, &[7, 0, 7]);
+        let eb = ctx.zeros(18, "e").unwrap();
+        let mut batch = ctx.batch();
+        batch.embed(&ids, (&tbl, 2), &eb, 3, 6);
+        batch.submit();
+        let want: Vec<f32> = [7usize, 0, 7].iter().flat_map(|&id| table[2 + id * 6..2 + id * 6 + 6].to_vec()).collect();
+        assert_eq!(read_all(ctx, &eb), want);
+    }
+
+    #[test]
+    fn attention_kernel_matches_reference() {
+        let Some(ctx) = gpu() else { return };
+        let (hq, hkv, dh, start, n, t_max) = (4, 2, 8, 3, 2, 16);
+        let kvd = hkv * dh;
+        let q = pseudo(n * hq * dh, 30);
+        let k = pseudo(t_max * kvd, 31);
+        let v = pseudo(t_max * kvd, 32);
+        let (qb, kb, vb) = (ctx.upload(&q, "q").unwrap(), ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
+        let ob = ctx.zeros(n * hq * dh, "o").unwrap();
+        let mut batch = ctx.batch();
+        batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, n, start, hq, hkv, dh).unwrap();
+        batch.submit();
+        let mut want = vec![0.0; n * hq * dh];
+        for t in 0..n {
+            for h in 0..hq {
+                let kh = h / (hq / hkv);
+                let len = start + t + 1;
+                let qv = &q[(t * hq + h) * dh..][..dh];
+                let mut sc: Vec<f32> = (0..len)
+                    .map(|s| qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>() / (dh as f32).sqrt())
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::MIN, f32::max);
+                let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
+                for d in 0..dh {
+                    want[(t * hq + h) * dh + d] = (0..len).map(|s| sc[s] / sum * v[s * kvd + kh * dh + d]).sum();
+                }
+            }
+        }
+        assert_close(&read_all(ctx, &ob), &want, 1e-4, "attention");
+        let mut batch = ctx.batch();
+        assert!(batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, 1, MAX_ATTENTION_CONTEXT, hq, hkv, dh).is_err());
     }
 
     #[test]
