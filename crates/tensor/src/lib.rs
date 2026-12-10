@@ -559,6 +559,81 @@ impl Tensor {
         })
     }
 
+    // ----- matrix multiplication --------------------------------------------------------------
+
+    /// Matrix product over the last two dimensions.
+    ///
+    /// * `[M, K] @ [K, N] -> [M, N]`
+    /// * `[..., M, K] @ [K, N] -> [..., M, N]` (shared right-hand side, e.g. a weight matrix)
+    /// * `[..., M, K] @ [..., K, N] -> [..., M, N]` (batched; leading dimensions must match)
+    pub fn matmul(&self, other: &Tensor) -> Tensor {
+        let (a_shape, b_shape) = (self.shape(), other.shape());
+        assert!(a_shape.len() >= 2, "matmul: lhs must be at least 2-D, got {a_shape:?}");
+        assert!(b_shape.len() >= 2, "matmul: rhs must be at least 2-D, got {b_shape:?}");
+        let (m, k) = (a_shape[a_shape.len() - 2], a_shape[a_shape.len() - 1]);
+        let (k2, n) = (b_shape[b_shape.len() - 2], b_shape[b_shape.len() - 1]);
+        assert_eq!(k, k2, "matmul: inner dimensions differ ({a_shape:?} @ {b_shape:?})");
+
+        let mut out_shape = a_shape[..a_shape.len() - 2].to_vec();
+        out_shape.extend([m, n]);
+
+        if b_shape.len() == 2 {
+            // Shared RHS: view lhs as one tall [rows, K] matrix -> a single SGEMM.
+            let rows: usize = a_shape[..a_shape.len() - 1].iter().product();
+            let mut out = vec![0.0; rows * n];
+            kernels::gemm(rows, k, n, &self.data(), false, &other.data(), false, &mut out, false);
+            return Tensor::from_op(out, &out_shape, vec![self.clone(), other.clone()], "matmul", move |g, inputs| {
+                let (a_t, b_t) = (&inputs[0], &inputs[1]);
+                let ga = a_t.is_requires_grad().then(|| {
+                    let mut ga = vec![0.0; rows * k];
+                    kernels::gemm(rows, n, k, g, false, &b_t.data(), true, &mut ga, false);
+                    ga
+                });
+                let gb = b_t.is_requires_grad().then(|| {
+                    let mut gb = vec![0.0; k * n];
+                    kernels::gemm(k, rows, n, &a_t.data(), true, g, false, &mut gb, false);
+                    gb
+                });
+                vec![ga, gb]
+            });
+        }
+
+        assert_eq!(
+            a_shape[..a_shape.len() - 2],
+            b_shape[..b_shape.len() - 2],
+            "matmul: batch dimensions differ ({a_shape:?} @ {b_shape:?})"
+        );
+        let batch: usize = a_shape[..a_shape.len() - 2].iter().product();
+        let (sa, sb, sc) = (m * k, k * n, m * n);
+        let mut out = vec![0.0; batch * sc];
+        {
+            let (a, b) = (self.data(), other.data());
+            for i in 0..batch {
+                kernels::gemm(m, k, n, &a[i * sa..], false, &b[i * sb..], false, &mut out[i * sc..], false);
+            }
+        }
+        Tensor::from_op(out, &out_shape, vec![self.clone(), other.clone()], "batched_matmul", move |g, inputs| {
+            let (a_t, b_t) = (&inputs[0], &inputs[1]);
+            let ga = a_t.is_requires_grad().then(|| {
+                let b = b_t.data();
+                let mut ga = vec![0.0; batch * sa];
+                for i in 0..batch {
+                    kernels::gemm(m, n, k, &g[i * sc..], false, &b[i * sb..], true, &mut ga[i * sa..], false);
+                }
+                ga
+            });
+            let gb = b_t.is_requires_grad().then(|| {
+                let a = a_t.data();
+                let mut gb = vec![0.0; batch * sb];
+                for i in 0..batch {
+                    kernels::gemm(k, m, n, &a[i * sa..], true, &g[i * sc..], false, &mut gb[i * sb..], false);
+                }
+                gb
+            });
+            vec![ga, gb]
+        })
+    }
+
     // ----- elementary ops ---------------------------------------------------------------------
 
     /// `s · self`.
@@ -928,6 +1003,48 @@ mod tests {
         x.mul(&c).sum().backward();
         assert_eq!(x.grad().unwrap(), vec![1.0, 2.0, 3.0]);
         assert!(c.grad().is_none());
+    }
+
+    #[test]
+    fn matmul_forward_matches_naive() {
+        let a = param(&[3, 5], 20);
+        let b = param(&[5, 4], 21);
+        let c = a.matmul(&b);
+        assert_eq!(c.shape(), vec![3, 4]);
+        let expect = naive_matmul(3, 5, 4, &a.to_vec(), &b.to_vec());
+        for (x, y) in c.to_vec().iter().zip(&expect) {
+            assert!((x - y).abs() < 1e-5);
+        }
+        // Batched: each batch element is an independent product.
+        let ab = param(&[2, 3, 5], 22);
+        let bb = param(&[2, 5, 4], 23);
+        let cb = ab.matmul(&bb).to_vec();
+        for i in 0..2 {
+            let e = naive_matmul(3, 5, 4, &ab.to_vec()[i * 15..], &bb.to_vec()[i * 20..]);
+            for (x, y) in cb[i * 12..(i + 1) * 12].iter().zip(&e) {
+                assert!((x - y).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_gradients_2d_shared_and_batched() {
+        let a = param(&[3, 5], 24);
+        let b = param(&[5, 4], 25);
+        assert_grads(&[a, b.clone()], |t| t[0].matmul(&t[1]));
+
+        let x = param(&[2, 3, 5], 26); // [B, T, D] @ [D, N]
+        assert_grads(&[x, b], |t| t[0].matmul(&t[1]));
+
+        let q = param(&[2, 2, 3, 4], 27); // [B, H, T, d] @ [B, H, d, T]
+        let k = param(&[2, 2, 4, 3], 28);
+        assert_grads(&[q, k], |t| t[0].matmul(&t[1]));
+    }
+
+    #[test]
+    #[should_panic(expected = "inner dimensions differ")]
+    fn matmul_rejects_mismatched_inner_dim() {
+        let _ = Tensor::zeros(&[2, 3]).matmul(&Tensor::zeros(&[4, 2]));
     }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
