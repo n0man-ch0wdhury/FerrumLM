@@ -44,6 +44,25 @@ Offsets come from a seeded `StdRng`, so runs are reproducible. A batch is `B` wi
 out row-major as `[B, T]`. Only `2·B·T` `u32`s are materialised per batch, whatever the
 corpus size. The stream must hold at least `T + 1` tokens.
 
+### Validation
+
+```rust
+dataset.split_validation(fraction) -> Result<Vec<u32>>
+evaluate(&model, tokens, seq_len, batch_size, max_windows) -> Result<EvalStats { loss, perplexity, tokens }>
+```
+
+`split_validation` moves the last `fraction` of the stream out of the training set. The cut
+is moved forward to the next `<BOS>`, so the two sets share no document. `evaluate` cuts the
+held-out stream into non-overlapping `T`-token windows and runs them under `no_grad`, so
+it builds no graph and leaves gradients untouched. It reports the token-weighted mean
+cross-entropy and its exponential, the perplexity. With `max_windows` it evaluates that many
+evenly spaced windows.
+
+`pretrain` holds out `--val-fraction` (default 5%). Every `--eval-every` steps it evaluates
+`--eval-windows` windows, and at the end it evaluates the whole held-out set. When the
+validation loss rises while the training loss keeps falling, the model is overfitting.
+`ferrum-cli eval` reports the same numbers for any checkpoint on any text file.
+
 ## 2. Cross-entropy with a stable log-softmax
 
 ```rust
@@ -202,6 +221,9 @@ stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
 
 ## 7. Tests
 
+* **Validation:** the split starts at a `<BOS>`, loses no tokens, and refuses a corpus too
+  small for a window on each side. `evaluate` equals the training loss on the same windows
+  and leaves every gradient empty.
 * **SafeTensors round trip:** save a randomly initialised tiny model, load it, and check
   that every parameter is bit-identical and the logits for a fixed input are identical.
 * **Overfitting:** a tiny model trained on one fixed 16-token sequence for a few hundred

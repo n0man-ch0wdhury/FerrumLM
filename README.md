@@ -33,6 +33,12 @@ cargo run --release -p ferrum-cli -- pretrain \
 #    Add --save-every N to checkpoint during the run, and --resume to continue an
 #    interrupted run from --out-dir. --doc-separator '<|endoftext|>' keeps blank lines
 #    (paragraph breaks) inside documents; the default separator is a blank line.
+#    The last 5% of the corpus is held out (--val-fraction) and the validation loss and
+#    perplexity are printed every --eval-every steps and at the end.
+
+# 3b. Loss and perplexity of a checkpoint on any text file
+cargo run --release -p ferrum-cli -- eval \
+    --checkpoint checkpoints/ --tokenizer tokenizer.json --data heldout.txt --seq-len 64
 
 # 4. Chat / complete a prompt with KV-cached streaming generation
 cargo run --release -p ferrum-cli -- chat \

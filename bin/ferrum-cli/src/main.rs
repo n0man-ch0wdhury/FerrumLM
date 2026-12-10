@@ -2,6 +2,7 @@
 //!
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
+//! * `eval`: report the loss and perplexity of a checkpoint on a text file.
 //! * `chat`: stream a KV-cached completion from a checkpoint.
 //! * `bench`: measure prefill latency, decode throughput and KV-cache footprint.
 
@@ -16,8 +17,8 @@ use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
-    load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig, CosineScheduler,
-    TextDataset,
+    evaluate, load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig,
+    CosineScheduler, TextDataset,
 };
 use rand::{Rng, SeedableRng};
 
@@ -48,6 +49,8 @@ enum Command {
     },
     /// Pre-train a model from scratch.
     Pretrain(PretrainArgs),
+    /// Report a checkpoint's loss and perplexity on a text file.
+    Eval(EvalArgs),
     /// Generate a streamed completion from a checkpoint.
     Chat(ChatArgs),
     /// Benchmark prefill and decode on a randomly initialised model.
@@ -112,6 +115,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
         Command::Pretrain(args) => pretrain(args),
+        Command::Eval(args) => eval(args),
         Command::Chat(args) => chat(args),
         Command::Bench(args) => bench(args),
     }
@@ -170,6 +174,16 @@ struct PretrainArgs {
     /// A literal `\n` in the value stands for a newline.
     #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
     doc_separator: String,
+    /// Fraction of the corpus (its last documents) held out for validation; 0 disables.
+    #[arg(long, default_value_t = 0.05)]
+    val_fraction: f64,
+    /// Report the validation loss every N steps (0 = only at the end).
+    #[arg(long, default_value_t = 100)]
+    eval_every: usize,
+    /// Windows of --seq-len tokens per periodic evaluation, evenly spaced over the held-out
+    /// set (the final evaluation uses all of them).
+    #[arg(long, default_value_t = 64)]
+    eval_windows: usize,
     /// Continue from the weights, optimizer state and step saved in --out-dir.
     /// --steps is the total for the whole run, including the steps already done.
     #[arg(long)]
@@ -213,15 +227,31 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     let separator = a.doc_separator.replace("\\n", "\n");
     let mut data =
         TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
+    let val = if a.val_fraction > 0.0 {
+        Some(data.split_validation(a.val_fraction).context("holding out validation data (--val-fraction 0 disables)")?)
+    } else {
+        None
+    };
     eprintln!(
-        "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
+        "preset {} | {:.2}M params | vocab {} | {} train + {} validation tokens | batch {}x{}",
         a.preset,
         model.num_parameters() as f64 / 1e6,
         cfg.vocab_size,
         data.num_tokens(),
+        val.as_ref().map_or(0, Vec::len),
         a.batch_size,
         a.seq_len
     );
+    let run_eval = |step: usize, windows: Option<usize>| -> Result<()> {
+        if let Some(val) = &val {
+            let s = evaluate(&model, val, a.seq_len, a.batch_size, windows)?;
+            println!(
+                "eval {step:>6}/{} | val loss {:.4} | val ppl {:.2} | {} tokens",
+                a.steps, s.loss, s.perplexity, s.tokens
+            );
+        }
+        Ok(())
+    };
 
     let warmup = ((a.steps as f32) * 0.05).ceil() as usize;
     let sched = CosineScheduler::new(a.lr, a.min_lr, warmup, a.steps);
@@ -244,18 +274,77 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
             );
             window = Instant::now();
         }
+        if a.eval_every > 0 && done % a.eval_every == 0 && done != a.steps {
+            run_eval(done, Some(a.eval_windows))?;
+        }
         if a.save_every > 0 && done % a.save_every == 0 && done != a.steps {
             save_training_state(&a.out_dir, &model, &opt, done)?;
             eprintln!("checkpoint saved to {} at step {done}", a.out_dir.display());
         }
     }
     save_training_state(&a.out_dir, &model, &opt, a.steps)?;
+    run_eval(a.steps, None)?;
     println!(
         "trained steps {}..{} in {:.1}s; checkpoint written to {}",
         start_step + 1,
         a.steps,
         start.elapsed().as_secs_f64(),
         a.out_dir.display()
+    );
+    Ok(())
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    /// Checkpoint directory.
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Tokenizer JSON the checkpoint was trained with.
+    #[arg(long)]
+    tokenizer: PathBuf,
+    /// UTF-8 text to evaluate on (ideally text the model did not train on).
+    #[arg(long)]
+    data: PathBuf,
+    /// Tokens per window.
+    #[arg(long, default_value_t = 128)]
+    seq_len: usize,
+    /// Windows per forward pass.
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    /// Evaluate at most this many evenly spaced windows (default: all).
+    #[arg(long)]
+    max_windows: Option<usize>,
+    /// String that separates documents in --data (see `pretrain --doc-separator`).
+    #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+    doc_separator: String,
+}
+
+fn eval(a: EvalArgs) -> Result<()> {
+    let model = load_checkpoint(&a.checkpoint)?;
+    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
+    ensure!(
+        tok.vocab_size() == model.config.vocab_size,
+        "tokenizer vocab {} does not match checkpoint vocab {}",
+        tok.vocab_size(),
+        model.config.vocab_size
+    );
+    ensure!(
+        a.seq_len <= model.config.max_seq_len,
+        "--seq-len {} exceeds the model's {} context",
+        a.seq_len,
+        model.config.max_seq_len
+    );
+    ensure!(!a.doc_separator.is_empty(), "--doc-separator must not be empty");
+    let text = std::fs::read_to_string(&a.data).with_context(|| format!("reading {}", a.data.display()))?;
+    let tokens = ferrum_train::tokenize_documents(&text, &tok, &a.doc_separator.replace("\\n", "\n"));
+    let start = Instant::now();
+    let s = evaluate(&model, &tokens, a.seq_len, a.batch_size, a.max_windows)?;
+    println!(
+        "loss {:.4} | perplexity {:.2} | {} tokens in {:.1}s",
+        s.loss,
+        s.perplexity,
+        s.tokens,
+        start.elapsed().as_secs_f64()
     );
     Ok(())
 }
