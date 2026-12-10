@@ -191,7 +191,9 @@ producing identical text on both devices.
 
 GPU tests skip themselves (with a message) on machines without a usable GPU. With
 `FERRUM_REQUIRE_GPU=1` they fail instead, so a CI machine that should have a GPU cannot pass
-by comparing the CPU with itself.
+by comparing the CPU with itself. `FERRUM_ALLOW_SOFTWARE_GPU=1` lets a software Vulkan
+adapter (Mesa lavapipe) count as a GPU. It ranks below every hardware adapter, and CI uses
+it to run every GPU test on runners without a GPU.
 
 ## 6. Performance notes
 
