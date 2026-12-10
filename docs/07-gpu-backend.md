@@ -133,12 +133,12 @@ Measured with `ferrum-cli bench --prompt-len 128 --gen-tokens 128` on an AMD Rad
 
 | Preset | GPU prefill | GPU decode | CPU prefill | CPU decode |
 | --- | --- | --- | --- | --- |
-| nano  | 51 ms | 290 tok/s | 27 ms | 333 tok/s |
-| small | 63 ms | 133 tok/s | 66 ms | 131 tok/s |
+| nano  | 31 ms | 290 tok/s | 27 ms | 333 tok/s |
+| small | 41 ms | 131 tok/s | 66 ms | 131 tok/s |
 
 `cargo run --release -p ferrum-gpu --example matmul_bench` reports about 375 GFLOP/s for
 device-resident 1024³ SGEMM. An integrated GPU shares memory bandwidth with a strong CPU,
-so the two are close here. A discrete card such as the RTX 2050 has its own GDDR6 and
+so the two are close here; the GPU already wins on `small` prefill. A discrete card such as the RTX 2050 has its own GDDR6 and
 should pull ahead, especially for decode, which is bandwidth-bound.
 
 Known limits and next steps:

@@ -101,11 +101,11 @@ Radeon 780M (integrated, Vulkan). CPU: 16-thread Zen 4. Both were measured in th
 
 | Preset | GPU prefill | GPU decode | CPU prefill | CPU decode | KV-cache |
 | ------ | ----------- | ---------- | ----------- | ---------- | -------- |
-| nano   | 51 ms       | 290 tok/s  | 27 ms       | 333 tok/s  | 3.15 MB  |
-| small  | 63 ms       | 133 tok/s  | 66 ms       | 131 tok/s  | 8.39 MB  |
+| nano   | 31 ms       | 290 tok/s  | 27 ms       | 333 tok/s  | 3.15 MB  |
+| small  | 41 ms       | 131 tok/s  | 66 ms       | 131 tok/s  | 8.39 MB  |
 
 An integrated GPU shares memory bandwidth with the CPU, so the two backends are close on
-this machine. A discrete GPU with its own VRAM is where the GPU path pays off. These
+this machine (the GPU already wins on `small` prefill). A discrete GPU with its own VRAM is where the GPU path pays off. These
 figures depend on the machine, so run `bench` to measure your own.
 
 ## Testing
