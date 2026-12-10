@@ -56,7 +56,11 @@ first token. These rules make that possible:
    activations). Its capacity is set once to cover the longest prefill. Decode always
    needs capacity 1, so it never grows the buffers.
 3. **In-place kernels.** RMSNorm, RoPE, SiLU-gating and residual adds write into
-   destination slices. Matrix products call `matrixmultiply::sgemm` straight into scratch.
+   destination slices. Multi-row products (prefill) call `matrixmultiply::sgemm` straight into
+   scratch. Single-row products (every decode matmul) take an allocation-free GEMV path,
+   because SGEMM allocates packing buffers on each call. A test with a counting global
+   allocator (`decode_loop_performs_zero_heap_allocations`) checks that 50 decode steps
+   make zero allocations.
 4. **Pre-allocated logits and sampler buffers.** The engine owns a `[vocab]` logits buffer.
    The sampler owns `[vocab]` index and probability buffers. Top-k uses
    `select_nth_unstable_by`, and top-p partial sorts sort in place.

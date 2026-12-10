@@ -185,6 +185,9 @@ pub fn silu(x: f32) -> f32;
 pub fn softmax_inplace(row: &mut [f32]);
 ```
 
+`gemm` sends `m == 1` (a single row, the decode case) to an in-place GEMV loop, because
+`matrixmultiply` allocates packing buffers on every call. Larger products use SGEMM.
+
 ## 6. Verification: finite differences
 
 Each differentiable op is checked against the central difference
