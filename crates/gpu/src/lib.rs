@@ -538,8 +538,21 @@ pub trait KernelSink {
 }
 
 /// Workgroups needed to cover `n` invocations of a 256-wide 1-D kernel.
-fn groups_256(n: usize) -> u32 {
-    n.div_ceil(256) as u32
+fn groups_256(n: usize) -> usize {
+    n.div_ceil(256)
+}
+
+/// Checks a dispatch against `max_compute_workgroups_per_dimension` (65535 on most devices).
+/// Exceeding it is a wgpu validation error, so it must be rejected before recording.
+fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: (usize, usize, usize)) -> Result<(u32, u32, u32), GpuError> {
+    let max = ctx.limits.max_compute_workgroups_per_dimension as usize;
+    if groups.0 > max || groups.1 > max || groups.2 > max {
+        return Err(GpuError::TooLarge(format!(
+            "{kernel:?} dispatch {}x{}x{} exceeds {max} workgroups per dimension",
+            groups.0, groups.1, groups.2
+        )));
+    }
+    Ok((groups.0 as u32, groups.1 as u32, groups.2 as u32))
 }
 
 /// The transformer kernels, available on every [`KernelSink`].
@@ -549,31 +562,32 @@ pub trait Kernels: KernelSink {
     fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
             let params = params8([dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0]);
-            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], (dims.n.div_ceil(16) as u32, 1, 1));
+            let groups = checked_groups(self.context(), Kernel::Gemv, (dims.n.div_ceil(16), 1, 1))?;
+            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
-        let (gx, gy) = (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE));
-        let max = self.context().limits.max_compute_workgroups_per_dimension as usize;
-        if gx > max || gy > max || dims.batch > max {
-            return Err(GpuError::TooLarge(format!("dispatch {gx}x{gy}x{} exceeds {max}", dims.batch)));
-        }
-        self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], (gx as u32, gy as u32, dims.batch as u32));
+        let groups = checked_groups(self.context(), Kernel::Matmul, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
+        self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
         Ok(())
     }
 
     /// RMSNorm of `rows` rows of width `d`: `out[out_off..] = x[x_off..] · r ⊙ w[w_off..]`.
-    fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) {
+    fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) -> Result<(), GpuError> {
         let params = params8([rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0]);
-        self.emit(Kernel::RmsNorm, params, &[x.0, w.0, out.0], (rows as u32, 1, 1));
+        let groups = checked_groups(self.context(), Kernel::RmsNorm, (rows, 1, 1))?;
+        self.emit(Kernel::RmsNorm, params, &[x.0, w.0, out.0], groups);
+        Ok(())
     }
 
     /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
     /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
     #[allow(clippy::too_many_arguments)]
-    fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) {
+    fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) -> Result<(), GpuError> {
         let pairs = n * heads * (d_head / 2);
         let params = params8([pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0]);
-        self.emit(Kernel::Rope, params, &[x.0, tables], (groups_256(pairs), 1, 1));
+        let groups = checked_groups(self.context(), Kernel::Rope, (groups_256(pairs), 1, 1))?;
+        self.emit(Kernel::Rope, params, &[x.0, tables], groups);
+        Ok(())
     }
 
     /// Causal GQA for `n` new tokens at positions `start_pos..`: `q` is `[n, H_q, d_head]`,
@@ -605,24 +619,32 @@ pub trait Kernels: KernelSink {
             scale.to_bits(),
             0,
         ]);
-        self.emit(Kernel::Attention, params, &[q, k_cache.0, v_cache.0, out], (n_q_heads as u32, n as u32, 1));
+        let groups = checked_groups(self.context(), Kernel::Attention, (n_q_heads, n, 1))?;
+        self.emit(Kernel::Attention, params, &[q, k_cache.0, v_cache.0, out], groups);
         Ok(())
     }
 
     /// `gate[i] = silu(gate[i]) · up[i]` for `len` elements.
-    fn silu_mul(&mut self, gate: &GpuBuffer, up: &GpuBuffer, len: usize) {
-        self.emit(Kernel::SiluMul, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[gate, up], (groups_256(len), 1, 1));
+    fn silu_mul(&mut self, gate: &GpuBuffer, up: &GpuBuffer, len: usize) -> Result<(), GpuError> {
+        let groups = checked_groups(self.context(), Kernel::SiluMul, (groups_256(len), 1, 1))?;
+        self.emit(Kernel::SiluMul, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[gate, up], groups);
+        Ok(())
     }
 
     /// `a[i] += b[i]` for `len` elements.
-    fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) {
-        self.emit(Kernel::AddAssign, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[a, b], (groups_256(len), 1, 1));
+    fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) -> Result<(), GpuError> {
+        let groups = checked_groups(self.context(), Kernel::AddAssign, (groups_256(len), 1, 1))?;
+        self.emit(Kernel::AddAssign, params8([len as u32, 0, 0, 0, 0, 0, 0, 0]), &[a, b], groups);
+        Ok(())
     }
 
     /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
-    fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) {
+    /// Ids are not range-checked on the device; callers must validate them first.
+    fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) -> Result<(), GpuError> {
         let params = params8([(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0]);
-        self.emit(Kernel::Embed, params, &[ids, table.0, out], (groups_256(n * d), 1, 1));
+        let groups = checked_groups(self.context(), Kernel::Embed, (groups_256(n * d), 1, 1))?;
+        self.emit(Kernel::Embed, params, &[ids, table.0, out], groups);
+        Ok(())
     }
 }
 
@@ -884,6 +906,26 @@ mod tests {
         assert_eq!(c, vec![0.0; 6]);
     }
 
+    #[test]
+    fn oversized_dispatches_are_rejected_not_submitted() {
+        let Some(ctx) = gpu() else { return };
+        let max = ctx.limits.max_compute_workgroups_per_dimension as usize;
+        // The check runs before anything touches the buffers, so tiny ones suffice.
+        let (a, b) = (ctx.zeros(4, "a").unwrap(), ctx.zeros(4, "b").unwrap());
+        let too_long = (max + 1) * 256;
+        let mut batch = ctx.batch();
+        assert!(matches!(batch.silu_mul(&a, &b, too_long), Err(GpuError::TooLarge(_))));
+        assert!(matches!(batch.add_assign(&a, &b, too_long), Err(GpuError::TooLarge(_))));
+        assert!(matches!(batch.embed(&a, (&b, 0), &a, max + 1, 256), Err(GpuError::TooLarge(_))));
+        assert!(matches!(batch.rms_norm((&a, 0), (&b, 0), (&a, 0), max + 1, 4, 1e-5), Err(GpuError::TooLarge(_))));
+        assert!(matches!(batch.rope((&a, 0), &b, 0, 0, max + 1, 1, 512, 0), Err(GpuError::TooLarge(_))));
+        let gemv = MatmulDims::single(1, 1, (max + 1) * 16, false, false, false);
+        assert!(matches!(batch.matmul(&gemv, (&a, 0), (&b, 0), (&a, 0)), Err(GpuError::TooLarge(_))));
+        // The same kernels within the limit are accepted.
+        batch.silu_mul(&a, &b, 4).unwrap();
+        batch.submit();
+    }
+
     fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
         assert_eq!(got.len(), want.len());
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -936,7 +978,7 @@ mod tests {
         let w = pseudo(7 + d, 21);
         let (xb, wb, ob) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
         let mut batch = ctx.batch();
-        batch.rms_norm((&xb, 0), (&wb, 7), (&ob, 0), rows, d, 1e-5);
+        batch.rms_norm((&xb, 0), (&wb, 7), (&ob, 0), rows, d, 1e-5).unwrap();
         batch.submit();
         let mut want = vec![0.0; rows * d];
         for r in 0..rows {
@@ -958,7 +1000,7 @@ mod tests {
         let q = pseudo(n * heads * dh, 22);
         let qb = ctx.upload(&q, "q").unwrap();
         let mut batch = ctx.batch();
-        batch.rope((&qb, 0), &tb, 0, 16 * half, n, heads, dh, start);
+        batch.rope((&qb, 0), &tb, 0, 16 * half, n, heads, dh, start).unwrap();
         batch.submit();
         let mut want = q.clone();
         for t in 0..n {
@@ -978,8 +1020,8 @@ mod tests {
         let u = pseudo(1000, 24);
         let (gb, ub) = (ctx.upload(&g, "g").unwrap(), ctx.upload(&u, "u").unwrap());
         let mut batch = ctx.batch();
-        batch.silu_mul(&gb, &ub, 1000);
-        batch.add_assign(&ub, &gb, 1000); // u += silu(g)·u
+        batch.silu_mul(&gb, &ub, 1000).unwrap();
+        batch.add_assign(&ub, &gb, 1000).unwrap(); // u += silu(g)·u
         batch.submit();
         let sm: Vec<f32> = g.iter().zip(&u).map(|(a, b)| a / (1.0 + (-a).exp()) * b).collect();
         assert_close(&read_all(ctx, &gb), &sm, 1e-5, "silu_mul");
@@ -992,7 +1034,7 @@ mod tests {
         ctx.write_u32(&ids, 0, &[7, 0, 7]);
         let eb = ctx.zeros(18, "e").unwrap();
         let mut batch = ctx.batch();
-        batch.embed(&ids, (&tbl, 2), &eb, 3, 6);
+        batch.embed(&ids, (&tbl, 2), &eb, 3, 6).unwrap();
         batch.submit();
         let want: Vec<f32> = [7usize, 0, 7].iter().flat_map(|&id| table[2 + id * 6..2 + id * 6 + 6].to_vec()).collect();
         assert_eq!(read_all(ctx, &eb), want);

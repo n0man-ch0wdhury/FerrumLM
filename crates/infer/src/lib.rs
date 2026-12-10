@@ -341,27 +341,27 @@ impl GpuRunner {
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
 
-        sink.embed(&a.ids, (w, self.embed), &a.x, n, d);
+        sink.embed(&a.ids, (w, self.embed), &a.x, n, d)?;
         for (l, o) in self.layers.iter().enumerate() {
             let cache_off = l * t_max * kvd;
             let row_off = cache_off + start_pos * kvd;
-            sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps);
+            sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
             sink.matmul(&mm(n, d, qd), (&a.xn, 0), (w, o.wq), (&a.q, 0))?;
             sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wk), (&self.k_cache, row_off))?;
             sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&self.v_cache, row_off))?;
-            sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos);
-            sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos);
+            sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
+            sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
             sink.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
             sink.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
-            sink.add_assign(&a.x, &a.proj, n * d);
-            sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps);
+            sink.add_assign(&a.x, &a.proj, n * d)?;
+            sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
             sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_gate), (&a.gate, 0))?;
             sink.matmul(&mm(n, d, f), (&a.xn, 0), (w, o.w_up), (&a.up, 0))?;
-            sink.silu_mul(&a.gate, &a.up, n * f);
+            sink.silu_mul(&a.gate, &a.up, n * f)?;
             sink.matmul(&mm(n, f, d), (&a.gate, 0), (w, o.w_down), (&a.proj, 0))?;
-            sink.add_assign(&a.x, &a.proj, n * d);
+            sink.add_assign(&a.x, &a.proj, n * d)?;
         }
-        sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps);
+        sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
         sink.matmul(&mm(1, d, c.vocab_size), (&a.xn, 0), (w, self.lm_head), (&self.logits, 0))
     }
 
