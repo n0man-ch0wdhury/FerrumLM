@@ -5,6 +5,7 @@ members = [
     "crates/tensor",
     "crates/model",
     "crates/train",
+    "crates/infer",
 ]
 
 [workspace.package]

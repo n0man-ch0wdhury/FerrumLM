@@ -1,0 +1,13 @@
+[package]
+name = "ferrum-infer"
+description = "KV-cached prefill/decode inference runtime with temperature, top-k and top-p sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrum-model.workspace = true
+ferrum-tensor.workspace = true
+ferrum-tokenizer.workspace = true
+rand.workspace = true
