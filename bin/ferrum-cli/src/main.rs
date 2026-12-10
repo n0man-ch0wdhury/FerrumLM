@@ -171,6 +171,11 @@ struct PretrainArgs {
     /// Seed for initialisation and batch sampling.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// String that separates documents in --data (default: a blank line). Use one that never
+    /// appears inside a document, such as `<|endoftext|>`, to train on paragraph breaks.
+    /// A literal `\n` in the value stands for a newline.
+    #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+    doc_separator: String,
     /// Continue from the weights, optimizer state and step saved in --out-dir.
     /// --steps is the total for the whole run, including the steps already done.
     #[arg(long)]
@@ -205,7 +210,8 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     // A resumed run draws a fresh batch stream (seeded by the start step) rather than
     // replaying the batches the interrupted run would have seen.
     let data_seed = a.seed.wrapping_add(start_step as u64);
-    let mut data = TextDataset::from_file(&a.data, &tok, a.seq_len, a.batch_size, data_seed)?;
+    let separator = a.doc_separator.replace("\\n", "\n");
+    let mut data = TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
     eprintln!(
         "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
         a.preset,

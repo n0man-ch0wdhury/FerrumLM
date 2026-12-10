@@ -34,8 +34,8 @@ pub struct TextDataset {
 }
 
 impl TextDataset {
-    /// Tokenizes a UTF-8 text file. Blank-line-separated documents are encoded in parallel
-    /// and each is followed by `<EOS>`.
+    /// Tokenizes a UTF-8 text file whose documents are separated by blank lines
+    /// ([`DEFAULT_DOC_SEPARATOR`]). See [`tokenize_documents`].
     pub fn from_file(
         path: &Path,
         tokenizer: &ByteLevelBpeTokenizer,
@@ -43,8 +43,23 @@ impl TextDataset {
         batch_size: usize,
         seed: u64,
     ) -> Result<Self> {
+        Self::from_file_with_separator(path, tokenizer, DEFAULT_DOC_SEPARATOR, seq_len, batch_size, seed)
+    }
+
+    /// Tokenizes a UTF-8 text file whose documents are separated by `separator`. Use a
+    /// separator that never occurs inside a document (e.g. `<|endoftext|>`) to keep blank
+    /// lines, and so paragraph breaks, inside documents.
+    pub fn from_file_with_separator(
+        path: &Path,
+        tokenizer: &ByteLevelBpeTokenizer,
+        separator: &str,
+        seq_len: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        ensure!(!separator.is_empty(), "document separator must not be empty");
         let text = std::fs::read_to_string(path).with_context(|| format!("reading corpus {}", path.display()))?;
-        Self::from_tokens(tokenize_documents(&text, tokenizer), seq_len, batch_size, seed)
+        Self::from_tokens(tokenize_documents(&text, tokenizer, separator), seq_len, batch_size, seed)
     }
 
     /// Wraps an existing token stream.
@@ -85,12 +100,17 @@ impl TextDataset {
     }
 }
 
-/// Encodes blank-line-separated documents in parallel, wrapping each as `<BOS> … <EOS>`.
+/// Default document separator: a blank line.
+pub const DEFAULT_DOC_SEPARATOR: &str = "\n\n";
+
+/// Splits `text` on `separator`, trims each document and encodes them in parallel, wrapping
+/// each as `<BOS> … <EOS>`. Text inside a document, including blank lines when the
+/// separator is something else, is kept as is.
 ///
 /// The leading `<BOS>` matches inference, where every prompt is encoded with `<BOS>`
 /// first; without it the model would start generation from a token it never trained on.
-pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer) -> Vec<u32> {
-    let docs: Vec<&str> = text.split("\n\n").map(str::trim).filter(|d| !d.is_empty()).collect();
+pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer, separator: &str) -> Vec<u32> {
+    let docs: Vec<&str> = text.split(separator).map(str::trim).filter(|d| !d.is_empty()).collect();
     let encoded: Vec<Vec<u32>> = docs.par_iter().map(|d| tokenizer.encode(d, true, true)).collect();
     let mut out = Vec::with_capacity(encoded.iter().map(Vec::len).sum());
     for e in encoded {
@@ -535,6 +555,19 @@ mod tests {
         let prompt = tok.encode("second doc", true, false);
         assert_eq!(&ds.tokens()[bos[1]..bos[1] + prompt.len()], prompt.as_slice());
         assert_eq!(tok.decode(ds.tokens()), "first doc line\nstill firstsecond doc");
+    }
+
+    #[test]
+    fn custom_separator_keeps_paragraph_breaks_inside_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.txt");
+        std::fs::write(&path, "para one\n\npara two\n<|endoftext|>\nnext doc\n").unwrap();
+        let tok = ByteLevelBpeTokenizer::new();
+        let ds = TextDataset::from_file_with_separator(&path, &tok, "<|endoftext|>", 4, 1, 0).unwrap();
+        let mut want = tok.encode("para one\n\npara two", true, true);
+        want.extend(tok.encode("next doc", true, true));
+        assert_eq!(ds.tokens(), want.as_slice());
+        assert!(TextDataset::from_file_with_separator(&path, &tok, "", 4, 1, 0).is_err());
     }
 
     #[test]
