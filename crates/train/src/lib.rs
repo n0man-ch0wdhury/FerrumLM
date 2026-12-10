@@ -3,6 +3,7 @@
 //! Pre-training pipeline for `FerrumForCausalLM`:
 //! * [`TextDataset`]: tokenized text stream yielding shifted `(inputs, targets)` batches.
 //! * [`cross_entropy_loss`]: fused, numerically stable next-token loss.
+//! * [`AdamW`], [`clip_grad_norm`], [`CosineScheduler`]: optimisation.
 //!
 //! See `docs/05-training-pipeline.md`.
 
@@ -140,6 +141,145 @@ pub fn cross_entropy_loss(logits: &Tensor, targets: &[u32], ignore_index: u32) -
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// Optimisation
+// ---------------------------------------------------------------------------------------------
+
+/// AdamW hyperparameters.
+#[derive(Debug, Clone, Copy)]
+pub struct AdamWConfig {
+    /// First-moment decay `β₁`.
+    pub beta1: f32,
+    /// Second-moment decay `β₂`.
+    pub beta2: f32,
+    /// Denominator stabiliser `ε`.
+    pub eps: f32,
+    /// Decoupled weight decay `λ` (applied to 2-D tensors only).
+    pub weight_decay: f32,
+}
+
+impl Default for AdamWConfig {
+    fn default() -> Self {
+        Self { beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: 0.1 }
+    }
+}
+
+/// Adam with decoupled weight decay (Loshchilov & Hutter).
+pub struct AdamW {
+    params: Vec<Tensor>,
+    decay: Vec<bool>,
+    m: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    t: u64,
+    cfg: AdamWConfig,
+}
+
+impl AdamW {
+    /// Tracks `params`; weight decay is enabled exactly for the 2-D ones.
+    pub fn new(params: Vec<Tensor>, cfg: AdamWConfig) -> Self {
+        let decay = params.iter().map(|p| p.ndim() == 2).collect();
+        let m = params.iter().map(|p| vec![0.0; p.numel()]).collect();
+        let v = params.iter().map(|p| vec![0.0; p.numel()]).collect();
+        Self { params, decay, m, v, t: 0, cfg }
+    }
+
+    /// Number of steps taken.
+    pub fn step_count(&self) -> u64 {
+        self.t
+    }
+
+    /// One update with learning rate `lr`. Parameters without a gradient are left untouched.
+    pub fn step(&mut self, lr: f32) {
+        self.t += 1;
+        let AdamWConfig { beta1, beta2, eps, weight_decay } = self.cfg;
+        let bc1 = 1.0 - beta1.powi(self.t as i32);
+        let bc2 = 1.0 - beta2.powi(self.t as i32);
+        for (i, p) in self.params.iter().enumerate() {
+            let (m, v, decay) = (&mut self.m[i], &mut self.v[i], self.decay[i]);
+            p.with_data_and_grad_mut(|theta, grad| {
+                let Some(g) = grad else { return };
+                for j in 0..theta.len() {
+                    if decay {
+                        theta[j] -= lr * weight_decay * theta[j];
+                    }
+                    m[j] = beta1 * m[j] + (1.0 - beta1) * g[j];
+                    v[j] = beta2 * v[j] + (1.0 - beta2) * g[j] * g[j];
+                    let m_hat = m[j] / bc1;
+                    let v_hat = v[j] / bc2;
+                    theta[j] -= lr * m_hat / (v_hat.sqrt() + eps);
+                }
+            });
+        }
+    }
+
+    /// Clears the gradients of every tracked parameter.
+    pub fn zero_grad(&self) {
+        for p in &self.params {
+            p.zero_grad();
+        }
+    }
+}
+
+/// Scales all gradients so their global L2 norm is at most `max_norm`.
+/// Returns the norm measured before clipping.
+pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
+    let sq: f64 = params
+        .iter()
+        .map(|p| p.with_data_and_grad_mut(|_, g| g.map_or(0.0, |g| g.iter().map(|&x| (x as f64) * (x as f64)).sum())))
+        .sum();
+    let norm = sq.sqrt() as f32;
+    if norm > max_norm {
+        let scale = max_norm / (norm + 1e-6);
+        for p in params {
+            p.with_data_and_grad_mut(|_, g| {
+                if let Some(g) = g {
+                    g.iter_mut().for_each(|x| *x *= scale);
+                }
+            });
+        }
+    }
+    norm
+}
+
+/// Linear warmup followed by cosine decay from `max_lr` to `min_lr`.
+#[derive(Debug, Clone, Copy)]
+pub struct CosineScheduler {
+    /// Peak learning rate.
+    pub max_lr: f32,
+    /// Final learning rate.
+    pub min_lr: f32,
+    /// Warmup length in steps.
+    pub warmup_steps: usize,
+    /// Total schedule length in steps.
+    pub total_steps: usize,
+}
+
+impl CosineScheduler {
+    /// Explicit schedule.
+    pub fn new(max_lr: f32, min_lr: f32, warmup_steps: usize, total_steps: usize) -> Self {
+        Self { max_lr, min_lr, warmup_steps, total_steps }
+    }
+
+    /// The documented default: `3e-4 → 3e-5` with 5% warmup.
+    pub fn with_defaults(total_steps: usize) -> Self {
+        let warmup = ((total_steps as f32) * 0.05).ceil() as usize;
+        Self::new(3e-4, 3e-5, warmup, total_steps)
+    }
+
+    /// Learning rate at 0-based step `s`.
+    pub fn lr(&self, s: usize) -> f32 {
+        if s < self.warmup_steps {
+            return self.max_lr * (s + 1) as f32 / self.warmup_steps as f32;
+        }
+        if s >= self.total_steps {
+            return self.min_lr;
+        }
+        let decay_len = (self.total_steps - self.warmup_steps).max(1) as f32;
+        let progress = (s - self.warmup_steps) as f32 / decay_len;
+        self.min_lr + 0.5 * (self.max_lr - self.min_lr) * (1.0 + (std::f32::consts::PI * progress).cos())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +359,70 @@ mod tests {
         assert_eq!(none.item(), 0.0);
         none.backward();
         assert!(logits.grad().unwrap().iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn adamw_first_step_moves_by_lr_and_decays_only_matrices() {
+        let w = Tensor::new(vec![1.0, -1.0, 2.0, 0.5], &[2, 2]).requires_grad(true);
+        let gain = Tensor::new(vec![1.0, 1.0], &[2]).requires_grad(true);
+        let frozen = Tensor::new(vec![3.0], &[1]).requires_grad(true);
+        w.mul(&Tensor::new(vec![1.0, -2.0, 0.5, 4.0], &[2, 2])).sum().backward();
+        gain.mul(&Tensor::new(vec![0.1, -0.1], &[2])).sum().backward();
+        let cfg = AdamWConfig { weight_decay: 0.0, ..Default::default() };
+        let mut opt = AdamW::new(vec![w.clone(), gain.clone(), frozen.clone()], cfg);
+        opt.step(0.01);
+        // Bias correction makes the first step ≈ lr · sign(g).
+        let expect = [1.0 - 0.01, -1.0 + 0.01, 2.0 - 0.01, 0.5 - 0.01];
+        for (a, b) in w.to_vec().iter().zip(expect) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        assert_eq!(frozen.to_vec(), vec![3.0], "no grad, no update");
+        assert_eq!(opt.step_count(), 1);
+
+        // Pure weight decay: zero gradients, decay 0.5, lr 0.1 -> 2-D shrinks by 5%, 1-D untouched.
+        let w2 = Tensor::new(vec![2.0; 4], &[2, 2]).requires_grad(true);
+        let b2 = Tensor::new(vec![2.0; 2], &[2]).requires_grad(true);
+        w2.mul(&Tensor::zeros(&[2, 2])).sum().backward();
+        b2.mul(&Tensor::zeros(&[2])).sum().backward();
+        let mut opt = AdamW::new(vec![w2.clone(), b2.clone()], AdamWConfig { weight_decay: 0.5, ..Default::default() });
+        opt.step(0.1);
+        assert!(w2.to_vec().iter().all(|&x| (x - 1.9).abs() < 1e-6));
+        assert_eq!(b2.to_vec(), vec![2.0, 2.0]);
+        opt.zero_grad();
+        assert!(w2.grad().is_none());
+    }
+
+    #[test]
+    fn clip_grad_norm_rescales_to_max_norm() {
+        let a = Tensor::new(vec![0.0, 0.0], &[2]).requires_grad(true);
+        let b = Tensor::new(vec![0.0], &[1]).requires_grad(true);
+        a.mul(&Tensor::new(vec![3.0, 4.0], &[2])).sum().backward();
+        b.mul(&Tensor::new(vec![12.0], &[1])).sum().backward();
+        let params = [a.clone(), b.clone()];
+        let norm = clip_grad_norm(&params, 1.0);
+        assert!((norm - 13.0).abs() < 1e-5);
+        let after: f32 = a.grad().unwrap().iter().chain(&b.grad().unwrap()).map(|x| x * x).sum::<f32>().sqrt();
+        assert!((after - 1.0).abs() < 1e-4);
+        // Below the threshold nothing changes.
+        assert!((clip_grad_norm(&params, 5.0) - after).abs() < 1e-5);
+        assert!((a.grad().unwrap()[0] - 3.0 / 13.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cosine_schedule_shape() {
+        let s = CosineScheduler::with_defaults(100);
+        assert_eq!(s.warmup_steps, 5);
+        assert!((s.lr(0) - 3e-4 / 5.0).abs() < 1e-9);
+        assert!((s.lr(4) - 3e-4).abs() < 1e-9);
+        assert!((s.lr(5) - 3e-4).abs() < 1e-9);
+        assert!((s.lr(100) - 3e-5).abs() < 1e-9);
+        assert!((s.lr(1000) - 3e-5).abs() < 1e-9);
+        for step in 5..100 {
+            assert!(s.lr(step + 1) <= s.lr(step) + 1e-12, "non-increasing after warmup");
+        }
+        for step in 0..4 {
+            assert!(s.lr(step + 1) > s.lr(step), "increasing during warmup");
+        }
     }
 
     #[test]
