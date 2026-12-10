@@ -30,6 +30,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 pollster = "1"
+memmap2 = "0.9"
 matrixmultiply = { version = "0.3", features = ["threading"] }
 rand = "0.8"
 rayon = "1"

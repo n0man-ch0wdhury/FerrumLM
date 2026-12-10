@@ -27,10 +27,105 @@ use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
 /// A contiguous `u32` token stream sampled as random `T + 1` windows.
 pub struct TextDataset {
-    tokens: Vec<u32>,
+    tokens: TokenStore,
     seq_len: usize,
     batch_size: usize,
     rng: StdRng,
+}
+
+/// Where a dataset's tokens live: in memory, or memory-mapped from a token file written by
+/// [`tokenize_file`] (only the pages that batches touch are read, and the OS can evict them).
+enum TokenStore {
+    Owned(Vec<u32>),
+    Mapped { map: memmap2::Mmap, len: usize },
+}
+
+impl TokenStore {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            TokenStore::Owned(v) => v,
+            TokenStore::Mapped { map, len } => {
+                // The map is page-aligned and the header is 16 bytes, so this cast is aligned;
+                // `from_token_file` checked both.
+                &bytemuck::cast_slice::<u8, u32>(&map[TOKEN_FILE_HEADER_BYTES..])[..*len]
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Magic bytes that start a token file.
+pub const TOKEN_FILE_MAGIC: &[u8; 8] = b"FERRTOK1";
+/// Token file header: magic, vocabulary size (`u32` LE), reserved `u32`.
+const TOKEN_FILE_HEADER_BYTES: usize = 16;
+
+/// Whether `path` starts with [`TOKEN_FILE_MAGIC`], i.e. is a token file rather than text.
+pub fn is_token_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 8];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == TOKEN_FILE_MAGIC
+}
+
+/// Tokenizes the text file `input` into the token file `output` (see [`TOKEN_FILE_MAGIC`]),
+/// streaming it in blocks so memory stays bounded whatever the corpus size. Documents are
+/// split on `separator` and wrapped exactly as [`tokenize_documents`] does. The output is
+/// written to a temporary file and renamed into place. Returns the number of tokens.
+pub fn tokenize_file(input: &Path, tokenizer: &ByteLevelBpeTokenizer, separator: &str, output: &Path) -> Result<u64> {
+    tokenize_file_in_blocks(input, tokenizer, separator, output, 64 << 20)
+}
+
+fn tokenize_file_in_blocks(
+    input: &Path,
+    tokenizer: &ByteLevelBpeTokenizer,
+    separator: &str,
+    output: &Path,
+    block_bytes: usize,
+) -> Result<u64> {
+    use std::io::{BufWriter, Read, Write};
+    ensure!(!separator.is_empty(), "document separator must not be empty");
+    ensure!(cfg!(target_endian = "little"), "token files are little-endian; big-endian hosts are not supported");
+    let mut reader = std::fs::File::open(input).with_context(|| format!("opening corpus {}", input.display()))?;
+    let mut tmp_name = output.file_name().context("output path has no file name")?.to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = output.with_file_name(tmp_name);
+    let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let mut out = BufWriter::new(file);
+    out.write_all(TOKEN_FILE_MAGIC)?;
+    out.write_all(&(tokenizer.vocab_size() as u32).to_le_bytes())?;
+    out.write_all(&0u32.to_le_bytes())?;
+
+    let sep = separator.as_bytes();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut block = vec![0u8; block_bytes.max(1)];
+    let mut total = 0u64;
+    let mut emit = |text: &[u8], out: &mut BufWriter<std::fs::File>| -> Result<()> {
+        let text = std::str::from_utf8(text).with_context(|| format!("{} is not valid UTF-8", input.display()))?;
+        let tokens = tokenize_documents(text, tokenizer, separator);
+        out.write_all(bytemuck::cast_slice(&tokens))?;
+        total += tokens.len() as u64;
+        Ok(())
+    };
+    loop {
+        let n = reader.read(&mut block).with_context(|| format!("reading {}", input.display()))?;
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&block[..n]);
+        // Everything before the last separator is complete documents.
+        if let Some(cut) = pending.windows(sep.len()).rposition(|w| w == sep) {
+            emit(&pending[..cut], &mut out)?;
+            pending.drain(..cut + sep.len());
+        }
+    }
+    emit(&pending, &mut out)?;
+    let file = out.into_inner().map_err(|e| e.into_error()).context("flushing token file")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, output).with_context(|| format!("renaming {} to {}", tmp.display(), output.display()))?;
+    Ok(total)
 }
 
 impl TextDataset {
@@ -62,8 +157,47 @@ impl TextDataset {
         Self::from_tokens(tokenize_documents(&text, tokenizer, separator), seq_len, batch_size, seed)
     }
 
+    /// Memory-maps a token file written by [`tokenize_file`]. `vocab_size` must match the
+    /// tokenizer the file was written with; every id is checked against it once.
+    pub fn from_token_file(
+        path: &Path,
+        vocab_size: usize,
+        seq_len: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        ensure!(cfg!(target_endian = "little"), "token files are little-endian; big-endian hosts are not supported");
+        let file = std::fs::File::open(path).with_context(|| format!("opening token file {}", path.display()))?;
+        // SAFETY: the file is opened read-only, and the map is only ever read. As with any
+        // mmap, truncating the file while training reads it is not supported.
+        let map = unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
+        ensure!(
+            map.len() >= TOKEN_FILE_HEADER_BYTES && &map[..8] == TOKEN_FILE_MAGIC,
+            "{} is not a token file (run `ferrum-cli tokenize`)",
+            path.display()
+        );
+        ensure!((map.len() - TOKEN_FILE_HEADER_BYTES).is_multiple_of(4), "{} is truncated", path.display());
+        let file_vocab = u32::from_le_bytes(map[8..12].try_into().expect("4 bytes")) as usize;
+        ensure!(
+            file_vocab == vocab_size,
+            "{} was tokenized with a {file_vocab}-token vocabulary, but the tokenizer has {vocab_size}",
+            path.display()
+        );
+        ensure!((map.as_ptr() as usize).is_multiple_of(4), "token file mapping is not 4-byte aligned");
+        let len = (map.len() - TOKEN_FILE_HEADER_BYTES) / 4;
+        let store = TokenStore::Mapped { map, len };
+        if let Some(bad) = store.as_slice().par_iter().find_any(|&&t| t as usize >= vocab_size) {
+            bail!("{} holds token id {bad}, outside the {vocab_size}-token vocabulary", path.display());
+        }
+        Self::from_store(store, seq_len, batch_size, seed)
+    }
+
     /// Wraps an existing token stream.
     pub fn from_tokens(tokens: Vec<u32>, seq_len: usize, batch_size: usize, seed: u64) -> Result<Self> {
+        Self::from_store(TokenStore::Owned(tokens), seq_len, batch_size, seed)
+    }
+
+    fn from_store(tokens: TokenStore, seq_len: usize, batch_size: usize, seed: u64) -> Result<Self> {
         ensure!(seq_len > 0 && batch_size > 0, "seq_len and batch_size must be positive");
         ensure!(
             tokens.len() > seq_len,
@@ -81,20 +215,21 @@ impl TextDataset {
 
     /// The underlying token stream.
     pub fn tokens(&self) -> &[u32] {
-        &self.tokens
+        self.tokens.as_slice()
     }
 
     /// Next batch: `(inputs, targets)`, each row-major `[batch_size, seq_len]`, where
     /// `targets` is `inputs` shifted left by one token.
     pub fn next_batch(&mut self) -> (Vec<u32>, Vec<u32>) {
         let (b, t) = (self.batch_size, self.seq_len);
-        let max_start = self.tokens.len() - t - 1;
+        let tokens = self.tokens.as_slice();
+        let max_start = tokens.len() - t - 1;
         let mut inputs = Vec::with_capacity(b * t);
         let mut targets = Vec::with_capacity(b * t);
         for _ in 0..b {
             let o = self.rng.gen_range(0..=max_start);
-            inputs.extend_from_slice(&self.tokens[o..o + t]);
-            targets.extend_from_slice(&self.tokens[o + 1..o + t + 1]);
+            inputs.extend_from_slice(&tokens[o..o + t]);
+            targets.extend_from_slice(&tokens[o + 1..o + t + 1]);
         }
         (inputs, targets)
     }
@@ -106,7 +241,7 @@ impl TextDataset {
         ensure!(fraction > 0.0 && fraction < 1.0, "validation fraction must be in (0, 1), got {fraction}");
         let len = self.tokens.len();
         let mut cut = len - ((len as f64 * fraction).ceil() as usize).min(len);
-        if let Some(i) = self.tokens[cut..].iter().position(|&t| t == BOS_ID) {
+        if let Some(i) = self.tokens.as_slice()[cut..].iter().position(|&t| t == BOS_ID) {
             cut += i;
         }
         let need = self.seq_len + 1;
@@ -117,7 +252,14 @@ impl TextDataset {
             fraction * 100.0,
             self.seq_len
         );
-        Ok(self.tokens.split_off(cut))
+        Ok(match &mut self.tokens {
+            TokenStore::Owned(v) => v.split_off(cut),
+            TokenStore::Mapped { map, len } => {
+                let val = bytemuck::cast_slice::<u8, u32>(&map[TOKEN_FILE_HEADER_BYTES..])[cut..*len].to_vec();
+                *len = cut;
+                val
+            }
+        })
     }
 }
 
@@ -985,6 +1127,39 @@ mod tests {
         save_checkpoint(plain.path(), &model).unwrap();
         let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
         assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
+    }
+
+    #[test]
+    fn token_file_streams_the_same_tokens_and_maps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = "The quick brown fox.\n\nJumps over\nthe lazy dog. Ünïcödé ✓\n\n\n\nA third <|x|> doc.\n\n";
+        let text = dir.path().join("c.txt");
+        std::fs::write(&text, corpus.repeat(20)).unwrap();
+        let tok = ByteLevelBpeTokenizer::train(&corpus.repeat(3), 300);
+        for sep in [DEFAULT_DOC_SEPARATOR, "<|x|>"] {
+            let expected = tokenize_documents(&corpus.repeat(20), &tok, sep);
+            // Tiny blocks force documents, separators and UTF-8 sequences across block edges.
+            for block in [1, 7, 64, 1 << 20] {
+                let bin = dir.path().join(format!("c{block}.bin"));
+                let n = tokenize_file_in_blocks(&text, &tok, sep, &bin, block).unwrap();
+                assert_eq!(n as usize, expected.len());
+                assert!(is_token_file(&bin) && !is_token_file(&text));
+                let mut data = TextDataset::from_token_file(&bin, tok.vocab_size(), 8, 2, 0).unwrap();
+                assert_eq!(data.tokens(), &expected[..], "separator {sep:?}, block {block}");
+                let val = data.split_validation(0.2).unwrap();
+                assert_eq!([data.tokens(), &val[..]].concat(), expected);
+                let (inputs, targets) = data.next_batch();
+                assert_eq!((inputs.len(), targets.len()), (16, 16));
+            }
+        }
+        let bin = dir.path().join("c1.bin");
+        let err = TextDataset::from_token_file(&bin, tok.vocab_size() + 1, 8, 2, 0).err().unwrap();
+        assert!(format!("{err:#}").contains("vocabulary"), "{err:#}");
+        assert!(TextDataset::from_token_file(&text, tok.vocab_size(), 8, 2, 0).is_err());
+        let mut bytes = std::fs::read(&bin).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        std::fs::write(&bin, &bytes).unwrap();
+        assert!(TextDataset::from_token_file(&bin, tok.vocab_size(), 8, 2, 0).is_err(), "truncated file");
     }
 
     #[test]

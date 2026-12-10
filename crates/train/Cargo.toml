@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
+memmap2.workspace = true
 ferrum-model.workspace = true
 ferrum-tensor.workspace = true
 ferrum-tokenizer.workspace = true
