@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
 use regex::Regex;
 
 /// Number of raw byte tokens.
@@ -117,6 +118,69 @@ impl ByteLevelBpeTokenizer {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// Encodes `text` to token ids, replaying merges in strict rank order per pre-token.
+    ///
+    /// Inputs of at least [`PARALLEL_ENCODE_THRESHOLD`] bytes are encoded in parallel
+    /// across pre-tokens; output order is always preserved.
+    pub fn encode(&self, text: &str, add_bos: bool, add_eos: bool) -> Vec<u32> {
+        let chunks = self.pre_tokenize(text);
+        let mut ids = Vec::with_capacity(text.len() / 3 + 2);
+        if add_bos {
+            ids.push(BOS_ID);
+        }
+        if text.len() >= PARALLEL_ENCODE_THRESHOLD {
+            let parts: Vec<Vec<u32>> = chunks.par_iter().map(|c| self.encode_chunk(c)).collect();
+            for p in parts {
+                ids.extend_from_slice(&p);
+            }
+        } else {
+            for c in chunks {
+                ids.extend(self.encode_chunk(c));
+            }
+        }
+        if add_eos {
+            ids.push(EOS_ID);
+        }
+        ids
+    }
+
+    /// Applies BPE merges to a single pre-token: repeatedly merge the lowest-rank pair.
+    fn encode_chunk(&self, chunk: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = chunk.bytes().map(u32::from).collect();
+        while ids.len() >= 2 {
+            // Find the adjacent pair with the minimum merge rank.
+            let best = ids
+                .windows(2)
+                .filter_map(|w| self.merge_map.get(&(w[0], w[1])).map(|&(id, rank)| (rank, w[0], w[1], id)))
+                .min_by_key(|&(rank, ..)| rank);
+            let Some((_, left, right, new_id)) = best else { break };
+            merge_pair_in_place(&mut ids, left, right, new_id);
+        }
+        ids
+    }
+}
+
+/// Text length (bytes) from which [`ByteLevelBpeTokenizer::encode`] runs in parallel.
+pub const PARALLEL_ENCODE_THRESHOLD: usize = 64 * 1024;
+
+/// Replaces every non-overlapping occurrence of `(left, right)` (scanning left to right)
+/// with `new_id`, compacting `ids` in place.
+fn merge_pair_in_place(ids: &mut Vec<u32>, left: u32, right: u32, new_id: u32) {
+    let mut read = 0;
+    let mut write = 0;
+    let n = ids.len();
+    while read < n {
+        if read + 1 < n && ids[read] == left && ids[read + 1] == right {
+            ids[write] = new_id;
+            read += 2;
+        } else {
+            ids[write] = ids[read];
+            read += 1;
+        }
+        write += 1;
+    }
+    ids.truncate(write);
 }
 
 #[cfg(test)]
@@ -170,5 +234,29 @@ mod tests {
         let tok = ByteLevelBpeTokenizer::new();
         // First two bytes of a three-byte sequence.
         assert_eq!(tok.decode(&[0xE6, 0x97]), "\u{FFFD}");
+    }
+
+    #[test]
+    fn untrained_encode_is_raw_bytes() {
+        let tok = ByteLevelBpeTokenizer::new();
+        let ids = tok.encode("hé", true, true);
+        assert_eq!(ids, vec![BOS_ID, b'h' as u32, 0xC3, 0xA9, EOS_ID]);
+    }
+
+    #[test]
+    fn merge_pair_is_left_to_right_non_overlapping() {
+        let mut ids = vec![1, 1, 1, 2, 1, 1];
+        merge_pair_in_place(&mut ids, 1, 1, 9);
+        assert_eq!(ids, vec![9, 1, 2, 9]);
+    }
+
+    #[test]
+    fn parallel_encode_matches_sequential() {
+        let tok = ByteLevelBpeTokenizer::new();
+        let text = "parallel encoding keeps order. ".repeat(4000);
+        assert!(text.len() >= PARALLEL_ENCODE_THRESHOLD);
+        let ids = tok.encode(&text, false, false);
+        assert_eq!(ids.len(), text.len());
+        assert_eq!(tok.decode(&ids), text);
     }
 }
