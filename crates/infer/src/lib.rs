@@ -244,7 +244,6 @@ struct GpuActivations {
     xn: GpuBuffer,
     q: GpuBuffer,
     att: GpuBuffer,
-    proj: GpuBuffer,
     gate: GpuBuffer,
     up: GpuBuffer,
 }
@@ -259,7 +258,6 @@ impl GpuActivations {
             xn: ctx.zeros(cap * d, "xn")?,
             q: ctx.zeros(cap * q, "q")?,
             att: ctx.zeros(cap * q, "att")?,
-            proj: ctx.zeros(cap * d, "proj")?,
             gate: ctx.zeros(cap * f, "gate")?,
             up: ctx.zeros(cap * f, "up")?,
         })
@@ -370,15 +368,19 @@ impl GpuRunner {
         let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
-        // `x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
         let f16 = self.precision == GpuWeights::F16;
-        let project = |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w_off: usize, out: (&GpuBuffer, usize)| {
+        // `out (+)= x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
+        let matmul = |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w_off: usize, out: (&GpuBuffer, usize), acc| {
+            let dims = MatmulDims::single(n, k, m, false, false, acc);
             if f16 {
-                sink.matmul_f16(&mm(n, k, m), (x, 0), (&self.proj, w_off), out)
+                sink.matmul_f16(&dims, (x, 0), (&self.proj, w_off), out)
             } else {
-                sink.matmul(&mm(n, k, m), (x, 0), (&self.proj, w_off), out)
+                sink.matmul(&dims, (x, 0), (&self.proj, w_off), out)
             }
         };
+        let project = |sink: &mut S, k, m, x, w_off, out| matmul(sink, k, m, x, w_off, out, false);
+        // Output projections add straight into the residual stream `x`.
+        let residual = |sink: &mut S, k, m, x, w_off| matmul(sink, k, m, x, w_off, (&a.x, 0), true);
 
         sink.embed(&a.ids, (w, self.embed), &a.x, n, d)?;
         for (l, o) in self.layers.iter().enumerate() {
@@ -401,14 +403,12 @@ impl GpuRunner {
                 hkv,
                 dh,
             )?;
-            project(sink, qd, d, &a.att, o.wo, (&a.proj, 0))?;
-            sink.add_assign(&a.x, &a.proj, n * d)?;
+            residual(sink, qd, d, &a.att, o.wo)?;
             sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
             project(sink, d, f, &a.xn, o.w_gate, (&a.gate, 0))?;
             project(sink, d, f, &a.xn, o.w_up, (&a.up, 0))?;
             sink.silu_mul(&a.gate, &a.up, n * f)?;
-            project(sink, f, d, &a.gate, o.w_down, (&a.proj, 0))?;
-            sink.add_assign(&a.x, &a.proj, n * d)?;
+            residual(sink, f, d, &a.gate, o.w_down)?;
         }
         sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
         if f16 {
