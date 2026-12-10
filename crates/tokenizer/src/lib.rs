@@ -119,6 +119,68 @@ impl ByteLevelBpeTokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Trains a tokenizer on `corpus` until the vocabulary reaches `vocab_size`
+    /// (or no adjacent pairs remain, whichever comes first).
+    ///
+    /// Word frequencies and per-merge pair frequencies are counted in parallel with Rayon
+    /// (per-thread maps, tree-reduced). Ties are broken by the smallest `(left, right)` pair,
+    /// so training is deterministic regardless of thread count.
+    pub fn train(corpus: &str, vocab_size: usize) -> Self {
+        let mut tok = Self::new();
+        let num_merges = vocab_size.saturating_sub(FIRST_MERGE_ID as usize);
+        if num_merges == 0 {
+            return tok;
+        }
+
+        // 1. Unique pre-tokens with frequencies.
+        let word_counts = tok.count_words(corpus);
+        let mut words: Vec<(Vec<u32>, u64)> = word_counts
+            .into_iter()
+            .filter(|(w, _)| w.len() >= 2)
+            .map(|(w, c)| (w.bytes().map(u32::from).collect(), c))
+            .collect();
+
+        // 2. Greedy merge loop.
+        for _ in 0..num_merges {
+            let pair_counts = count_pairs(&words);
+            let best = pair_counts
+                .into_iter()
+                .max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)));
+            let Some(((left, right), _)) = best else { break };
+
+            let new_id = tok.push_merge(left, right);
+            words.par_iter_mut().for_each(|(w, _)| merge_pair_in_place(w, left, right, new_id));
+            // Single-symbol words can never contribute a pair again.
+            words.retain(|(w, _)| w.len() >= 2);
+        }
+        tok
+    }
+
+    /// Counts pre-token frequencies over newline-aligned corpus slices, in parallel.
+    fn count_words<'a>(&self, corpus: &'a str) -> HashMap<&'a str, u64> {
+        split_at_newlines(corpus, TRAIN_SLICE_BYTES)
+            .par_iter()
+            .fold(HashMap::new, |mut acc: HashMap<&'a str, u64>, slice| {
+                for w in self.pre_tokenize(slice) {
+                    *acc.entry(w).or_default() += 1;
+                }
+                acc
+            })
+            .reduce(HashMap::new, merge_count_maps)
+    }
+
+    /// Appends the merge `(left, right)` with the next rank and returns its new id.
+    fn push_merge(&mut self, left: u32, right: u32) -> u32 {
+        let rank = self.merges.len();
+        let new_id = FIRST_MERGE_ID + rank as u32;
+        let mut bytes = self.vocab[left as usize].clone();
+        bytes.extend_from_slice(&self.vocab[right as usize]);
+        self.vocab.push(bytes);
+        self.merges.push((left, right, new_id));
+        self.merge_map.insert((left, right), (new_id, rank));
+        new_id
+    }
+
     /// Encodes `text` to token ids, replaying merges in strict rank order per pre-token.
     ///
     /// Inputs of at least [`PARALLEL_ENCODE_THRESHOLD`] bytes are encoded in parallel
@@ -163,6 +225,49 @@ impl ByteLevelBpeTokenizer {
 
 /// Text length (bytes) from which [`ByteLevelBpeTokenizer::encode`] runs in parallel.
 pub const PARALLEL_ENCODE_THRESHOLD: usize = 64 * 1024;
+
+/// Approximate size of the corpus slices that word counting distributes over threads.
+const TRAIN_SLICE_BYTES: usize = 256 * 1024;
+
+/// Splits `text` into slices of roughly `target` bytes, cutting only after a `'\n'`.
+fn split_at_newlines(text: &str, target: usize) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let tentative = (start + target).min(text.len());
+        let end = match text[tentative..].find('\n') {
+            Some(off) => tentative + off + 1,
+            None => text.len(),
+        };
+        slices.push(&text[start..end]);
+        start = end;
+    }
+    slices
+}
+
+/// Merges two frequency maps, consuming the smaller into the larger.
+fn merge_count_maps<K: std::hash::Hash + Eq>(mut a: HashMap<K, u64>, mut b: HashMap<K, u64>) -> HashMap<K, u64> {
+    if a.len() < b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    for (k, v) in b {
+        *a.entry(k).or_default() += v;
+    }
+    a
+}
+
+/// Frequency of every adjacent symbol pair, weighted by word count (Rayon fold + reduce).
+fn count_pairs(words: &[(Vec<u32>, u64)]) -> HashMap<(u32, u32), u64> {
+    words
+        .par_iter()
+        .fold(HashMap::new, |mut acc: HashMap<(u32, u32), u64>, (w, c)| {
+            for pair in w.windows(2) {
+                *acc.entry((pair[0], pair[1])).or_default() += c;
+            }
+            acc
+        })
+        .reduce(HashMap::new, merge_count_maps)
+}
 
 /// Replaces every non-overlapping occurrence of `(left, right)` (scanning left to right)
 /// with `new_id`, compacting `ids` in place.
@@ -258,5 +363,92 @@ mod tests {
         let ids = tok.encode(&text, false, false);
         assert_eq!(ids.len(), text.len());
         assert_eq!(tok.decode(&ids), text);
+    }
+
+    const CORPUS: &str = "The quick brown fox jumps over the lazy dog.\n\
+        The dog sleeps; the fox runs! Isn't it lovely? We'll see, they've said.\n\
+        fn main() { let x = vec![1, 2, 3]; println!(\"{:?}\", x); }\n\
+        Numbers: 3.14159, 2718, 1_000_000 and 42.\n\
+        Unicode: naïve café, Grüße, 日本語のテキスト, emoji 🦀🔥✨.\n\
+        the the the then there these those the the the\n";
+
+    #[test]
+    fn train_reaches_requested_vocab_and_compresses() {
+        let tok = ByteLevelBpeTokenizer::train(&CORPUS.repeat(20), 400);
+        assert_eq!(tok.vocab_size(), 400);
+        let ids = tok.encode(CORPUS, false, false);
+        assert!(ids.len() * 2 < CORPUS.len(), "{} tokens for {} bytes", ids.len(), CORPUS.len());
+        for (rank, &(l, r, id)) in tok.merges().iter().enumerate() {
+            assert_eq!(id, FIRST_MERGE_ID + rank as u32);
+            assert!(l < id && r < id, "merge {rank} refers to a later id");
+            assert!(!is_special(l) && !is_special(r));
+        }
+    }
+
+    #[test]
+    fn round_trip_utf8_code_and_punctuation() {
+        let tok = ByteLevelBpeTokenizer::train(&CORPUS.repeat(10), 500);
+        for text in [
+            CORPUS,
+            "Unseen words: zygote, xylophone, quokka!!!",
+            "日本語 한국어 العربية Ελληνικά — “quotes” …",
+            "🦀 + 🔥 = 🚀; ✨\u{200D}✨",
+            "impl<T: Clone> Foo<T> { fn bar(&self) -> Option<&T> { None } }",
+            "?!?!... ;;; ::: <<<>>> \"\"'' ```",
+            "  multiple   spaces\t\ttabs\n\n\nnewlines  ",
+            "",
+        ] {
+            let ids = tok.encode(text, false, false);
+            assert_eq!(tok.decode(&ids), text);
+            let with_specials = tok.encode(text, true, true);
+            assert_eq!(with_specials.first(), Some(&BOS_ID));
+            assert_eq!(with_specials.last(), Some(&EOS_ID));
+            assert_eq!(tok.decode(&with_specials), text);
+        }
+    }
+
+    #[test]
+    fn merge_order_on_repeated_bytes() {
+        let tok = ByteLevelBpeTokenizer::train("aaaa", 261);
+        assert_eq!(tok.merges(), &[(97, 97, 259), (259, 259, 260)]);
+        assert_eq!(tok.encode("aaaa", false, false), vec![260]);
+        assert_eq!(tok.encode("aaa", false, false), vec![259, 97]);
+        assert_eq!(tok.encode("aaaaa", false, false), vec![260, 97]);
+    }
+
+    #[test]
+    fn encode_applies_lowest_rank_first_not_leftmost() {
+        let mut tok = ByteLevelBpeTokenizer::new();
+        let bc = tok.push_merge(b'b' as u32, b'c' as u32); // rank 0
+        let _ab = tok.push_merge(b'a' as u32, b'b' as u32); // rank 1
+        // Leftmost-first would yield [ab, c]; rank order yields [a, bc].
+        assert_eq!(tok.encode("abc", false, false), vec![b'a' as u32, bc]);
+    }
+
+    #[test]
+    fn training_stops_when_no_pairs_remain() {
+        let tok = ByteLevelBpeTokenizer::train("ab", 1000);
+        assert_eq!(tok.vocab_size(), 260);
+        assert_eq!(ByteLevelBpeTokenizer::train(CORPUS, 100).vocab_size(), 259);
+    }
+
+    #[test]
+    fn training_is_deterministic() {
+        let corpus = CORPUS.repeat(5);
+        let a = ByteLevelBpeTokenizer::train(&corpus, 350);
+        let b = ByteLevelBpeTokenizer::train(&corpus, 350);
+        assert_eq!(a.merges(), b.merges());
+    }
+
+    #[test]
+    fn split_at_newlines_covers_input() {
+        let text = "line one\nline two\nthree\n\nfive";
+        for target in [1, 4, 10, 1000] {
+            let slices = split_at_newlines(text, target);
+            assert_eq!(slices.concat(), text);
+            for s in &slices[..slices.len() - 1] {
+                assert!(s.ends_with('\n'));
+            }
+        }
     }
 }
