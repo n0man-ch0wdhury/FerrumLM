@@ -111,9 +111,10 @@ loop {
 }
 ```
 
-`record` is generic over `KernelSink`, so prefill (`GpuBatch`), plan building
-(`PlanBuilder`) and plan updating (`PlanUpdater`) share one description of the forward
-pass. The updater checks that each replay issues the same kernels with the same workgroup
+`record` is generic over `KernelSink`, so plan building (`PlanBuilder`), plan updating
+(`PlanUpdater`) and immediate recording (`GpuBatch`) share one description of the forward
+pass. Prefill records a one-off plan for its prompt length, so it too runs as a single
+compute pass. The updater checks that each replay issues the same kernels with the same workgroup
 counts.
 
 ## 5. Correctness
