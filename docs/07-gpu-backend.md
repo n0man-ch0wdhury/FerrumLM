@@ -43,11 +43,23 @@ scope. The CPU inference backend uses it so its slice kernels never route to the
 
 ### When the CPU is used despite a GPU
 
-An individual operation falls back to the CPU only if the GPU rejects it. The cases are:
-a buffer larger than `max_storage_buffer_binding_size`, a dispatch beyond
-`max_compute_workgroups_per_dimension`, an allocation failing with out-of-memory, or a
-model whose context exceeds `MAX_ATTENTION_CONTEXT = 2048`. The first fallback prints one
-warning, so a silent CPU run is never mistaken for a GPU run.
+Every kernel checks its dispatch against `max_compute_workgroups_per_dimension` and every
+buffer against `max_storage_buffer_binding_size` before recording, and returns
+`GpuError::TooLarge` instead of triggering a wgpu validation error. What happens next
+depends on the path:
+
+* **Training matmuls** (`kernels::gemm`): that one operation runs on the CPU. The first
+  such fallback in a process prints a warning.
+* **Inference engine construction** (`InferenceEngine::on_device`): if no GPU is usable,
+  the model's weights do not fit, or its context exceeds `MAX_ATTENTION_CONTEXT = 2048`,
+  the engine is built on the CPU and says so on stderr. `InferenceEngine::device()` reports
+  where it really runs. A CPU request never opens the GPU.
+* **Inference forward passes**: any GPU error (out of memory when a longer prompt grows the
+  activation buffers, a device loss, a limit) switches the engine to the CPU for good. It
+  rebuilds the KV-cache from the token history and returns the correct logits for the
+  failing call, with a warning on stderr.
+
+`ferrum-cli --device gpu` exits with an error if no GPU can be opened at all.
 
 ## 3. Training path: matmul offload
 
@@ -125,30 +137,41 @@ counts.
 | `ferrum-tensor` | `gemm`/`batched_gemm` agree on both devices. Matmul gradients pass finite differences on both devices |
 | `ferrum-infer` | prefill + decode on the GPU reproduces the CPU graph-path logits within `1e-4` |
 
-GPU tests skip themselves (with a message) on machines without a usable GPU.
+More engine tests cover a mid-sequence GPU failure falling back to the CPU with correct
+logits, decode → longer prefill (which rebuilds the plan) → decode, and `generate_stream`
+producing identical text on both devices.
+
+GPU tests skip themselves (with a message) on machines without a usable GPU. With
+`FERRUM_REQUIRE_GPU=1` they fail instead, so a CI machine that should have a GPU cannot pass
+by comparing the CPU with itself.
 
 ## 6. Performance notes
 
-Measured with `ferrum-cli bench --prompt-len 128 --gen-tokens 128` on an AMD Radeon 780M
-(integrated, shares DDR5 with the CPU) against a 16-thread Zen 4 CPU:
+Measured with `ferrum-cli bench --prompt-len 128 --gen-tokens 128` on an NVIDIA GeForce
+RTX 2050 (4 GB GDDR6, Vulkan) against a 12-thread CPU:
 
 | Preset | GPU prefill | GPU decode | CPU prefill | CPU decode |
 | --- | --- | --- | --- | --- |
-| nano  | 31 ms | 290 tok/s | 27 ms | 333 tok/s |
-| small | 41 ms | 131 tok/s | 66 ms | 131 tok/s |
+| nano  | 7.8 ms  | 626 tok/s | 32 ms | 372 tok/s |
+| small | 14.6 ms | 310 tok/s | 68 ms | 145 tok/s |
 
-`cargo run --release -p ferrum-gpu --example matmul_bench` reports about 375 GFLOP/s for
-device-resident 1024³ SGEMM. An integrated GPU shares memory bandwidth with a strong CPU,
-so the two are close here; the GPU already wins on `small` prefill. A discrete card such as the RTX 2050 has its own GDDR6 and
-should pull ahead, especially for decode, which is bandwidth-bound.
+`cargo run --release -p ferrum-gpu --example matmul_bench` reports 0.9–1.3 TFLOP/s for
+device-resident SGEMM (1024³: about 1.07 TFLOP/s).
+
+**SGEMM register block.** The kernel's 4×4 accumulator and its per-k A/B fragments are
+`vec4` variables, never function-local arrays. Arrays indexed by loop variables get
+bounds-checked dynamic indexing from the shader compiler, which moves them out of
+registers into local memory. In the earlier array version the RTX 2050 reached only
+27–59 GFLOP/s at full clock, and GPU prefill was slower than the CPU.
 
 Known limits and next steps:
 
 * **Training round trips.** Each training matmul uploads its operands and reads back the
   result, because activations and gradients live on the host. Keeping weights resident
   between the forward and backward passes would remove most of this traffic.
-* **SGEMM efficiency.** The kernel reaches about 10% of the 780M's peak. Vectorised
-  (`vec4`) loads and subgroup operations are the next step.
+* **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
+  reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
+  Vectorised global loads and subgroup operations are the next steps.
 * **Zero-allocation decode is CPU-only.** The GPU decode loop allocates a few small
   command objects per token (encoder, command buffer). The plan keeps everything else
   fixed.

@@ -40,7 +40,7 @@ The model has three forward implementations. All of them read the same `Tensor` 
 
 | Path            | Entry point                               | Uses autograd | Runs on                                  | Used by                       |
 | --------------- | ----------------------------------------- | ------------- | ---------------------------------------- | ----------------------------- |
-| **Graph path**  | `FerrumForCausalLM::forward(ids, B, T)`   | yes           | matmuls on GPU (CPU fallback), rest CPU  | training, reference logits    |
+| **Graph path**  | `FerrumForCausalLM::forward(ids, B, T)`   | yes           | projection matmuls on GPU (CPU fallback); fused attention and the rest on CPU | training, reference logits    |
 | **GPU runner**  | `ferrum_infer` `GpuRunner::forward`       | no            | GPU: resident weights + KV-cache         | inference when a GPU is usable |
 | **Kernel path** | `FerrumForCausalLM::forward_cached(...)`  | no            | CPU: caller-owned scratch + static cache | inference without a GPU       |
 

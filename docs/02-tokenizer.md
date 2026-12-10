@@ -77,9 +77,23 @@ merged pairwise in a tree. There is no lock contention, and the cost is
 `O(total_symbols / threads + unique_pairs · log threads)`.
 
 Training works on unique words weighted by frequency, not on the raw corpus. That makes
-it about 10–100× faster on natural text. Each merge step still recounts every pair:
-`O(merges · unique_symbols)`. For corpora of a few hundred MB, the next step would be
-incremental pair-count maintenance.
+it about 10–100× faster on natural text.
+
+The pair counts are then maintained incrementally. After the parallel initial count, the
+trainer keeps:
+
+* `counts: (a, b) → weighted frequency`,
+* `containing: (a, b) → indices of the words that contain the pair`,
+* a max-heap of `(count, Reverse((a, b)))` candidates with lazy deletion: a popped entry
+  is used only if its count still matches `counts`.
+
+A merge of `(a, b)` revisits only the words in `containing[(a, b)]`. It subtracts their
+old pairs, merges in place, adds their new pairs, and pushes the changed counts onto the
+heap. Only pairs that involve the new id are new to a word, so only those index entries
+need adding. A merge therefore costs time proportional to how often its pair occurs, not
+to the corpus size. A 4096-vocab tokenizer on a 519 KB corpus trains in 0.02 s instead of
+1.17 s with the full recount. A test checks that the merge table is identical to the
+full-recount algorithm.
 
 ### Tie-breaking
 

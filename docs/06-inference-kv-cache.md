@@ -49,8 +49,14 @@ cannot be appended out of order. It panics if `pos ≥ max_seq_len`.
 | **CPU** (kernel path) | no usable GPU, or `--device cpu` | borrowed from the model's tensors | `KvCache` (host) | none; fully allocation-free |
 
 Both backends implement the same prefill/decode contract. A GPU request falls back to the
-CPU, with a warning, only if the GPU cannot be used. The details are in
+CPU, with a warning, only if the GPU cannot be used. A GPU error during a forward pass
+also moves the engine to the CPU: it keeps the token history (preallocated to
+`max_seq_len`), rebuilds the KV-cache from it, and returns the correct logits. Token ids
+are range-checked on the host for both backends. The details are in
 [`07-gpu-backend.md`](07-gpu-backend.md).
+
+When a prompt is longer than the context, `generate_stream` keeps the leading `<BOS>` and
+the most recent `max_seq_len − 2` tokens.
 
 ## 2. Static KV-cache
 
