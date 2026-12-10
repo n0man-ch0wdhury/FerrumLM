@@ -14,12 +14,12 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
-use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use ferrum_tensor::{kernels, Tensor};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
 // ---------------------------------------------------------------------------------------------
 // Dataset
@@ -224,7 +224,10 @@ impl AdamW {
     /// Restores the step count and moment buffers saved from an optimizer that tracked
     /// parameters of the same shapes, in the same order.
     pub fn restore(&mut self, t: u64, m: Vec<Vec<f32>>, v: Vec<Vec<f32>>) -> Result<()> {
-        ensure!(m.len() == self.params.len() && v.len() == self.params.len(), "optimizer state has wrong parameter count");
+        ensure!(
+            m.len() == self.params.len() && v.len() == self.params.len(),
+            "optimizer state has wrong parameter count"
+        );
         for (i, p) in self.params.iter().enumerate() {
             ensure!(
                 m[i].len() == p.numel() && v[i].len() == p.numel(),
@@ -406,7 +409,8 @@ const STEP_METADATA_KEY: &str = "ferrum.step";
 /// Serializes named `f32` tensors (little-endian) as a SafeTensors file image, recording
 /// `step` in its metadata when given.
 fn serialize_f32_with_step(tensors: &[(String, Vec<usize>, &[f32])], step: Option<usize>) -> Result<Vec<u8>> {
-    let buffers: Vec<Vec<u8>> = tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
+    let buffers: Vec<Vec<u8>> =
+        tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
     let views = tensors
         .iter()
         .zip(&buffers)
@@ -557,7 +561,9 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
     let path = step_dir.join(TRAINER_STATE_FILE);
     let json = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let state: serde_json::Value = serde_json::from_str(&json).context("parsing trainer_state.json")?;
-    let field = |k: &str| state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"));
+    let field = |k: &str| {
+        state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"))
+    };
     let (step, opt_steps) = (field("step")? as usize, field("optimizer_steps")?);
     // AdamW's bias correction computes β^t with an i32 exponent; larger counts are corrupt.
     ensure!(

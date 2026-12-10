@@ -36,8 +36,7 @@ pub const SPECIAL_TOKENS: [(&str, u32); 3] = [("<BOS>", BOS_ID), ("<EOS>", EOS_I
 ///
 /// Splits contractions, words (with an optional leading space), numbers, punctuation runs
 /// and whitespace runs. The alternation is exhaustive, so pre-tokenization is lossless.
-pub const PRETOKENIZE_PATTERN: &str =
-    r"'(?i:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
+pub const PRETOKENIZE_PATTERN: &str = r"'(?i:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
 
 /// Returns `true` if `id` is one of the special tokens.
 #[inline]
@@ -529,7 +528,7 @@ mod tests {
         let mut tok = ByteLevelBpeTokenizer::new();
         let bc = tok.push_merge(b'b' as u32, b'c' as u32); // rank 0
         let _ab = tok.push_merge(b'a' as u32, b'b' as u32); // rank 1
-        // Leftmost-first would yield [ab, c]; rank order yields [a, bc].
+                                                            // Leftmost-first would yield [ab, c]; rank order yields [a, bc].
         assert_eq!(tok.encode("abc", false, false), vec![b'a' as u32, bc]);
     }
 

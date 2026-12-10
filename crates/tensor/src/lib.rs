@@ -287,7 +287,8 @@ pub mod device {
             1 => DevicePreference::Cpu,
             2 => DevicePreference::Gpu,
             _ => {
-                let p = std::env::var("FERRUM_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(DevicePreference::Auto);
+                let p =
+                    std::env::var("FERRUM_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(DevicePreference::Auto);
                 PREFERENCE.store(encode(p), Ordering::Relaxed);
                 p
             }
@@ -1064,9 +1065,7 @@ impl Tensor {
             (inner.data.iter().sum::<f32>(), inner.data.len())
         };
         let inv = 1.0 / n as f32;
-        Tensor::from_op(vec![total * inv], &[], vec![self.clone()], "mean", move |g, _| {
-            vec![Some(vec![g[0] * inv; n])]
-        })
+        Tensor::from_op(vec![total * inv], &[], vec![self.clone()], "mean", move |g, _| vec![Some(vec![g[0] * inv; n])])
     }
 }
 
@@ -1168,9 +1167,7 @@ impl Broadcast {
         let strides_for = |s: &[usize]| -> Vec<usize> {
             let own = kernels::contiguous_strides(s);
             let off = nd - s.len();
-            (0..nd)
-                .map(|d| if d < off || (s[d - off] == 1 && out_shape[d] != 1) { 0 } else { own[d - off] })
-                .collect()
+            (0..nd).map(|d| if d < off || (s[d - off] == 1 && out_shape[d] != 1) { 0 } else { own[d - off] }).collect()
         };
         Self { a_strides: strides_for(a), b_strides: strides_for(b), out_shape }
     }
@@ -1268,7 +1265,12 @@ pub mod gradcheck {
     /// Compares autograd gradients of `L = Σ f(inputs) ⊙ w` (random fixed `w`) against
     /// central differences with step `eps`, for every element of every input that
     /// requires grad. Returns the worst violation as an error message.
-    pub fn check_gradients(inputs: &[Tensor], f: impl Fn(&[Tensor]) -> Tensor, eps: f32, tol: f32) -> Result<(), String> {
+    pub fn check_gradients(
+        inputs: &[Tensor],
+        f: impl Fn(&[Tensor]) -> Tensor,
+        eps: f32,
+        tol: f32,
+    ) -> Result<(), String> {
         for x in inputs {
             x.zero_grad();
         }

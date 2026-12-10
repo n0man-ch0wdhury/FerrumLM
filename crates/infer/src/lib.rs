@@ -356,7 +356,17 @@ impl GpuRunner {
             sink.matmul(&mm(n, d, kvd), (&a.xn, 0), (w, o.wv), (&self.v_cache, row_off))?;
             sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
             sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
-            sink.attention(&a.q, (&self.k_cache, cache_off), (&self.v_cache, cache_off), &a.att, n, start_pos, hq, hkv, dh)?;
+            sink.attention(
+                &a.q,
+                (&self.k_cache, cache_off),
+                (&self.v_cache, cache_off),
+                &a.att,
+                n,
+                start_pos,
+                hq,
+                hkv,
+                dh,
+            )?;
             sink.matmul(&mm(n, qd, d), (&a.att, 0), (w, o.wo), (&a.proj, 0))?;
             sink.add_assign(&a.x, &a.proj, n * d)?;
             sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
@@ -438,7 +448,12 @@ impl InferenceEngine {
     /// Builds an engine on `device`. A GPU request falls back to the CPU, with a warning on
     /// stderr, only if no GPU can be used or the model does not fit on it; check
     /// [`Self::device`] for where it actually runs. A CPU request never opens the GPU.
-    pub fn on_device(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler, device: Device) -> Self {
+    pub fn on_device(
+        model: FerrumForCausalLM,
+        tokenizer: ByteLevelBpeTokenizer,
+        mut sampler: Sampler,
+        device: Device,
+    ) -> Self {
         let cfg = model.config.clone();
         sampler.reserve(cfg.vocab_size);
         let gpu = match device {
@@ -462,7 +477,8 @@ impl InferenceEngine {
             Some(r) => Backend::Gpu(r),
             None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
         };
-        let longest_token = (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
+        let longest_token =
+            (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
         Self {
             logits: vec![0.0; cfg.vocab_size],
             history: Vec::with_capacity(cfg.max_seq_len),
@@ -627,7 +643,12 @@ impl InferenceEngine {
     ///
     /// On the CPU backend the loop performs no heap allocation after prefill: logits, cache,
     /// scratch, sampler buffers and the UTF-8 pending buffer are all sized up front.
-    pub fn generate_stream(&mut self, prompt: &str, max_tokens: usize, mut callback: impl FnMut(&str)) -> GenerationStats {
+    pub fn generate_stream(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        mut callback: impl FnMut(&str),
+    ) -> GenerationStats {
         let mut tokens = self.tokenizer.encode(prompt, true, false);
         truncate_prompt(&mut tokens, self.max_seq_len().saturating_sub(1).max(1));
         let mut stream = Utf8Stream::with_capacity(self.longest_token + 4);
@@ -953,7 +974,8 @@ mod tests {
         if !device::gpu_for_test("the GPU fallback check") {
             return;
         }
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        let mut engine =
+            InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
         assert_eq!(engine.device(), Device::Gpu);
         engine.prefill(&ids[..5]);
         for (pos, &tok) in ids.iter().enumerate().take(8).skip(5) {
@@ -989,7 +1011,8 @@ mod tests {
             let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
         };
-        let mut engine = InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
+        let mut engine =
+            InferenceEngine::on_device(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu);
         assert_eq!(engine.device(), Device::Gpu);
         // Short prompt, a few decode steps (records the decode plan) ...
         check(&engine.prefill(&ids[..3]), 2);

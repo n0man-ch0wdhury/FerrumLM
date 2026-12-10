@@ -123,7 +123,12 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.vocab_size > 0 && self.d_model > 0 && self.n_layers > 0, "sizes must be positive");
         ensure!(self.n_q_heads > 0 && self.n_kv_heads > 0, "head counts must be positive");
-        ensure!(self.d_model.is_multiple_of(self.n_q_heads), "d_model {} not divisible by n_q_heads {}", self.d_model, self.n_q_heads);
+        ensure!(
+            self.d_model.is_multiple_of(self.n_q_heads),
+            "d_model {} not divisible by n_q_heads {}",
+            self.d_model,
+            self.n_q_heads
+        );
         ensure!(
             self.n_q_heads.is_multiple_of(self.n_kv_heads),
             "n_q_heads {} not divisible by n_kv_heads {}",
@@ -319,7 +324,12 @@ impl Rope {
     /// position `start_pos + t`. `inverse` rotates by `−angle` (the backward pass).
     fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, start_pos: usize, inverse: bool) {
         let dh = self.d_head();
-        assert!(start_pos + seq <= self.max_seq_len, "position {} exceeds RoPE table ({})", start_pos + seq, self.max_seq_len);
+        assert!(
+            start_pos + seq <= self.max_seq_len,
+            "position {} exceeds RoPE table ({})",
+            start_pos + seq,
+            self.max_seq_len
+        );
         let sign = if inverse { -1.0 } else { 1.0 };
         for (row_idx, row) in data.chunks_mut(dh).enumerate() {
             let t = (row_idx / heads) % seq;
@@ -524,8 +534,11 @@ pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
             .map(|(bh, p)| {
                 let (bi, h) = (bh / hq, bh % hq);
                 let kh = h / n_rep;
-                let (qh, kk, vv) =
-                    (gather_head(&qd, bi, t, hq, dh, h), gather_head(&kd, bi, t, hkv, dh, kh), gather_head(&vd, bi, t, hkv, dh, kh));
+                let (qh, kk, vv) = (
+                    gather_head(&qd, bi, t, hq, dh, h),
+                    gather_head(&kd, bi, t, hkv, dh, kh),
+                    gather_head(&vd, bi, t, hkv, dh, kh),
+                );
                 kernels::gemm_cpu(t, dh, t, &qh, false, &kk, true, p, false); // Q·Kᵀ
                 for (i, row) in p.chunks_mut(t).enumerate() {
                     let live = &mut row[..=i];
@@ -562,7 +575,7 @@ pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
                     let (qh, go) = (gather_head(&qd, bi, t, hq, dh, h), gather_head(g, bi, t, hq, dh, h));
                     kernels::gemm_cpu(t, t, dh, p, true, &go, false, &mut gv, true); // dV += Pᵀ·dO
                     kernels::gemm_cpu(t, dh, t, &go, false, &vv, true, &mut dp, false); // dP = dO·Vᵀ
-                    // dS = P ⊙ (dP − rowsum(dP ⊙ P)), times the score scale.
+                                                                                        // dS = P ⊙ (dP − rowsum(dP ⊙ P)), times the score scale.
                     for (prow, drow) in p.chunks(t).zip(dp.chunks_mut(t)) {
                         let dot: f32 = prow.iter().zip(drow.iter()).map(|(a, b)| a * b).sum();
                         for (d, &pv) in drow.iter_mut().zip(prow) {

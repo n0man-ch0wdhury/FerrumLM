@@ -11,14 +11,15 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use rand::{Rng, SeedableRng};
 use ferrum_infer::{InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
-    load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset,
+    load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig, CosineScheduler,
+    TextDataset,
 };
+use rand::{Rng, SeedableRng};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -180,7 +181,13 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
     let mut cfg = preset_config(&a.preset)?;
     cfg.vocab_size = tok.vocab_size();
-    ensure!(a.seq_len <= cfg.max_seq_len, "--seq-len {} exceeds the {} context of {}", a.seq_len, cfg.max_seq_len, a.preset);
+    ensure!(
+        a.seq_len <= cfg.max_seq_len,
+        "--seq-len {} exceeds the {} context of {}",
+        a.seq_len,
+        cfg.max_seq_len,
+        a.preset
+    );
 
     let (model, mut opt, start_step) = if a.resume {
         let model = load_checkpoint(&a.out_dir).with_context(|| format!("resuming from {}", a.out_dir.display()))?;
@@ -204,7 +211,8 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     // replaying the batches the interrupted run would have seen.
     let data_seed = a.seed.wrapping_add(start_step as u64);
     let separator = a.doc_separator.replace("\\n", "\n");
-    let mut data = TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
+    let mut data =
+        TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
     eprintln!(
         "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
         a.preset,

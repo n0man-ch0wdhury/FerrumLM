@@ -300,7 +300,8 @@ impl GpuContext {
                 wgpu::BindGroupEntry { binding: 3, resource: c.as_entire_binding() },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
         pass.set_pipeline(&self.matmul);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(gx as u32, gy as u32, dims.batch as u32);
@@ -308,7 +309,13 @@ impl GpuContext {
     }
 
     /// Returns `slot`'s buffer, recreating it if it holds fewer than `bytes` bytes.
-    fn ensure(&self, slot: &mut Option<wgpu::Buffer>, bytes: u64, usage: wgpu::BufferUsages, label: &str) -> Result<wgpu::Buffer, GpuError> {
+    fn ensure(
+        &self,
+        slot: &mut Option<wgpu::Buffer>,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+        label: &str,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let bytes = bytes.max(4);
         if let Some(buf) = slot {
             if buf.size() >= bytes {
@@ -318,7 +325,12 @@ impl GpuContext {
         // Round up to limit re-allocation churn, but never past the device limit.
         let size = bytes.next_power_of_two().min(self.max_buffer_bytes()).max(bytes);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::Device(format!("allocating {label} ({size} bytes): {err}")));
         }
@@ -413,7 +425,12 @@ impl GpuContext {
         }
         let bytes = out.len() as u64 * 4;
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let staging = self.ensure(&mut pool.staging, bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "staging")?;
+        let staging = self.ensure(
+            &mut pool.staging,
+            bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            "staging",
+        )?;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
         encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
@@ -439,11 +456,14 @@ impl GpuContext {
             let _ = tx.send(r);
         });
         let copied = (|| {
-            self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(format!("poll: {e}")))?;
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| GpuError::Device(format!("poll: {e}")))?;
             rx.recv()
                 .map_err(|e| GpuError::Device(format!("map callback dropped: {e}")))?
                 .map_err(|e| GpuError::Device(format!("map: {e}")))?;
-            let view = staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
+            let view =
+                staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
             out.copy_from_slice(bytemuck::cast_slice(&view));
             Ok(())
         })();
@@ -508,7 +528,13 @@ impl GpuContext {
     }
 
     /// Bind group: binding 0 = 64-byte parameter block at `uniform_offset`, then `buffers`.
-    fn bind_group(&self, kernel: Kernel, uniform: &wgpu::Buffer, uniform_offset: u64, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    fn bind_group(
+        &self,
+        kernel: Kernel,
+        uniform: &wgpu::Buffer,
+        uniform_offset: u64,
+        buffers: &[&wgpu::Buffer],
+    ) -> wgpu::BindGroup {
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -544,7 +570,11 @@ fn groups_256(n: usize) -> usize {
 
 /// Checks a dispatch against `max_compute_workgroups_per_dimension` (65535 on most devices).
 /// Exceeding it is a wgpu validation error, so it must be rejected before recording.
-fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: (usize, usize, usize)) -> Result<(u32, u32, u32), GpuError> {
+fn checked_groups(
+    ctx: &GpuContext,
+    kernel: Kernel,
+    groups: (usize, usize, usize),
+) -> Result<(u32, u32, u32), GpuError> {
     let max = ctx.limits.max_compute_workgroups_per_dimension as usize;
     if groups.0 > max || groups.1 > max || groups.2 > max {
         return Err(GpuError::TooLarge(format!(
@@ -559,20 +589,44 @@ fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: (usize, usize, usize
 pub trait Kernels: KernelSink {
     /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
     /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
-    fn matmul(&mut self, dims: &MatmulDims, a: (&GpuBuffer, usize), b: (&GpuBuffer, usize), c: (&GpuBuffer, usize)) -> Result<(), GpuError> {
+    fn matmul(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+    ) -> Result<(), GpuError> {
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
-            let params = params8([dims.k as u32, dims.n as u32, a.1 as u32, b.1 as u32, c.1 as u32, dims.accumulate as u32, 0, 0]);
+            let params = params8([
+                dims.k as u32,
+                dims.n as u32,
+                a.1 as u32,
+                b.1 as u32,
+                c.1 as u32,
+                dims.accumulate as u32,
+                0,
+                0,
+            ]);
             let groups = checked_groups(self.context(), Kernel::Gemv, (dims.n.div_ceil(16), 1, 1))?;
             self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
-        let groups = checked_groups(self.context(), Kernel::Matmul, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
+        let groups =
+            checked_groups(self.context(), Kernel::Matmul, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
         self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
         Ok(())
     }
 
     /// RMSNorm of `rows` rows of width `d`: `out[out_off..] = x[x_off..] · r ⊙ w[w_off..]`.
-    fn rms_norm(&mut self, x: (&GpuBuffer, usize), w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), rows: usize, d: usize, eps: f32) -> Result<(), GpuError> {
+    fn rms_norm(
+        &mut self,
+        x: (&GpuBuffer, usize),
+        w: (&GpuBuffer, usize),
+        out: (&GpuBuffer, usize),
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
         let params = params8([rows as u32, d as u32, x.1 as u32, w.1 as u32, out.1 as u32, eps.to_bits(), 0, 0]);
         let groups = checked_groups(self.context(), Kernel::RmsNorm, (rows, 1, 1))?;
         self.emit(Kernel::RmsNorm, params, &[x.0, w.0, out.0], groups);
@@ -582,9 +636,28 @@ pub trait Kernels: KernelSink {
     /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
     /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
     #[allow(clippy::too_many_arguments)]
-    fn rope(&mut self, x: (&GpuBuffer, usize), tables: &GpuBuffer, cos_off: usize, sin_off: usize, n: usize, heads: usize, d_head: usize, start_pos: usize) -> Result<(), GpuError> {
+    fn rope(
+        &mut self,
+        x: (&GpuBuffer, usize),
+        tables: &GpuBuffer,
+        cos_off: usize,
+        sin_off: usize,
+        n: usize,
+        heads: usize,
+        d_head: usize,
+        start_pos: usize,
+    ) -> Result<(), GpuError> {
         let pairs = n * heads * (d_head / 2);
-        let params = params8([pairs as u32, heads as u32, (d_head / 2) as u32, start_pos as u32, x.1 as u32, cos_off as u32, sin_off as u32, 0]);
+        let params = params8([
+            pairs as u32,
+            heads as u32,
+            (d_head / 2) as u32,
+            start_pos as u32,
+            x.1 as u32,
+            cos_off as u32,
+            sin_off as u32,
+            0,
+        ]);
         let groups = checked_groups(self.context(), Kernel::Rope, (groups_256(pairs), 1, 1))?;
         self.emit(Kernel::Rope, params, &[x.0, tables], groups);
         Ok(())
@@ -640,7 +713,14 @@ pub trait Kernels: KernelSink {
 
     /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
     /// Ids are not range-checked on the device; callers must validate them first.
-    fn embed(&mut self, ids: &GpuBuffer, table: (&GpuBuffer, usize), out: &GpuBuffer, n: usize, d: usize) -> Result<(), GpuError> {
+    fn embed(
+        &mut self,
+        ids: &GpuBuffer,
+        table: (&GpuBuffer, usize),
+        out: &GpuBuffer,
+        n: usize,
+        d: usize,
+    ) -> Result<(), GpuError> {
         let params = params8([(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0]);
         let groups = checked_groups(self.context(), Kernel::Embed, (groups_256(n * d), 1, 1))?;
         self.emit(Kernel::Embed, params, &[ids, table.0, out], groups);
@@ -673,7 +753,8 @@ impl KernelSink for GpuBatch<'_> {
         });
         let raw: Vec<&wgpu::Buffer> = buffers.iter().map(|b| &b.buf).collect();
         let bind = self.ctx.bind_group(kernel, &uniform, 0, &raw);
-        let mut pass = self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut pass =
+            self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
         pass.set_pipeline(self.ctx.pipeline(kernel));
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(groups.0, groups.1, groups.2);
@@ -683,7 +764,13 @@ impl KernelSink for GpuBatch<'_> {
 impl GpuBatch<'_> {
     /// Copies `len` elements between buffers (must be different buffers).
     pub fn copy(&mut self, src: (&GpuBuffer, usize), dst: (&GpuBuffer, usize), len: usize) {
-        self.encoder.copy_buffer_to_buffer(&src.0.buf, (src.1 * 4) as u64, &dst.0.buf, (dst.1 * 4) as u64, (len * 4) as u64);
+        self.encoder.copy_buffer_to_buffer(
+            &src.0.buf,
+            (src.1 * 4) as u64,
+            &dst.0.buf,
+            (dst.1 * 4) as u64,
+            (len * 4) as u64,
+        );
     }
 
     /// Submits the recorded work.
@@ -759,7 +846,10 @@ impl KernelSink for PlanUpdater<'_> {
 
 impl GpuPlan {
     /// Records a plan by running `record` once against a [`PlanBuilder`].
-    pub fn build(ctx: &GpuContext, record: impl FnOnce(&mut PlanBuilder<'_>) -> Result<(), GpuError>) -> Result<Self, GpuError> {
+    pub fn build(
+        ctx: &GpuContext,
+        record: impl FnOnce(&mut PlanBuilder<'_>) -> Result<(), GpuError>,
+    ) -> Result<Self, GpuError> {
         let mut builder = PlanBuilder { ctx, recorded: Vec::new() };
         record(&mut builder)?;
         let align = ctx.limits.min_uniform_buffer_offset_alignment as u64;
@@ -795,7 +885,11 @@ impl GpuPlan {
 
     /// Re-runs the recording sequence to refresh every dispatch's parameters. The sequence
     /// must issue the same kernels with the same workgroup counts as when the plan was built.
-    pub fn update(&mut self, ctx: &GpuContext, record: impl FnOnce(&mut PlanUpdater<'_>) -> Result<(), GpuError>) -> Result<(), GpuError> {
+    pub fn update(
+        &mut self,
+        ctx: &GpuContext,
+        record: impl FnOnce(&mut PlanUpdater<'_>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
         let mut updater = PlanUpdater { ctx, plan: self, cursor: 0 };
         record(&mut updater)?;
         let recorded = updater.cursor;
@@ -808,7 +902,8 @@ impl GpuPlan {
         ctx.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.params));
         let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("plan") });
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("plan"), timestamp_writes: None });
+            let mut pass = encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("plan"), timestamp_writes: None });
             for step in &self.steps {
                 if step.groups.0 == 0 || step.groups.1 == 0 || step.groups.2 == 0 {
                     continue;
@@ -864,7 +959,8 @@ mod tests {
                 for j in 0..d.n {
                     let mut s = 0.0f64;
                     for p in 0..d.k {
-                        let av = if d.a_trans { a[bi * d.m * d.k + p * d.m + i] } else { a[bi * d.m * d.k + i * d.k + p] };
+                        let av =
+                            if d.a_trans { a[bi * d.m * d.k + p * d.m + i] } else { a[bi * d.m * d.k + i * d.k + p] };
                         let bo = if d.b_shared { 0 } else { bi * d.k * d.n };
                         let bv = if d.b_trans { b[bo + j * d.k + p] } else { b[bo + p * d.n + j] };
                         s += av as f64 * bv as f64;
@@ -902,8 +998,26 @@ mod tests {
             check(MatmulDims::single(37, 29, 41, at, bt, false));
         }
         check(MatmulDims::single(20, 30, 10, false, false, true));
-        check(MatmulDims { batch: 6, m: 33, k: 16, n: 70, a_trans: false, b_trans: true, b_shared: false, accumulate: false });
-        check(MatmulDims { batch: 3, m: 10, k: 12, n: 14, a_trans: true, b_trans: false, b_shared: true, accumulate: true });
+        check(MatmulDims {
+            batch: 6,
+            m: 33,
+            k: 16,
+            n: 70,
+            a_trans: false,
+            b_trans: true,
+            b_shared: false,
+            accumulate: false,
+        });
+        check(MatmulDims {
+            batch: 3,
+            m: 10,
+            k: 12,
+            n: 14,
+            a_trans: true,
+            b_trans: false,
+            b_shared: true,
+            accumulate: true,
+        });
     }
 
     #[test]
@@ -984,7 +1098,8 @@ mod tests {
         let (rows, d) = (3, 300);
         let x = pseudo(rows * d, 20);
         let w = pseudo(7 + d, 21);
-        let (xb, wb, ob) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
+        let (xb, wb, ob) =
+            (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(rows * d, "o").unwrap());
         let mut batch = ctx.batch();
         batch.rms_norm((&xb, 0), (&wb, 7), (&ob, 0), rows, d, 1e-5).unwrap();
         batch.submit();
@@ -1068,10 +1183,19 @@ mod tests {
                 let len = start + t + 1;
                 let qv = &q[(t * hq + h) * dh..][..dh];
                 let mut sc: Vec<f32> = (0..len)
-                    .map(|s| qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>() / (dh as f32).sqrt())
+                    .map(|s| {
+                        qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>()
+                            / (dh as f32).sqrt()
+                    })
                     .collect();
                 let mx = sc.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
+                let sum: f32 = sc
+                    .iter_mut()
+                    .map(|x| {
+                        *x = (*x - mx).exp();
+                        *x
+                    })
+                    .sum();
                 for d in 0..dh {
                     want[(t * hq + h) * dh + d] = (0..len).map(|s| sc[s] / sum * v[s * kvd + kh * dh + d]).sum();
                 }
@@ -1088,7 +1212,8 @@ mod tests {
         let (k, n) = (16, 8);
         let x = pseudo(2 * k, 40);
         let w = pseudo(k * n, 41);
-        let (xb, wb, out) = (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(2 * n, "out").unwrap());
+        let (xb, wb, out) =
+            (ctx.upload(&x, "x").unwrap(), ctx.upload(&w, "w").unwrap(), ctx.zeros(2 * n, "out").unwrap());
         let record = |row: usize, sink: &mut dyn KernelSink| {
             // Row `row` of x times W, written to output row `row`.
             sink.matmul(&MatmulDims::single(1, k, n, false, false, false), (&xb, row * k), (&wb, 0), (&out, row * n))
