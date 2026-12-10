@@ -1,0 +1,12 @@
+[package]
+name = "ferrum-gpu"
+description = "wgpu (Vulkan/Metal/DX12) compute backend for FerrumLM: tiled matmul and transformer kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
