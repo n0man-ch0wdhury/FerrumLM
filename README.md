@@ -25,6 +25,11 @@ cargo test --workspace --release
 cargo run --release -p ferrum-cli -- train-tok \
     --input corpus.txt --vocab-size 4096 --out tokenizer.json
 
+# 2b. Optional, for large corpora: tokenize once into a memory-mapped token file, then
+#     pass --data corpus.bin to pretrain and eval
+cargo run --release -p ferrum-cli -- tokenize \
+    --input corpus.txt --tokenizer tokenizer.json --out corpus.bin
+
 # 3. Pre-train a model (tiny preset for a quick run; nano/small for real runs)
 cargo run --release -p ferrum-cli -- pretrain \
     --data corpus.txt --tokenizer tokenizer.json --preset tiny \

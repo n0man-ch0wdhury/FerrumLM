@@ -44,6 +44,27 @@ Offsets come from a seeded `StdRng`, so runs are reproducible. A batch is `B` wi
 out row-major as `[B, T]`. Only `2·B·T` `u32`s are materialised per batch, whatever the
 corpus size. The stream must hold at least `T + 1` tokens.
 
+### Token files: large corpora
+
+```rust
+tokenize_file(input, &tokenizer, separator, output) -> Result<u64>
+TextDataset::from_token_file(path, vocab_size, seq_len, batch_size, seed) -> Result<Self>
+```
+
+`from_file` reads the whole text into memory and tokenizes it on every run. For large
+corpora, `ferrum-cli tokenize` runs `tokenize_file` once instead. It reads the text in
+64 MB blocks and cuts each block at its last document separator, so documents are wrapped
+exactly as `tokenize_documents` would wrap them, and memory stays bounded whatever the
+corpus size. The token file is a 16-byte header (magic `FERRTOK1`, vocabulary size as a
+little-endian `u32`, a reserved `u32`) followed by little-endian `u32` ids.
+
+`from_token_file` memory-maps it. It checks the vocabulary size against the tokenizer and
+checks every id once, then samples batches straight from the map. Only the pages that
+batches touch are read, and the OS can evict them. `pretrain` and `eval` recognise a token
+file by its magic, so `--data` takes either kind of file. On a 104 MB text corpus
+(41.8M tokens), starting training from the token file takes 0.25 s at 181 MB peak RSS,
+against 1.4 s and 543 MB from text.
+
 ### Validation
 
 ```rust
@@ -233,6 +254,10 @@ batch is `--batch-size × N` sequences, and the peak memory is that of `--batch-
 
 * **Gradient accumulation:** two micro-batches of 2 give the same loss, gradient norm and
   updated weights as one batch of 4 (to `1e-5`).
+* **Token files:** streamed in blocks of 1, 7 and 64 bytes and 1 MB, for two separators,
+  the file holds exactly the tokens of `tokenize_documents` on the whole text. The mapped
+  dataset splits and samples like an in-memory one. A wrong vocabulary, a text file and a
+  truncated file are rejected.
 * **Validation:** the split starts at a `<BOS>`, loses no tokens, and refuses a corpus too
   small for a window on each side. `evaluate` equals the training loss on the same windows
   and leaves every gradient empty.

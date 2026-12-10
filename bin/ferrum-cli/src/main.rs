@@ -1,6 +1,7 @@
 //! `ferrum-cli`: unified command-line interface for FerrumLM.
 //!
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
+//! * `tokenize`: pre-tokenize a corpus into a memory-mappable token file.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
 //! * `eval`: report the loss and perplexity of a checkpoint on a text file.
 //! * `chat`: stream a KV-cached completion from a checkpoint.
@@ -46,6 +47,21 @@ enum Command {
         /// Output tokenizer JSON.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Pre-tokenize a text corpus into a token file that pretrain and eval memory-map.
+    Tokenize {
+        /// UTF-8 text corpus.
+        #[arg(long)]
+        input: PathBuf,
+        /// Tokenizer JSON produced by `train-tok`.
+        #[arg(long)]
+        tokenizer: PathBuf,
+        /// Output token file (e.g. corpus.bin).
+        #[arg(long)]
+        out: PathBuf,
+        /// String that separates documents (see `pretrain --doc-separator`).
+        #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+        doc_separator: String,
     },
     /// Pre-train a model from scratch.
     Pretrain(PretrainArgs),
@@ -106,7 +122,7 @@ fn main() -> Result<()> {
     if let Some(d) = &cli.device {
         device::set_preference(d.parse::<DevicePreference>().map_err(anyhow::Error::msg)?);
     }
-    if !matches!(cli.command, Command::TrainTok { .. }) {
+    if !matches!(cli.command, Command::TrainTok { .. } | Command::Tokenize { .. }) {
         if device::preference() == DevicePreference::Gpu && device::gpu().is_none() {
             bail!("--device gpu requested but {}", device::gpu_unavailable_reason().unwrap_or_default());
         }
@@ -114,6 +130,7 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
+        Command::Tokenize { input, tokenizer, out, doc_separator } => tokenize(input, tokenizer, out, doc_separator),
         Command::Pretrain(args) => pretrain(args),
         Command::Eval(args) => eval(args),
         Command::Chat(args) => chat(args),
@@ -128,9 +145,34 @@ fn preset_config(name: &str) -> Result<ModelConfig> {
     }
 }
 
+fn tokenize(input: PathBuf, tokenizer: PathBuf, out: PathBuf, separator: String) -> Result<()> {
+    let tok = ByteLevelBpeTokenizer::load(&tokenizer)?;
+    let start = Instant::now();
+    let n = ferrum_train::tokenize_file(&input, &tok, &separator.replace("\\n", "\n"), &out)?;
+    println!("{n} tokens written to {} in {:.1}s", out.display(), start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Loads `--data`: a token file from `tokenize` (memory-mapped) or UTF-8 text.
+fn load_dataset(
+    path: &std::path::Path,
+    tok: &ByteLevelBpeTokenizer,
+    separator: &str,
+    seq_len: usize,
+    batch_size: usize,
+    seed: u64,
+) -> Result<TextDataset> {
+    if ferrum_train::is_token_file(path) {
+        TextDataset::from_token_file(path, tok.vocab_size(), seq_len, batch_size, seed)
+    } else {
+        let separator = separator.replace("\\n", "\n");
+        TextDataset::from_file_with_separator(path, tok, &separator, seq_len, batch_size, seed)
+    }
+}
+
 #[derive(Args)]
 struct PretrainArgs {
-    /// UTF-8 training corpus.
+    /// Training corpus: UTF-8 text, or a token file written by `tokenize`.
     #[arg(long)]
     data: PathBuf,
     /// Tokenizer JSON produced by `train-tok`.
@@ -229,9 +271,7 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     // A resumed run draws a fresh batch stream (seeded by the start step) rather than
     // replaying the batches the interrupted run would have seen.
     let data_seed = a.seed.wrapping_add(start_step as u64);
-    let separator = a.doc_separator.replace("\\n", "\n");
-    let mut data =
-        TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
+    let mut data = load_dataset(&a.data, &tok, &a.doc_separator, a.seq_len, a.batch_size, data_seed)?;
     let val = if a.val_fraction > 0.0 {
         Some(data.split_validation(a.val_fraction).context("holding out validation data (--val-fraction 0 disables)")?)
     } else {
@@ -309,7 +349,7 @@ struct EvalArgs {
     /// Tokenizer JSON the checkpoint was trained with.
     #[arg(long)]
     tokenizer: PathBuf,
-    /// UTF-8 text to evaluate on (ideally text the model did not train on).
+    /// Text to evaluate on, or a token file (ideally data the model did not train on).
     #[arg(long)]
     data: PathBuf,
     /// Tokens per window.
@@ -342,10 +382,9 @@ fn eval(a: EvalArgs) -> Result<()> {
         model.config.max_seq_len
     );
     ensure!(!a.doc_separator.is_empty(), "--doc-separator must not be empty");
-    let text = std::fs::read_to_string(&a.data).with_context(|| format!("reading {}", a.data.display()))?;
-    let tokens = ferrum_train::tokenize_documents(&text, &tok, &a.doc_separator.replace("\\n", "\n"));
+    let data = load_dataset(&a.data, &tok, &a.doc_separator, a.seq_len, a.batch_size, 0)?;
     let start = Instant::now();
-    let s = evaluate(&model, &tokens, a.seq_len, a.batch_size, a.max_windows)?;
+    let s = evaluate(&model, data.tokens(), a.seq_len, a.batch_size, a.max_windows)?;
     println!(
         "loss {:.4} | perplexity {:.2} | {} tokens in {:.1}s",
         s.loss,
