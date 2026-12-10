@@ -75,6 +75,26 @@ pure-Rust `matrixmultiply` crate, and Rayon spreads row-wise kernels across core
 Training micro-batches and KV-cache buffers are sized so that the same workloads
 would fit in 4 GB of VRAM. The budgets are in [`docs/01-architecture.md`](docs/01-architecture.md).
 
+### Measured performance
+
+`ferrum-cli bench --prompt-len 128 --gen-tokens 128` on a 16-thread Linux workstation (CPU backend, release build):
+
+| Preset | Prefill (128 tok) | Decode         | KV-cache |
+| ------ | ----------------- | -------------- | -------- |
+| nano   | 28 ms (4.6k tok/s) | 403 tok/s (2.5 ms/token) | 3.15 MB |
+| small  | 53 ms (2.4k tok/s) | 155 tok/s (6.4 ms/token) | 8.39 MB |
+
+These figures depend on the machine. Run `bench` to measure your own.
+
+## Testing
+
+`cargo test --workspace` runs 96 unit tests, including:
+
+* finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE, cross-entropy),
+* a SafeTensors round trip and a tiny-model overfit (loss < 0.05),
+* prefill + decode logits matching the uncached forward pass to within `1e-4`,
+* a counting global allocator proving that the decode loop makes zero heap allocations.
+
 ## Documentation
 
 1. [Architecture](docs/01-architecture.md)
