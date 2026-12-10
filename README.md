@@ -30,6 +30,10 @@ cargo run --release -p ferrum-cli -- pretrain \
     --data corpus.txt --tokenizer tokenizer.json --preset tiny \
     --steps 200 --batch-size 8 --seq-len 64 --out-dir checkpoints/
 
+#    Add --save-every N to checkpoint during the run, and --resume to continue an
+#    interrupted run from --out-dir. --doc-separator '<|endoftext|>' keeps blank lines
+#    (paragraph breaks) inside documents; the default separator is a blank line.
+
 # 4. Chat / complete a prompt with KV-cached streaming generation
 cargo run --release -p ferrum-cli -- chat \
     --checkpoint checkpoints/ --tokenizer tokenizer.json \
@@ -42,7 +46,9 @@ cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-
 Every subcommand takes `--device auto|gpu|cpu`. `FERRUM_DEVICE` sets the same thing, and
 `auto` is the default. `auto` uses the GPU and falls back to the CPU only when no hardware
 GPU can be opened. `gpu` makes a missing GPU an error. The chosen device is printed at
-start-up. Building requires Rust 1.87 or newer.
+start-up. If the GPU fails during inference (for example out of memory on a longer prompt),
+the engine prints a warning and continues on the CPU, rebuilding the KV-cache from the
+tokens seen so far. Building requires Rust 1.87 or newer.
 
 ## Architecture summary
 
@@ -67,7 +73,11 @@ ferrum-cli
 * **Inference path (CPU):** slice kernels over the same weights, with a static KV-cache
   sized `[max_seq_len, n_kv_heads, d_head]` per layer. After the first call, the decode
   loop allocates nothing on the heap.
+* **Attention (training):** one fused causal GQA op with an analytical backward pass. It
+  keeps only the `[B, H, T, T]` probabilities and needs no mask tensor or repeated K/V.
 * **Checkpoints:** `model.safetensors` plus `config.json`, with Llama-style tensor names.
+  `pretrain` also keeps a resumable set (weights, AdamW moments, step) under `train-state/`,
+  committed through a `LATEST` pointer. A crash mid-save resumes from the previous save.
 
 ### Presets
 
@@ -96,28 +106,36 @@ GPU design is in [`docs/07-gpu-backend.md`](docs/07-gpu-backend.md).
 
 ### Measured performance
 
-`ferrum-cli --device <d> bench --prompt-len 128 --gen-tokens 128`, release build. GPU: AMD
-Radeon 780M (integrated, Vulkan). CPU: 16-thread Zen 4. Both were measured in the same session:
+`ferrum-cli --device <d> bench --prompt-len 128 --gen-tokens 128`, release build. GPU: NVIDIA
+GeForce RTX 2050 (4 GB, Vulkan). CPU: 12 threads. Both were measured in the same session:
 
 | Preset | GPU prefill | GPU decode | CPU prefill | CPU decode | KV-cache |
 | ------ | ----------- | ---------- | ----------- | ---------- | -------- |
-| nano   | 31 ms       | 290 tok/s  | 27 ms       | 333 tok/s  | 3.15 MB  |
-| small  | 41 ms       | 131 tok/s  | 66 ms       | 131 tok/s  | 8.39 MB  |
+| nano   | 7.8 ms      | 626 tok/s  | 32 ms       | 372 tok/s  | 3.15 MB  |
+| small  | 14.6 ms     | 310 tok/s  | 68 ms       | 145 tok/s  | 8.39 MB  |
 
-An integrated GPU shares memory bandwidth with the CPU, so the two backends are close on
-this machine (the GPU already wins on `small` prefill). A discrete GPU with its own VRAM is where the GPU path pays off. These
-figures depend on the machine, so run `bench` to measure your own.
+Device-resident SGEMM (`cargo run --release -p ferrum-gpu --example matmul_bench`) reaches
+about 0.9–1.3 TFLOP/s on this card. Training also runs faster on the GPU for the `nano` and
+`small` presets (about 1.1–1.3×), even though each training matmul still round-trips
+through host memory. These figures depend on the machine, so run `bench` to measure your own.
 
 ## Testing
 
-`cargo test --workspace` runs 108 unit tests (GPU tests skip themselves when no GPU is present), including:
+`cargo test --workspace` runs 120 unit tests, including:
 
-* finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE, cross-entropy),
-* a SafeTensors round trip and a tiny-model overfit (loss < 0.05),
+* finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE,
+  cross-entropy, causal attention), and the fused attention matching the unfused graph,
+* a SafeTensors round trip, a tiny-model overfit (loss < 0.05), and a save/resume run that is
+  bit-identical to an uninterrupted one,
+* incremental BPE training producing exactly the merges of a full recount,
 * prefill + decode logits matching the uncached forward pass to within `1e-4`,
 * GPU kernels (SGEMM, GEMV, RMSNorm, RoPE, attention, SwiGLU) checked against CPU references,
-  and the GPU engine matching CPU logits to within `1e-4`,
+  the GPU engine matching CPU logits to within `1e-4` (also after a mid-sequence GPU failure
+  falls back to the CPU), and dispatches beyond device limits being rejected,
 * a counting global allocator proving that the CPU decode loop makes zero heap allocations.
+
+GPU tests print a skip message on machines without a usable GPU. Set `FERRUM_REQUIRE_GPU=1`
+to make a missing GPU fail those tests instead (for CI runners that are meant to have one).
 
 ## Documentation
 

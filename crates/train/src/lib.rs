@@ -5,6 +5,8 @@
 //! * [`cross_entropy_loss`]: fused, numerically stable next-token loss.
 //! * [`AdamW`], [`clip_grad_norm`], [`CosineScheduler`]: optimisation.
 //! * [`save_checkpoint`] / [`load_checkpoint`]: `model.safetensors` + `config.json`.
+//! * [`save_training_state`] / [`load_training_state`]: weights, AdamW moments and the step
+//!   count, committed as a set under `train-state/`, so an interrupted run can resume.
 //!
 //! See `docs/05-training-pipeline.md`.
 
@@ -32,8 +34,8 @@ pub struct TextDataset {
 }
 
 impl TextDataset {
-    /// Tokenizes a UTF-8 text file. Blank-line-separated documents are encoded in parallel
-    /// and each is followed by `<EOS>`.
+    /// Tokenizes a UTF-8 text file whose documents are separated by blank lines
+    /// ([`DEFAULT_DOC_SEPARATOR`]). See [`tokenize_documents`].
     pub fn from_file(
         path: &Path,
         tokenizer: &ByteLevelBpeTokenizer,
@@ -41,8 +43,23 @@ impl TextDataset {
         batch_size: usize,
         seed: u64,
     ) -> Result<Self> {
+        Self::from_file_with_separator(path, tokenizer, DEFAULT_DOC_SEPARATOR, seq_len, batch_size, seed)
+    }
+
+    /// Tokenizes a UTF-8 text file whose documents are separated by `separator`. Use a
+    /// separator that never occurs inside a document (e.g. `<|endoftext|>`) to keep blank
+    /// lines, and so paragraph breaks, inside documents.
+    pub fn from_file_with_separator(
+        path: &Path,
+        tokenizer: &ByteLevelBpeTokenizer,
+        separator: &str,
+        seq_len: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        ensure!(!separator.is_empty(), "document separator must not be empty");
         let text = std::fs::read_to_string(path).with_context(|| format!("reading corpus {}", path.display()))?;
-        Self::from_tokens(tokenize_documents(&text, tokenizer), seq_len, batch_size, seed)
+        Self::from_tokens(tokenize_documents(&text, tokenizer, separator), seq_len, batch_size, seed)
     }
 
     /// Wraps an existing token stream.
@@ -83,10 +100,18 @@ impl TextDataset {
     }
 }
 
-/// Encodes blank-line-separated documents in parallel, appending `<EOS>` after each.
-pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer) -> Vec<u32> {
-    let docs: Vec<&str> = text.split("\n\n").map(str::trim).filter(|d| !d.is_empty()).collect();
-    let encoded: Vec<Vec<u32>> = docs.par_iter().map(|d| tokenizer.encode(d, false, true)).collect();
+/// Default document separator: a blank line.
+pub const DEFAULT_DOC_SEPARATOR: &str = "\n\n";
+
+/// Splits `text` on `separator`, trims each document and encodes them in parallel, wrapping
+/// each as `<BOS> … <EOS>`. Text inside a document, including blank lines when the
+/// separator is something else, is kept as is.
+///
+/// The leading `<BOS>` matches inference, where every prompt is encoded with `<BOS>`
+/// first; without it the model would start generation from a token it never trained on.
+pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer, separator: &str) -> Vec<u32> {
+    let docs: Vec<&str> = text.split(separator).map(str::trim).filter(|d| !d.is_empty()).collect();
+    let encoded: Vec<Vec<u32>> = docs.par_iter().map(|d| tokenizer.encode(d, true, true)).collect();
     let mut out = Vec::with_capacity(encoded.iter().map(Vec::len).sum());
     for e in encoded {
         out.extend(e);
@@ -189,6 +214,25 @@ impl AdamW {
     /// Number of steps taken.
     pub fn step_count(&self) -> u64 {
         self.t
+    }
+
+    /// First and second moment buffers, one per tracked parameter (same order).
+    pub fn moments(&self) -> (&[Vec<f32>], &[Vec<f32>]) {
+        (&self.m, &self.v)
+    }
+
+    /// Restores the step count and moment buffers saved from an optimizer that tracked
+    /// parameters of the same shapes, in the same order.
+    pub fn restore(&mut self, t: u64, m: Vec<Vec<f32>>, v: Vec<Vec<f32>>) -> Result<()> {
+        ensure!(m.len() == self.params.len() && v.len() == self.params.len(), "optimizer state has wrong parameter count");
+        for (i, p) in self.params.iter().enumerate() {
+            ensure!(
+                m[i].len() == p.numel() && v[i].len() == p.numel(),
+                "optimizer state for parameter {i} has wrong size"
+            );
+        }
+        (self.t, self.m, self.v) = (t, m, v);
+        Ok(())
     }
 
     /// One update with learning rate `lr`. Parameters without a gradient are left untouched.
@@ -329,24 +373,93 @@ pub const WEIGHTS_FILE: &str = "model.safetensors";
 /// File name of the configuration inside a checkpoint directory.
 pub const CONFIG_FILE: &str = "config.json";
 
+/// File name of the AdamW moments inside a checkpoint directory.
+pub const OPTIMIZER_FILE: &str = "optimizer.safetensors";
+/// File name of the training progress (step counts) inside a checkpoint directory.
+pub const TRAINER_STATE_FILE: &str = "trainer_state.json";
+
+/// Writes `bytes` to `path` atomically: a temporary file in the same directory is written,
+/// flushed to disk and renamed over `path`, and the directory is synced so the rename
+/// survives a power loss. A crash never leaves a truncated file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.file_name().context("checkpoint path has no file name")?.to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id())); // unique per writer process
+    let tmp = path.with_file_name(tmp_name);
+    let mut file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    file.write_all(bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// SafeTensors metadata key recording the training step a weights or optimizer file
+/// belongs to, so [`load_training_state`] can detect files from different saves.
+const STEP_METADATA_KEY: &str = "ferrum.step";
+
+/// Serializes named `f32` tensors (little-endian) as a SafeTensors file image, recording
+/// `step` in its metadata when given.
+fn serialize_f32_with_step(tensors: &[(String, Vec<usize>, &[f32])], step: Option<usize>) -> Result<Vec<u8>> {
+    let buffers: Vec<Vec<u8>> = tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
+    let views = tensors
+        .iter()
+        .zip(&buffers)
+        .map(|((name, shape, _), bytes)| Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let metadata = step.map(|s| std::collections::HashMap::from([(STEP_METADATA_KEY.to_string(), s.to_string())]));
+    Ok(safetensors::serialize(views, &metadata)?)
+}
+
+/// The training step recorded in a SafeTensors image's metadata, if any.
+fn recorded_step(bytes: &[u8]) -> Result<Option<usize>> {
+    let (_, meta) = SafeTensors::read_metadata(bytes).context("parsing safetensors header")?;
+    match meta.metadata().as_ref().and_then(|m| m.get(STEP_METADATA_KEY)) {
+        None => Ok(None),
+        Some(v) => Ok(Some(v.parse().with_context(|| format!("bad {STEP_METADATA_KEY} metadata `{v}`"))?)),
+    }
+}
+
+/// Reads exactly the tensors in `expected` (name, shape) from a SafeTensors image, rejecting
+/// missing, extra, mis-shaped or non-F32 tensors.
+fn deserialize_f32(bytes: &[u8], expected: &[(String, Vec<usize>)]) -> Result<Vec<Vec<f32>>> {
+    let st = SafeTensors::deserialize(bytes).context("parsing safetensors")?;
+    ensure!(st.names().len() == expected.len(), "file has {} tensors, expected {}", st.names().len(), expected.len());
+    expected
+        .iter()
+        .map(|(name, shape)| {
+            let view = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
+            if view.dtype() != Dtype::F32 {
+                bail!("tensor {name} has dtype {:?}, expected F32", view.dtype());
+            }
+            ensure!(view.shape() == shape.as_slice(), "tensor {name}: shape {:?} != {:?}", view.shape(), shape);
+            Ok(view.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        })
+        .collect()
+}
+
 /// Writes `config.json` and `model.safetensors` (all named parameters, F32 LE) into `dir`.
+/// Each file is replaced atomically, so an interrupted save leaves the previous file intact.
 pub fn save_checkpoint(dir: &Path, model: &FerrumForCausalLM) -> Result<()> {
+    save_checkpoint_at(dir, model, None)
+}
+
+/// [`save_checkpoint`] that records the training `step` in the weights' metadata.
+fn save_checkpoint_at(dir: &Path, model: &FerrumForCausalLM, step: Option<usize>) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let config = serde_json::to_string_pretty(&model.config)?;
-    std::fs::write(dir.join(CONFIG_FILE), config).context("writing config.json")?;
+    write_atomic(&dir.join(CONFIG_FILE), config.as_bytes())?;
 
     let named = model.named_parameters();
-    let buffers: Vec<(String, Vec<usize>, Vec<u8>)> = named
-        .iter()
-        .map(|(name, t)| (name.clone(), t.shape(), t.data().iter().flat_map(|v| v.to_le_bytes()).collect()))
-        .collect();
-    let views = buffers
-        .iter()
-        .map(|(name, shape, bytes)| Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?)))
-        .collect::<Result<Vec<_>>>()?;
-    safetensors::serialize_to_file(views, &None, &dir.join(WEIGHTS_FILE))
-        .with_context(|| format!("writing {}", dir.join(WEIGHTS_FILE).display()))?;
-    Ok(())
+    let guards: Vec<_> = named.iter().map(|(_, t)| t.data()).collect();
+    let tensors: Vec<(String, Vec<usize>, &[f32])> =
+        named.iter().zip(&guards).map(|((name, t), d)| (name.clone(), t.shape(), &d[..])).collect();
+    write_atomic(&dir.join(WEIGHTS_FILE), &serialize_f32_with_step(&tensors, step)?)
 }
 
 /// Loads a checkpoint written by [`save_checkpoint`]. Every parameter must be present with
@@ -355,34 +468,144 @@ pub fn load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM> {
     let config_json = std::fs::read_to_string(dir.join(CONFIG_FILE))
         .with_context(|| format!("reading {}", dir.join(CONFIG_FILE).display()))?;
     let config: ModelConfig = serde_json::from_str(&config_json).context("parsing config.json")?;
-    let model = FerrumForCausalLM::new(config, 0)?;
+    // The weights are overwritten below, so skip the random initialisation.
+    let model = FerrumForCausalLM::zeros(config)?;
 
     let bytes = std::fs::read(dir.join(WEIGHTS_FILE))
         .with_context(|| format!("reading {}", dir.join(WEIGHTS_FILE).display()))?;
-    let st = SafeTensors::deserialize(&bytes).context("parsing safetensors")?;
     let named = model.named_parameters();
-    ensure!(
-        st.names().len() == named.len(),
-        "checkpoint has {} tensors, model expects {}",
-        st.names().len(),
-        named.len()
-    );
-    for (name, param) in &named {
-        let view = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
-        if view.dtype() != Dtype::F32 {
-            bail!("tensor {name} has dtype {:?}, expected F32", view.dtype());
-        }
-        ensure!(view.shape() == param.shape().as_slice(), "tensor {name}: shape {:?} != {:?}", view.shape(), param.shape());
-        let values: Vec<f32> =
-            view.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        param.copy_from_slice(&values);
+    let expected: Vec<(String, Vec<usize>)> = named.iter().map(|(n, t)| (n.clone(), t.shape())).collect();
+    let values = deserialize_f32(&bytes, &expected).context("loading model weights")?;
+    for ((_, param), v) in named.iter().zip(values) {
+        param.copy_from_slice(&v);
     }
     Ok(model)
+}
+
+/// Directory (inside a checkpoint directory) holding the resumable training state.
+pub const TRAIN_STATE_DIR: &str = "train-state";
+/// File inside [`TRAIN_STATE_DIR`] naming the newest complete save, e.g. `step-200`.
+pub const LATEST_FILE: &str = "LATEST";
+
+/// Saves everything needed to resume training into `dir`.
+///
+/// The resumable set (weights, AdamW moments and `trainer_state.json`) goes into a fresh
+/// `train-state/step-<step>-<pid>/` directory. Only once all three files are on disk is
+/// `train-state/LATEST` atomically switched to name it, and older step directories are
+/// removed. A crash at any point therefore leaves `LATEST` naming a complete save: the
+/// new one or the previous one. Afterwards the weights are also written to `dir` itself
+/// (as [`save_checkpoint`]) for `chat` and [`load_checkpoint`].
+pub fn save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, step: usize) -> Result<()> {
+    let state_root = dir.join(TRAIN_STATE_DIR);
+    // The pid keeps the name unique even when a new run reuses an old output directory.
+    let name = format!("step-{step}-{}", std::process::id());
+    let step_dir = state_root.join(&name);
+    if step_dir.exists() {
+        // Left over from an interrupted save of the same step; LATEST never names it
+        // (if it did, the step would be complete and training would not redo it).
+        let latest = std::fs::read_to_string(state_root.join(LATEST_FILE)).unwrap_or_default();
+        ensure!(latest.trim() != name, "refusing to overwrite the current training state {}", step_dir.display());
+        std::fs::remove_dir_all(&step_dir).with_context(|| format!("removing {}", step_dir.display()))?;
+    }
+    std::fs::create_dir_all(&step_dir).with_context(|| format!("creating {}", step_dir.display()))?;
+
+    save_checkpoint_at(&step_dir, model, Some(step))?;
+    let named = model.named_parameters();
+    let (m, v) = opt.moments();
+    ensure!(m.len() == named.len(), "optimizer tracks {} tensors, model has {}", m.len(), named.len());
+    let mut tensors = Vec::with_capacity(2 * named.len());
+    for ((name, t), (mi, vi)) in named.iter().zip(m.iter().zip(v)) {
+        tensors.push((format!("{name}.exp_avg"), t.shape(), mi.as_slice()));
+        tensors.push((format!("{name}.exp_avg_sq"), t.shape(), vi.as_slice()));
+    }
+    write_atomic(&step_dir.join(OPTIMIZER_FILE), &serialize_f32_with_step(&tensors, Some(step))?)?;
+    let state = serde_json::json!({ "step": step, "optimizer_steps": opt.step_count() });
+    write_atomic(&step_dir.join(TRAINER_STATE_FILE), serde_json::to_string_pretty(&state)?.as_bytes())?;
+
+    // Commit point: every file of the new set is synced, so switch LATEST to it.
+    write_atomic(&state_root.join(LATEST_FILE), name.as_bytes())?;
+
+    // Best-effort cleanup of superseded saves and interrupted ones.
+    for entry in std::fs::read_dir(&state_root)?.flatten() {
+        let file_name = entry.file_name();
+        let other = file_name.to_string_lossy();
+        if other != name && other.starts_with("step-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    save_checkpoint_at(dir, model, Some(step))
+}
+
+/// Restores the training state saved by [`save_training_state`] into `model` (weights)
+/// and `opt` (AdamW moments, which must track `model.parameters()`), and returns the
+/// number of completed steps. `model` must have the checkpoint's configuration, e.g. from
+/// [`load_checkpoint`] on the same `dir`; its weights are replaced by the saved set's.
+pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut AdamW) -> Result<usize> {
+    let state_root = dir.join(TRAIN_STATE_DIR);
+    let latest_path = state_root.join(LATEST_FILE);
+    let latest = std::fs::read_to_string(&latest_path).with_context(|| {
+        format!("reading {} (no resumable training state in {})", latest_path.display(), dir.display())
+    })?;
+    let name = latest.trim();
+    ensure!(
+        name.strip_prefix("step-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'-')),
+        "{}: `{name}` is not a step directory (corrupt file?)",
+        latest_path.display()
+    );
+    let step_dir = state_root.join(name);
+
+    let path = step_dir.join(TRAINER_STATE_FILE);
+    let json = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let state: serde_json::Value = serde_json::from_str(&json).context("parsing trainer_state.json")?;
+    let field = |k: &str| state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"));
+    let (step, opt_steps) = (field("step")? as usize, field("optimizer_steps")?);
+    // AdamW's bias correction computes β^t with an i32 exponent; larger counts are corrupt.
+    ensure!(
+        opt_steps <= i32::MAX as u64,
+        "trainer_state.json: optimizer_steps {opt_steps} is out of range (corrupt file?)"
+    );
+
+    let read = |file: &str| {
+        let p = step_dir.join(file);
+        std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+    };
+    let (weights, moments) = (read(WEIGHTS_FILE)?, read(OPTIMIZER_FILE)?);
+    // Defence in depth: the three files must come from the same save.
+    let (weights_step, opt_step) = (recorded_step(&weights)?, recorded_step(&moments)?);
+    ensure!(
+        weights_step == Some(step) && opt_step == Some(step),
+        "training state in {} is inconsistent: trainer_state.json is at step {step}, {WEIGHTS_FILE} at {}, \
+         {OPTIMIZER_FILE} at {}",
+        step_dir.display(),
+        weights_step.map_or("no recorded step".into(), |s| s.to_string()),
+        opt_step.map_or("no recorded step".into(), |s| s.to_string()),
+    );
+
+    let named = model.named_parameters();
+    let param_shapes: Vec<(String, Vec<usize>)> = named.iter().map(|(n, t)| (n.clone(), t.shape())).collect();
+    let params = deserialize_f32(&weights, &param_shapes).context("loading model weights")?;
+    let mut expected = Vec::with_capacity(2 * named.len());
+    for (name, shape) in &param_shapes {
+        expected.push((format!("{name}.exp_avg"), shape.clone()));
+        expected.push((format!("{name}.exp_avg_sq"), shape.clone()));
+    }
+    let mut values = deserialize_f32(&moments, &expected).context("loading optimizer state")?.into_iter();
+    let (mut m, mut v) = (Vec::with_capacity(named.len()), Vec::with_capacity(named.len()));
+    while let (Some(mi), Some(vi)) = (values.next(), values.next()) {
+        m.push(mi);
+        v.push(vi);
+    }
+    opt.restore(opt_steps, m, v)?;
+    for ((_, param), values) in named.iter().zip(params) {
+        param.copy_from_slice(&values);
+    }
+    Ok(step)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_tokenizer::BOS_ID;
 
     #[test]
     fn dataset_batches_are_shifted_windows() {
@@ -414,16 +637,38 @@ mod tests {
     }
 
     #[test]
-    fn dataset_from_file_inserts_eos_between_documents() {
+    fn dataset_from_file_wraps_documents_in_bos_eos() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corpus.txt");
         std::fs::write(&path, "first doc line\nstill first\n\nsecond doc\n\n\n").unwrap();
         let tok = ByteLevelBpeTokenizer::new();
         let ds = TextDataset::from_file(&path, &tok, 4, 1, 0).unwrap();
-        let eos: Vec<usize> = ds.tokens().iter().enumerate().filter(|(_, &t)| t == EOS_ID).map(|(i, _)| i).collect();
-        assert_eq!(eos.len(), 2);
+        let positions = |id: u32| -> Vec<usize> {
+            ds.tokens().iter().enumerate().filter(|(_, &t)| t == id).map(|(i, _)| i).collect()
+        };
+        let (bos, eos) = (positions(BOS_ID), positions(EOS_ID));
+        assert_eq!((bos.len(), eos.len()), (2, 2));
+        // The stream starts with <BOS>, ends with <EOS>, and each <EOS> is followed by <BOS>.
+        assert_eq!(bos[0], 0);
         assert_eq!(*eos.last().unwrap(), ds.num_tokens() - 1);
+        assert_eq!(bos[1], eos[0] + 1);
+        // Inference encodes prompts the same way, so a prompt matches a document's prefix.
+        let prompt = tok.encode("second doc", true, false);
+        assert_eq!(&ds.tokens()[bos[1]..bos[1] + prompt.len()], prompt.as_slice());
         assert_eq!(tok.decode(ds.tokens()), "first doc line\nstill firstsecond doc");
+    }
+
+    #[test]
+    fn custom_separator_keeps_paragraph_breaks_inside_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.txt");
+        std::fs::write(&path, "para one\n\npara two\n<|endoftext|>\nnext doc\n").unwrap();
+        let tok = ByteLevelBpeTokenizer::new();
+        let ds = TextDataset::from_file_with_separator(&path, &tok, "<|endoftext|>", 4, 1, 0).unwrap();
+        let mut want = tok.encode("para one\n\npara two", true, true);
+        want.extend(tok.encode("next doc", true, true));
+        assert_eq!(ds.tokens(), want.as_slice());
+        assert!(TextDataset::from_file_with_separator(&path, &tok, "", 4, 1, 0).is_err());
     }
 
     #[test]
@@ -540,6 +785,107 @@ mod tests {
         let ids = [4u32, 8, 15, 16, 23, 42];
         let _g = ferrum_tensor::no_grad();
         assert_eq!(model.forward(&ids, 1, 6).to_vec(), loaded.forward(&ids, 1, 6).to_vec());
+    }
+
+    #[test]
+    fn checkpoint_saves_replace_files_atomically() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 3).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        save_checkpoint(dir.path(), &model).unwrap();
+        save_checkpoint(dir.path(), &model).unwrap(); // overwrite in place
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, vec![CONFIG_FILE, WEIGHTS_FILE], "no temporary files are left behind");
+        load_checkpoint(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn resumed_training_matches_uninterrupted_training() {
+        let cfg = ModelConfig::tiny_test();
+        let seq: Vec<u32> = (0..17).map(|i| ((i * 13 + 2) % 300) as u32).collect();
+        let (inputs, targets) = (&seq[..16], &seq[1..]);
+        let sched = CosineScheduler::new(3e-3, 3e-4, 2, 8);
+        let adam = AdamWConfig::default();
+        let run = |model: &FerrumForCausalLM, opt: &mut AdamW, steps: std::ops::Range<usize>| {
+            steps.map(|s| train_step(model, opt, inputs, targets, 1, 16, sched.lr(s), 1.0).loss).last().unwrap()
+        };
+
+        // Uninterrupted: 8 steps.
+        let full = FerrumForCausalLM::new(cfg.clone(), 5).unwrap();
+        let mut full_opt = AdamW::new(full.parameters(), adam);
+        let full_loss = run(&full, &mut full_opt, 0..8);
+
+        // Interrupted after 4 steps, saved, reloaded into fresh objects, then 4 more steps.
+        let dir = tempfile::tempdir().unwrap();
+        let first = FerrumForCausalLM::new(cfg, 5).unwrap();
+        let mut first_opt = AdamW::new(first.parameters(), adam);
+        run(&first, &mut first_opt, 0..4);
+        save_training_state(dir.path(), &first, &first_opt, 4).unwrap();
+        let resumed = load_checkpoint(dir.path()).unwrap();
+        let mut resumed_opt = AdamW::new(resumed.parameters(), adam);
+        let step = load_training_state(dir.path(), &resumed, &mut resumed_opt).unwrap();
+        assert_eq!((step, resumed_opt.step_count()), (4, 4));
+        let resumed_loss = run(&resumed, &mut resumed_opt, step..8);
+
+        assert_eq!(resumed_loss, full_loss, "resumed run must be bit-identical");
+        for ((name, a), (_, b)) in full.named_parameters().iter().zip(resumed.named_parameters()) {
+            assert_eq!(a.to_vec(), b.to_vec(), "{name} differs after resume");
+        }
+    }
+
+    #[test]
+    fn interrupted_save_resumes_from_the_previous_complete_one() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg, 6).unwrap();
+        let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
+        let (inputs, targets) = ([1u32, 2, 3, 4], [2u32, 3, 4, 5]);
+        train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        save_training_state(dir.path(), &model, &opt, 1).unwrap();
+        let saved_at_1: Vec<Vec<f32>> = model.parameters().iter().map(|p| p.to_vec()).collect();
+        let fresh = |m: &FerrumForCausalLM| AdamW::new(m.parameters(), AdamWConfig::default());
+        let state = dir.path().join(TRAIN_STATE_DIR);
+
+        let step_dir = |step: usize| state.join(format!("step-{step}-{}", std::process::id()));
+        // Crash during the step-2 save: its weights (and newer top-level weights) are on
+        // disk, but LATEST was never switched.
+        train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
+        std::fs::create_dir_all(step_dir(2)).unwrap();
+        save_checkpoint_at(&step_dir(2), &model, Some(2)).unwrap();
+        save_checkpoint(dir.path(), &model).unwrap();
+        let resumed = load_checkpoint(dir.path()).unwrap();
+        let mut resumed_opt = fresh(&resumed);
+        assert_eq!(load_training_state(dir.path(), &resumed, &mut resumed_opt).unwrap(), 1);
+        assert_eq!(resumed_opt.step_count(), 1);
+        let got: Vec<Vec<f32>> = resumed.parameters().iter().map(|p| p.to_vec()).collect();
+        assert_eq!(got, saved_at_1, "weights must come from the step-1 save, not the torn one");
+
+        // Redoing step 2 replaces the partial directory and cleans up step 1.
+        save_training_state(dir.path(), &model, &opt, 2).unwrap();
+        assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 2);
+        let mut entries: Vec<String> =
+            std::fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        entries.sort();
+        assert_eq!(entries, vec![LATEST_FILE.to_string(), format!("step-2-{}", std::process::id())]);
+
+        // Files from different saves inside one set are still rejected.
+        save_checkpoint_at(&step_dir(2), &model, Some(3)).unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+        save_training_state(dir.path(), &model, &opt, 3).unwrap();
+        // A corrupt optimizer step count or LATEST pointer is rejected up front.
+        std::fs::write(step_dir(3).join(TRAINER_STATE_FILE), r#"{"step": 3, "optimizer_steps": 18446744073709551615}"#)
+            .unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("out of range"), "{err:#}");
+        std::fs::write(state.join(LATEST_FILE), "../../etc").unwrap();
+        assert!(load_training_state(dir.path(), &model, &mut fresh(&model)).is_err());
+        // A plain checkpoint (no training state) is not resumable.
+        let plain = tempfile::tempdir().unwrap();
+        save_checkpoint(plain.path(), &model).unwrap();
+        let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
     }
 
     #[test]

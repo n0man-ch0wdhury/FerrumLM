@@ -347,6 +347,22 @@ pub mod device {
         }
     }
 
+    /// For tests that exercise the GPU: `true` if a GPU can be used. Otherwise prints why the
+    /// GPU part of `what` is skipped and returns `false` — or panics if the environment
+    /// variable `FERRUM_REQUIRE_GPU` is set (to anything but `0`), so CI machines that are
+    /// meant to have a GPU cannot pass by silently testing the CPU twice.
+    pub fn gpu_for_test(what: &str) -> bool {
+        if gpu().is_some() {
+            return true;
+        }
+        let reason = gpu_unavailable_reason().unwrap_or_default();
+        if std::env::var("FERRUM_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0") {
+            panic!("FERRUM_REQUIRE_GPU is set but the GPU is unavailable for {what}: {reason}");
+        }
+        eprintln!("skipping GPU part of {what}: {reason}");
+        false
+    }
+
     /// Reports (once per process) that an operation fell back from GPU to CPU.
     pub(crate) fn warn_fallback(e: &GpuError) {
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -1625,9 +1641,18 @@ mod tests {
         let _ = Tensor::new(vec![1.0; 5], &[2, 3]);
     }
 
+    /// The devices a test should cover: the CPU, plus the GPU when one is usable.
+    fn test_devices(what: &str) -> Vec<device::Device> {
+        let mut devices = vec![device::Device::Cpu];
+        if device::gpu_for_test(what) {
+            devices.push(device::Device::Gpu);
+        }
+        devices
+    }
+
     #[test]
     fn gemm_matches_naive_for_all_transpose_combinations() {
-        for dev in [device::Device::Cpu, device::Device::Gpu] {
+        for dev in test_devices("gemm_matches_naive_for_all_transpose_combinations") {
             device::with_device(dev, || {
                 for m in [5, 1, 70] {
                     check_gemm_shape(m, 7, 3);
@@ -1645,7 +1670,7 @@ mod tests {
         for i in 0..batch {
             kernels::gemm_cpu(m, k, n, &a[i * m * k..], false, &b[i * n * k..], true, &mut want[i * m * n..], false);
         }
-        for dev in [device::Device::Cpu, device::Device::Gpu] {
+        for dev in test_devices("batched_gemm_matches_per_batch_gemm_on_both_devices") {
             let mut got = vec![0.0; batch * m * n];
             device::with_device(dev, || kernels::batched_gemm(batch, m, k, n, &a, false, &b, true, &mut got, false));
             for (g, w) in got.iter().zip(&want) {
@@ -1656,7 +1681,7 @@ mod tests {
 
     #[test]
     fn matmul_gradients_on_cpu_and_gpu() {
-        for dev in [device::Device::Cpu, device::Device::Gpu] {
+        for dev in test_devices("matmul_gradients_on_cpu_and_gpu") {
             device::with_device(dev, || {
                 let a = param(&[2, 3, 5], 62);
                 let b = param(&[5, 4], 63);

@@ -16,7 +16,9 @@ use ferrum_infer::{InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
-use ferrum_train::{load_checkpoint, save_checkpoint, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset};
+use ferrum_train::{
+    load_checkpoint, load_training_state, save_training_state, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset,
+};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -162,6 +164,15 @@ struct PretrainArgs {
     /// Seed for initialisation and batch sampling.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// String that separates documents in --data (default: a blank line). Use one that never
+    /// appears inside a document, such as `<|endoftext|>`, to train on paragraph breaks.
+    /// A literal `\n` in the value stands for a newline.
+    #[arg(long, default_value = ferrum_train::DEFAULT_DOC_SEPARATOR)]
+    doc_separator: String,
+    /// Continue from the weights, optimizer state and step saved in --out-dir.
+    /// --steps is the total for the whole run, including the steps already done.
+    #[arg(long)]
+    resume: bool,
 }
 
 fn pretrain(a: PretrainArgs) -> Result<()> {
@@ -171,8 +182,29 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     cfg.vocab_size = tok.vocab_size();
     ensure!(a.seq_len <= cfg.max_seq_len, "--seq-len {} exceeds the {} context of {}", a.seq_len, cfg.max_seq_len, a.preset);
 
-    let mut data = TextDataset::from_file(&a.data, &tok, a.seq_len, a.batch_size, a.seed)?;
-    let model = FerrumForCausalLM::new(cfg.clone(), a.seed)?;
+    let (model, mut opt, start_step) = if a.resume {
+        let model = load_checkpoint(&a.out_dir).with_context(|| format!("resuming from {}", a.out_dir.display()))?;
+        ensure!(
+            model.config == cfg,
+            "checkpoint in {} does not match preset {} with this tokenizer",
+            a.out_dir.display(),
+            a.preset
+        );
+        let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
+        let step = load_training_state(&a.out_dir, &model, &mut opt)?;
+        ensure!(step < a.steps, "checkpoint already completed {step} of --steps {}", a.steps);
+        eprintln!("resuming from step {step} of {}", a.steps);
+        (model, opt, step)
+    } else {
+        let model = FerrumForCausalLM::new(cfg.clone(), a.seed)?;
+        let opt = AdamW::new(model.parameters(), AdamWConfig::default());
+        (model, opt, 0)
+    };
+    // A resumed run draws a fresh batch stream (seeded by the start step) rather than
+    // replaying the batches the interrupted run would have seen.
+    let data_seed = a.seed.wrapping_add(start_step as u64);
+    let separator = a.doc_separator.replace("\\n", "\n");
+    let mut data = TextDataset::from_file_with_separator(&a.data, &tok, &separator, a.seq_len, a.batch_size, data_seed)?;
     eprintln!(
         "preset {} | {:.2}M params | vocab {} | {} corpus tokens | batch {}x{}",
         a.preset,
@@ -185,18 +217,17 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
 
     let warmup = ((a.steps as f32) * 0.05).ceil() as usize;
     let sched = CosineScheduler::new(a.lr, a.min_lr, warmup, a.steps);
-    let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
     let tokens_per_step = (a.batch_size * a.seq_len) as f64;
     let start = Instant::now();
     let mut window = Instant::now();
-    let mut last_logged = 0;
-    for step in 0..a.steps {
+    let mut last_logged = start_step;
+    for step in start_step..a.steps {
         let (inputs, targets) = data.next_batch();
         let lr = sched.lr(step);
         let stats = train_step(&model, &mut opt, &inputs, &targets, a.batch_size, a.seq_len, lr, a.clip);
         ensure!(stats.loss.is_finite(), "loss diverged at step {step}");
         let done = step + 1;
-        if done % a.log_every.max(1) == 0 || done == a.steps || step == 0 {
+        if done % a.log_every.max(1) == 0 || done == a.steps || step == start_step {
             let tok_s = tokens_per_step * (done - last_logged) as f64 / window.elapsed().as_secs_f64();
             last_logged = done;
             println!(
@@ -206,12 +237,18 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
             window = Instant::now();
         }
         if a.save_every > 0 && done % a.save_every == 0 && done != a.steps {
-            save_checkpoint(&a.out_dir, &model)?;
+            save_training_state(&a.out_dir, &model, &opt, done)?;
             eprintln!("checkpoint saved to {} at step {done}", a.out_dir.display());
         }
     }
-    save_checkpoint(&a.out_dir, &model)?;
-    println!("trained {} steps in {:.1}s; checkpoint written to {}", a.steps, start.elapsed().as_secs_f64(), a.out_dir.display());
+    save_training_state(&a.out_dir, &model, &opt, a.steps)?;
+    println!(
+        "trained steps {}..{} in {:.1}s; checkpoint written to {}",
+        start_step + 1,
+        a.steps,
+        start.elapsed().as_secs_f64(),
+        a.out_dir.display()
+    );
     Ok(())
 }
 

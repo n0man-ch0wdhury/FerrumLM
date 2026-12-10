@@ -95,23 +95,39 @@ g_{2i+1} = −g'_{2i}·sin + g'_{2i+1}·cos
 
 ```text
 x: [B, T, d]
-Q = x Wq  → [B, T, H_q,  d_h] → RoPE → transpose → [B, H_q,  T, d_h]
-K = x Wk  → [B, T, H_kv, d_h] → RoPE → transpose → [B, H_kv, T, d_h]
-V = x Wv  → [B, T, H_kv, d_h]        → transpose → [B, H_kv, T, d_h]
+Q = x Wq  → [B, T, H_q,  d_h] → RoPE
+K = x Wk  → [B, T, H_kv, d_h] → RoPE
+V = x Wv  → [B, T, H_kv, d_h]
 
-K, V ← repeat_interleave(axis=1, n_rep = H_q / H_kv)     → [B, H_q, T, d_h]
-
-S = Q Kᵀ / √d_h + M              M[t, s] = 0 if s ≤ t else −∞   (causal)
-P = softmax(S)                    (last dim)
-O = P V → transpose → [B, T, H_q·d_h] → O Wo → [B, T, d]
+for each batch b and query head h (KV head g = h / n_rep):     causal_attention(Q, K, V)
+    S = Q_h K_gᵀ / √d_h          masked: S[t, s] for s > t is never used   (causal)
+    P = softmax(S[t, 0..=t])     per row t; P[t, s] = 0 for s > t
+    O_h = P V_g
+O → [B, T, H_q·d_h] → O Wo → [B, T, d]
 ```
+
+On the training graph, attention is one fused op, `causal_attention`, with an analytical
+backward pass:
+
+```text
+dV_g += Pᵀ dO_h      dP = dO_h V_gᵀ      dS = P ⊙ (dP − rowsum(dP ⊙ P)) / √d_h
+dQ_h  = dS K_g       dK_g += dSᵀ Q_h
+```
+
+It reads Q/K/V in their `[B, T, H, d_h]` layout and maps query heads to KV heads by index.
+So it needs no transposes, no `repeat_interleave` and no mask tensor. It saves only `P` for
+the backward pass, one `[B, H_q, T, T]` tensor where the composed version held several.
+On the nano preset at batch 4 × 256 tokens, peak memory drops from 689 MB to 488 MB.
+Batch-heads run in parallel. The backward pass runs one task per (batch, KV head), so the
+query heads sharing a KV head accumulate its gradient without locking.
 
 Query head `h` reads KV head `h / n_rep` (integer division). For Nano, 6 query heads share
 2 KV heads (`n_rep = 3`). That cuts K/V projection parameters and KV-cache memory by 3×
 compared with MHA, with little loss in quality.
 
-The causal mask uses `−∞`. Because the row max is subtracted before `exp`, masked entries
-become exactly `0`, and the diagonal guarantees every row has at least one finite entry.
+The softmax runs only over the live prefix `0..=t` of each row, which always contains the
+diagonal. Future positions get probability exactly `0`. (`causal_mask(t)`, the additive
+`0 / −∞` mask, is still available for building attention from individual ops.)
 
 ### KV-cache integration
 
@@ -165,7 +181,11 @@ FerrumForCausalLM(ids: [B, T]):
 * Shape tests: block output `[B, T, d]`, model logits `[B, T, V]`.
 * RoPE: preserves norms, rotation at position 0 is the identity, and the relative-position
   property `⟨R_p q, R_s k⟩ = ⟨R_{p+δ} q, R_{s+δ} k⟩`.
-* GQA: `repeat_interleave` head mapping. With `H_kv = H_q` it matches plain MHA.
+* GQA: matches a naive loop reference with the `h / n_rep` head mapping. With `H_kv = H_q`
+  it matches plain MHA.
+* Fused attention: forward and all three input gradients match the unfused composition
+  (transpose, `repeat_interleave`, matmul, mask, softmax) for several head layouts, and
+  pass a finite-difference check.
 * Causality: changing a future token does not change past logits.
 * Backward: every parameter receives a finite, non-zero gradient. RMSNorm and RoPE
   gradients match finite differences.

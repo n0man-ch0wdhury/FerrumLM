@@ -12,19 +12,26 @@ corpus.txt ─▶ TextDataset ─▶ (input_ids, target_ids) [B,T]
                                    │
                clip_grad_norm(1.0) ─▶ lr = CosineScheduler(step) ─▶ AdamW.step ─▶ zero_grad
                                    │
-                    every N steps / at the end: save_checkpoint(dir)
+          every N steps / at the end: save_training_state(dir)   (--resume reloads it)
 ```
 
 ## 1. `TextDataset`: streaming next-token batches
 
 ```rust
 TextDataset::from_file(path, &tokenizer, seq_len, batch_size, seed) -> Result<Self>
+TextDataset::from_file_with_separator(path, &tokenizer, separator, seq_len, batch_size, seed) -> Result<Self>
 TextDataset::from_tokens(tokens: Vec<u32>, seq_len, batch_size, seed) -> Result<Self>
 dataset.next_batch() -> (Vec<u32> /*inputs B·T*/, Vec<u32> /*targets B·T*/)
 ```
 
-The file is encoded once into one contiguous `Vec<u32>` stream. Lines are joined, and an
-`<EOS>` (257) is inserted at every blank-line document boundary. Each sample is a window
+The file is encoded once into one contiguous `Vec<u32>` stream. It is split into documents
+on a separator, by default a blank line (`DEFAULT_DOC_SEPARATOR = "\n\n"`). Each trimmed
+document is wrapped as `<BOS>` (256) … `<EOS>` (257). With the default separator the model
+never sees a blank line, so it cannot learn paragraph breaks. For corpora with multi-paragraph
+documents, delimit them with a string that never appears inside one and pass it as
+`pretrain --doc-separator '<|endoftext|>'`, which keeps blank lines inside documents. The leading
+`<BOS>` matches inference, which encodes every prompt with `<BOS>` first, so generation
+starts from a token the model was trained on. Each sample is a window
 of `T + 1` tokens starting at a random offset `o`:
 
 ```text
@@ -141,6 +148,8 @@ vector is preserved. The returned norm is logged and is a useful early sign of d
 ```rust
 save_checkpoint(dir: &Path, model: &FerrumForCausalLM) -> Result<()>
 load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM>
+save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, step: usize) -> Result<()>
+load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut AdamW) -> Result<usize>
 ```
 
 * `config.json`: pretty-printed `ModelConfig`.
@@ -151,9 +160,45 @@ The SafeTensors layout is an 8-byte little-endian header length, then a JSON hea
 `{name: {dtype, shape, data_offsets}}`, then raw tensor bytes. It is safe to memory-map,
 and loading it never runs code.
 
-`load_checkpoint` reads the config, builds a model with that config, and then copies each
-named tensor in. It checks every shape. A missing tensor, an unexpected tensor, or a shape
+`load_checkpoint` reads the config, builds a zero-initialised model with that config
+(`FerrumForCausalLM::zeros`, which skips random sampling), and then copies each named
+tensor in. It checks every shape. A missing tensor, an unexpected tensor, or a shape
 mismatch is a hard error, never a silent partial load.
+
+**Atomic writes.** Each file is written to `<name>.<pid>.tmp`, flushed with `fsync`, and
+renamed over the old file, and then the directory is synced. A crash during a periodic
+save therefore never leaves a truncated file.
+
+**Resuming.** Atomic files alone are not enough: weights, moments and step must change
+together, or a crash between two renames resumes from newer weights with older moments.
+`save_training_state` therefore commits a whole set at once:
+
+```text
+<out-dir>/
+  config.json, model.safetensors        latest weights, for chat (written last)
+  train-state/
+    LATEST                              "step-200-<pid>", replaced atomically
+    step-200-<pid>/
+      model.safetensors                 weights
+      optimizer.safetensors             AdamW moments: <param>.exp_avg, <param>.exp_avg_sq
+      trainer_state.json                { "step": 200, "optimizer_steps": <AdamW t> }
+```
+
+The three files go into a new step directory and are synced. Only then is `LATEST`
+switched to name it, which is the commit point, and superseded step directories are
+deleted. A crash before the switch leaves `LATEST` on the previous complete save. A crash
+after it leaves the new one. Either way, `--resume` continues without losing the run; at
+worst it repeats one `--save-every` interval. The pid in the directory name keeps a new run
+in an old output directory from clashing with that directory's saves.
+
+`load_training_state` follows `LATEST` and restores the weights as well as the moments. As
+a second check, both SafeTensors files record their step in metadata (`ferrum.step`), and a
+set whose steps disagree is rejected as inconsistent. A corrupt `LATEST` or an
+out-of-range `optimizer_steps` is a clean error.
+
+`pretrain --resume` loads all of it from `--out-dir` and continues at the saved step.
+`--steps` is the total for the whole run, so the learning-rate schedule continues where it
+stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
 
 ## 7. Tests
 
@@ -169,3 +214,9 @@ mismatch is a hard error, never a silent partial load.
 * **Scheduler:** warmup is linear, the peak is `max_lr`, decay ends at `min_lr`, and the
   curve never increases after the peak.
 * **Clipping:** the post-clip global norm equals `max_norm`.
+* **Resume:** 4 steps, save, reload into fresh objects, then 4 more steps gives weights and
+  a loss bit-identical to 8 uninterrupted steps. Repeated saves leave no temporary files.
+  After a crash partway through a save, loading returns the previous save's step, weights
+  and moments, and the next save cleans up the partial directory.
+* **Documents:** each document is wrapped `<BOS> … <EOS>`, and a custom separator keeps
+  blank lines inside documents.

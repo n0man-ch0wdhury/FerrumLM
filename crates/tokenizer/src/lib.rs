@@ -8,7 +8,8 @@
 //!
 //! See `docs/02-tokenizer.md` for the full design.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -126,9 +127,11 @@ impl ByteLevelBpeTokenizer {
     /// Trains a tokenizer on `corpus` until the vocabulary reaches `vocab_size`
     /// (or no adjacent pairs remain, whichever comes first).
     ///
-    /// Word frequencies and per-merge pair frequencies are counted in parallel with Rayon
-    /// (per-thread maps, tree-reduced). Ties are broken by the smallest `(left, right)` pair,
-    /// so training is deterministic regardless of thread count.
+    /// Word and initial pair frequencies are counted in parallel with Rayon (per-thread
+    /// maps, tree-reduced). After each merge only the words containing the merged pair are
+    /// updated, so a merge costs time proportional to how often its pair occurs rather than
+    /// to the corpus size. Ties are broken by the smallest `(left, right)` pair, so training
+    /// is deterministic regardless of thread count.
     pub fn train(corpus: &str, vocab_size: usize) -> Self {
         let mut tok = Self::new();
         let num_merges = vocab_size.saturating_sub(FIRST_MERGE_ID as usize);
@@ -144,18 +147,65 @@ impl ByteLevelBpeTokenizer {
             .map(|(w, c)| (w.bytes().map(u32::from).collect(), c))
             .collect();
 
-        // 2. Greedy merge loop.
-        for _ in 0..num_merges {
-            let pair_counts = count_pairs(&words);
-            let best = pair_counts
-                .into_iter()
-                .max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)));
-            let Some(((left, right), _)) = best else { break };
+        // 2. Pair counts (in parallel), which words contain each pair, and a max-heap of
+        //    (count, smallest pair first) candidates.
+        let mut counts = count_pairs(&words);
+        let mut containing: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (i, (w, _)) in words.iter().enumerate() {
+            for pair in w.windows(2) {
+                let list = containing.entry((pair[0], pair[1])).or_default();
+                if list.last() != Some(&i) {
+                    list.push(i);
+                }
+            }
+        }
+        let mut heap: BinaryHeap<(u64, Reverse<(u32, u32)>)> = counts.iter().map(|(&p, &c)| (c, Reverse(p))).collect();
 
+        // 3. Greedy merge loop. Only words containing the merged pair are touched: their old
+        //    pairs are subtracted, the merge applied, and their new pairs added back. Heap
+        //    entries whose count is stale are skipped when popped (lazy deletion).
+        for _ in 0..num_merges {
+            let best = loop {
+                match heap.pop() {
+                    None => break None,
+                    Some((c, Reverse(pair))) if c > 0 && counts.get(&pair) == Some(&c) => break Some(pair),
+                    Some(_) => {}
+                }
+            };
+            let Some((left, right)) = best else { break };
             let new_id = tok.push_merge(left, right);
-            words.par_iter_mut().for_each(|(w, _)| merge_pair_in_place(w, left, right, new_id));
-            // Single-symbol words can never contribute a pair again.
-            words.retain(|(w, _)| w.len() >= 2);
+
+            let mut touched: HashMap<(u32, u32), u64> = HashMap::new();
+            for i in containing.remove(&(left, right)).unwrap_or_default() {
+                let (w, c) = &mut words[i];
+                for pair in w.windows(2) {
+                    let key = (pair[0], pair[1]);
+                    *counts.get_mut(&key).expect("pair of a tracked word is counted") -= *c;
+                    touched.insert(key, 0);
+                }
+                merge_pair_in_place(w, left, right, new_id);
+                for pair in w.windows(2) {
+                    let key = (pair[0], pair[1]);
+                    *counts.entry(key).or_default() += *c;
+                    touched.insert(key, 0);
+                    if key.0 == new_id || key.1 == new_id {
+                        let list = containing.entry(key).or_default();
+                        if list.last() != Some(&i) {
+                            list.push(i);
+                        }
+                    }
+                }
+            }
+            counts.remove(&(left, right));
+            for key in touched.into_keys() {
+                match counts.get(&key) {
+                    Some(&0) => {
+                        counts.remove(&key);
+                    }
+                    Some(&c) => heap.push((c, Reverse(key))),
+                    None => {}
+                }
+            }
         }
         tok
     }
@@ -488,6 +538,40 @@ mod tests {
         let tok = ByteLevelBpeTokenizer::train("ab", 1000);
         assert_eq!(tok.vocab_size(), 260);
         assert_eq!(ByteLevelBpeTokenizer::train(CORPUS, 100).vocab_size(), 259);
+    }
+
+    /// The original algorithm: recount every pair from scratch for each merge.
+    fn train_by_full_recount(corpus: &str, vocab_size: usize) -> Vec<(u32, u32, u32)> {
+        let mut tok = ByteLevelBpeTokenizer::new();
+        let num_merges = vocab_size.saturating_sub(FIRST_MERGE_ID as usize);
+        let mut words: Vec<(Vec<u32>, u64)> = tok
+            .count_words(corpus)
+            .into_iter()
+            .filter(|(w, _)| w.len() >= 2)
+            .map(|(w, c)| (w.bytes().map(u32::from).collect(), c))
+            .collect();
+        for _ in 0..num_merges {
+            let best = count_pairs(&words).into_iter().max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)));
+            let Some(((left, right), _)) = best else { break };
+            let new_id = tok.push_merge(left, right);
+            words.iter_mut().for_each(|(w, _)| merge_pair_in_place(w, left, right, new_id));
+        }
+        tok.merges
+    }
+
+    #[test]
+    fn incremental_training_matches_full_recount() {
+        let corpora = [
+            CORPUS.repeat(7),
+            "aaaaaaaaaa aaaa aaa aa a bbbb abab ababab aabbaabb ".repeat(13),
+            "the the the then there these those 日本語 🦀🦀🦀 \n\t  ,,,..;;".repeat(11),
+        ];
+        for corpus in &corpora {
+            for vocab in [262, 300, 420, 800] {
+                let fast = ByteLevelBpeTokenizer::train(corpus, vocab);
+                assert_eq!(fast.merges(), train_by_full_recount(corpus, vocab).as_slice(), "vocab {vocab}");
+            }
+        }
     }
 
     #[test]

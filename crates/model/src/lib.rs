@@ -156,12 +156,19 @@ impl ModelConfig {
 /// Seeded Gaussian initialiser (Box–Muller over `StdRng`).
 pub struct Initializer {
     rng: StdRng,
+    /// Produce zeros instead of samples (for models whose weights are loaded afterwards).
+    zeros: bool,
 }
 
 impl Initializer {
     /// Creates an initialiser with a fixed seed.
     pub fn new(seed: u64) -> Self {
-        Self { rng: StdRng::seed_from_u64(seed) }
+        Self { rng: StdRng::seed_from_u64(seed), zeros: false }
+    }
+
+    /// An initialiser whose [`Self::normal`] returns zeros without sampling.
+    pub fn zeros() -> Self {
+        Self { rng: StdRng::seed_from_u64(0), zeros: true }
     }
 
     /// One sample from `N(0, 1)`.
@@ -174,6 +181,9 @@ impl Initializer {
 
     /// A trainable tensor with i.i.d. `N(0, std²)` entries.
     pub fn normal(&mut self, shape: &[usize], std: f32) -> Tensor {
+        if self.zeros {
+            return Tensor::zeros(shape).requires_grad(true);
+        }
         let n: usize = shape.iter().product();
         let data = (0..n).map(|_| self.standard_normal() * std).collect();
         Tensor::new(data, shape).requires_grad(true)
@@ -454,20 +464,132 @@ impl GroupedQueryAttention {
         assert_eq!(shape.len(), 3, "attention expects [B, T, d_model], got {shape:?}");
         let (b, t) = (shape[0], shape[1]);
         let (hq, hkv, dh) = (self.n_q_heads, self.n_kv_heads, self.d_head);
-        let n_rep = hq / hkv;
 
-        let q = rope.apply(&x.matmul(&self.wq).reshape(&[b, t, hq, dh]), 0).transpose(1, 2);
-        let mut k = rope.apply(&x.matmul(&self.wk).reshape(&[b, t, hkv, dh]), 0).transpose(1, 2);
-        let mut v = x.matmul(&self.wv).reshape(&[b, t, hkv, dh]).transpose(1, 2);
-        if n_rep > 1 {
-            k = k.repeat_interleave(1, n_rep);
-            v = v.repeat_interleave(1, n_rep);
-        }
-        // [B, H_q, T, T]
-        let scores = q.matmul(&k.transpose(2, 3)).scale(1.0 / (dh as f32).sqrt()).add(&causal_mask(t));
-        let out = scores.softmax().matmul(&v); // [B, H_q, T, d_head]
-        out.transpose(1, 2).reshape(&[b, t, hq * dh]).matmul(&self.wo)
+        let q = rope.apply(&x.matmul(&self.wq).reshape(&[b, t, hq, dh]), 0);
+        let k = rope.apply(&x.matmul(&self.wk).reshape(&[b, t, hkv, dh]), 0);
+        let v = x.matmul(&self.wv).reshape(&[b, t, hkv, dh]);
+        causal_attention(&q, &k, &v).matmul(&self.wo)
     }
+}
+
+/// Gradients produced by one (batch, KV head) task in [`causal_attention`]'s backward pass:
+/// the query heads sharing that KV head, then the K and V head.
+type HeadGroupGrads = (Vec<Vec<f32>>, Vec<f32>, Vec<f32>);
+
+/// Copies head `h` of batch element `bi` out of a `[B, T, heads, d_head]` buffer as `[T, d_head]`.
+fn gather_head(src: &[f32], bi: usize, t: usize, heads: usize, dh: usize, h: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(t * dh);
+    for i in 0..t {
+        out.extend_from_slice(&src[((bi * t + i) * heads + h) * dh..][..dh]);
+    }
+    out
+}
+
+/// Adds a `[T, d_head]` head back into a `[B, T, heads, d_head]` buffer.
+fn scatter_head(dst: &mut [f32], head: &[f32], bi: usize, t: usize, heads: usize, dh: usize, h: usize) {
+    for i in 0..t {
+        let row = &mut dst[((bi * t + i) * heads + h) * dh..][..dh];
+        row.iter_mut().zip(&head[i * dh..(i + 1) * dh]).for_each(|(d, s)| *d += s);
+    }
+}
+
+/// Fused causal grouped-query attention with an analytical backward pass.
+///
+/// `q` is `[B, T, H_q, d_head]`; `k` and `v` are `[B, T, H_kv, d_head]` with `H_kv` dividing
+/// `H_q` (query head `h` reads KV head `h / (H_q / H_kv)`). Returns `[B, T, H_q · d_head]`.
+///
+/// Compared with composing matmul, scale, mask, softmax and matmul ops, this keeps one
+/// `[B, H_q, T, T]` tensor (the probabilities saved for backward) instead of several, needs
+/// no causal-mask tensor, no repeated K/V and no transposes. Batch-heads run in parallel.
+/// Its matrix products use the CPU kernels.
+pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
+    use rayon::prelude::*;
+    let (qs, ks) = (q.shape(), k.shape());
+    assert!(qs.len() == 4 && ks.len() == 4, "causal_attention expects 4-D inputs, got {qs:?} and {ks:?}");
+    assert_eq!(v.shape(), ks, "k and v shapes differ");
+    let (b, t, hq, dh) = (qs[0], qs[1], qs[2], qs[3]);
+    let hkv = ks[2];
+    assert!(ks[0] == b && ks[1] == t && ks[3] == dh, "q {qs:?} and k {ks:?} are incompatible");
+    assert!(hkv > 0 && hq % hkv == 0, "H_q {hq} must be a multiple of H_kv {hkv}");
+    let n_rep = hq / hkv;
+    let scale = 1.0 / (dh as f32).sqrt();
+    let tt = t * t;
+
+    let mut probs = vec![0.0f32; b * hq * tt];
+    let heads: Vec<Vec<f32>> = {
+        let (qd, kd, vd) = (q.data(), k.data(), v.data());
+        probs
+            .par_chunks_mut(tt.max(1))
+            .enumerate()
+            .map(|(bh, p)| {
+                let (bi, h) = (bh / hq, bh % hq);
+                let kh = h / n_rep;
+                let (qh, kk, vv) =
+                    (gather_head(&qd, bi, t, hq, dh, h), gather_head(&kd, bi, t, hkv, dh, kh), gather_head(&vd, bi, t, hkv, dh, kh));
+                kernels::gemm_cpu(t, dh, t, &qh, false, &kk, true, p, false); // Q·Kᵀ
+                for (i, row) in p.chunks_mut(t).enumerate() {
+                    let live = &mut row[..=i];
+                    live.iter_mut().for_each(|s| *s *= scale);
+                    kernels::softmax_inplace(live);
+                    row[i + 1..].fill(0.0); // causal: future positions get zero weight
+                }
+                let mut o = vec![0.0; t * dh];
+                kernels::gemm_cpu(t, t, dh, p, false, &vv, false, &mut o, false); // P·V
+                o
+            })
+            .collect()
+    };
+    let mut out = vec![0.0; b * t * hq * dh];
+    for (bh, o) in heads.iter().enumerate() {
+        scatter_head(&mut out, o, bh / hq, t, hq, dh, bh % hq);
+    }
+
+    let inputs = vec![q.clone(), k.clone(), v.clone()];
+    Tensor::from_op(out, &[b, t, hq * dh], inputs, "causal_attention", move |g, inputs| {
+        let (qd, kd, vd) = (inputs[0].data(), inputs[1].data(), inputs[2].data());
+        // One task per (batch, KV head): it owns the gradients of that K/V head and of the
+        // query heads that share it.
+        let groups: Vec<HeadGroupGrads> = (0..b * hkv)
+            .into_par_iter()
+            .map(|bk| {
+                let (bi, kh) = (bk / hkv, bk % hkv);
+                let (kk, vv) = (gather_head(&kd, bi, t, hkv, dh, kh), gather_head(&vd, bi, t, hkv, dh, kh));
+                let (mut gk, mut gv) = (vec![0.0; t * dh], vec![0.0; t * dh]);
+                let mut gqs = Vec::with_capacity(n_rep);
+                let mut dp = vec![0.0; tt];
+                for h in kh * n_rep..(kh + 1) * n_rep {
+                    let p = &probs[(bi * hq + h) * tt..][..tt];
+                    let (qh, go) = (gather_head(&qd, bi, t, hq, dh, h), gather_head(g, bi, t, hq, dh, h));
+                    kernels::gemm_cpu(t, t, dh, p, true, &go, false, &mut gv, true); // dV += Pᵀ·dO
+                    kernels::gemm_cpu(t, dh, t, &go, false, &vv, true, &mut dp, false); // dP = dO·Vᵀ
+                    // dS = P ⊙ (dP − rowsum(dP ⊙ P)), times the score scale.
+                    for (prow, drow) in p.chunks(t).zip(dp.chunks_mut(t)) {
+                        let dot: f32 = prow.iter().zip(drow.iter()).map(|(a, b)| a * b).sum();
+                        for (d, &pv) in drow.iter_mut().zip(prow) {
+                            *d = pv * (*d - dot) * scale;
+                        }
+                    }
+                    let mut gq = vec![0.0; t * dh];
+                    kernels::gemm_cpu(t, t, dh, &dp, false, &kk, false, &mut gq, false); // dQ = dS·K
+                    kernels::gemm_cpu(t, t, dh, &dp, true, &qh, false, &mut gk, true); // dK += dSᵀ·Q
+                    gqs.push(gq);
+                }
+                (gqs, gk, gv)
+            })
+            .collect();
+        let mut gq = vec![0.0; qd.len()];
+        let (mut gk, mut gv) = (vec![0.0; kd.len()], vec![0.0; vd.len()]);
+        for (bk, (gqs, gkh, gvh)) in groups.iter().enumerate() {
+            let (bi, kh) = (bk / hkv, bk % hkv);
+            for (r, gqh) in gqs.iter().enumerate() {
+                scatter_head(&mut gq, gqh, bi, t, hq, dh, kh * n_rep + r);
+            }
+            scatter_head(&mut gk, gkh, bi, t, hkv, dh, kh);
+            scatter_head(&mut gv, gvh, bi, t, hkv, dh, kh);
+        }
+        let need = |i: usize| inputs[i].is_requires_grad();
+        vec![need(0).then_some(gq), need(1).then_some(gk), need(2).then_some(gv)]
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -538,8 +660,17 @@ pub struct FerrumForCausalLM {
 impl FerrumForCausalLM {
     /// Builds a randomly initialised model (seeded, reproducible).
     pub fn new(config: ModelConfig, seed: u64) -> Result<Self> {
+        Self::build(config, Initializer::new(seed))
+    }
+
+    /// Builds a model with zero linear weights and embeddings (unit norm gains), skipping
+    /// random sampling. Meant for loading a checkpoint, which overwrites every weight.
+    pub fn zeros(config: ModelConfig) -> Result<Self> {
+        Self::build(config, Initializer::zeros())
+    }
+
+    fn build(config: ModelConfig, mut init: Initializer) -> Result<Self> {
         config.validate()?;
-        let mut init = Initializer::new(seed);
         let embed_tokens = init.normal(&[config.vocab_size, config.d_model], INIT_STD);
         let layers = (0..config.n_layers).map(|_| TransformerBlock::new(&config, &mut init)).collect();
         let norm = RmsNorm::new(config.d_model, config.norm_eps);
@@ -973,6 +1104,58 @@ mod tests {
         for (a, b) in y.to_vec().iter().zip(&expect) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
+    }
+
+    /// The previous unfused graph composition of attention, used as a reference.
+    fn unfused_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
+        let (qs, ks) = (q.shape(), k.shape());
+        let (b, t, hq, dh, n_rep) = (qs[0], qs[1], qs[2], qs[3], qs[2] / ks[2]);
+        let q = q.transpose(1, 2);
+        let (mut k, mut v) = (k.transpose(1, 2), v.transpose(1, 2));
+        if n_rep > 1 {
+            k = k.repeat_interleave(1, n_rep);
+            v = v.repeat_interleave(1, n_rep);
+        }
+        let scores = q.matmul(&k.transpose(2, 3)).scale(1.0 / (dh as f32).sqrt()).add(&causal_mask(t));
+        scores.softmax().matmul(&v).transpose(1, 2).reshape(&[b, t, hq * dh])
+    }
+
+    #[test]
+    fn fused_attention_matches_unfused_graph() {
+        for (b, t, hq, hkv, dh) in [(2, 5, 4, 2, 6), (1, 1, 2, 1, 4), (3, 7, 3, 3, 2), (1, 9, 6, 2, 8)] {
+            let q = rand_tensor(&[b, t, hq, dh], 61);
+            let k = rand_tensor(&[b, t, hkv, dh], 62);
+            let v = rand_tensor(&[b, t, hkv, dh], 63);
+            let fused = causal_attention(&q, &k, &v);
+            let reference = unfused_attention(&q, &k, &v);
+            assert_eq!(fused.shape(), reference.shape());
+            for (a, r) in fused.to_vec().iter().zip(reference.to_vec()) {
+                assert!((a - r).abs() < 1e-5, "forward {a} vs {r} for {:?}", (b, t, hq, hkv, dh));
+            }
+            // Same gradients for every input under a random weighting of the output.
+            let w = Tensor::new(ferrum_tensor::gradcheck::pseudo_random(fused.numel(), 64), &fused.shape());
+            let grads = |f: &dyn Fn(&Tensor, &Tensor, &Tensor) -> Tensor| {
+                for x in [&q, &k, &v] {
+                    x.zero_grad();
+                }
+                f(&q, &k, &v).mul(&w).sum().backward();
+                [q.grad().unwrap(), k.grad().unwrap(), v.grad().unwrap()]
+            };
+            let (gf, gr) = (grads(&causal_attention), grads(&unfused_attention));
+            for (which, (a, r)) in ["q", "k", "v"].iter().zip(gf.iter().zip(&gr)) {
+                for (x, y) in a.iter().zip(r.iter()) {
+                    assert!((x - y).abs() < 1e-5, "d{which}: {x} vs {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_attention_gradients() {
+        let q = rand_tensor(&[2, 4, 4, 4], 71);
+        let k = rand_tensor(&[2, 4, 2, 4], 72);
+        let v = rand_tensor(&[2, 4, 2, 4], 73);
+        assert_grads(&[q, k, v], |t| causal_attention(&t[0], &t[1], &t[2]));
     }
 
     #[test]
