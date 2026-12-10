@@ -401,6 +401,70 @@ impl SwiGlu {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Grouped-query attention
+// ---------------------------------------------------------------------------------------------
+
+/// Multi-head attention where `n_q_heads / n_kv_heads` query heads share each KV head.
+#[derive(Clone)]
+pub struct GroupedQueryAttention {
+    /// `[d_model, H_q·d_head]`
+    pub wq: Tensor,
+    /// `[d_model, H_kv·d_head]`
+    pub wk: Tensor,
+    /// `[d_model, H_kv·d_head]`
+    pub wv: Tensor,
+    /// `[H_q·d_head, d_model]`
+    pub wo: Tensor,
+    d_model: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    d_head: usize,
+}
+
+/// Additive causal mask `[t, t]`: `0` on and below the diagonal, `−∞` above.
+pub fn causal_mask(t: usize) -> Tensor {
+    Tensor::from_fn(&[t, t], |i| if i % t > i / t { f32::NEG_INFINITY } else { 0.0 })
+}
+
+impl GroupedQueryAttention {
+    /// Initialises the projections; `wo` uses the depth-scaled std.
+    pub fn new(cfg: &ModelConfig, init: &mut Initializer) -> Self {
+        let resid_std = INIT_STD / (2.0 * cfg.n_layers as f32).sqrt();
+        Self {
+            wq: init.normal(&[cfg.d_model, cfg.q_dim()], INIT_STD),
+            wk: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
+            wv: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
+            wo: init.normal(&[cfg.q_dim(), cfg.d_model], resid_std),
+            d_model: cfg.d_model,
+            n_q_heads: cfg.n_q_heads,
+            n_kv_heads: cfg.n_kv_heads,
+            d_head: cfg.d_head(),
+        }
+    }
+
+    /// Graph path: causal self-attention over `x` of shape `[B, T, d_model]`.
+    pub fn forward(&self, x: &Tensor, rope: &Rope) -> Tensor {
+        let shape = x.shape();
+        assert_eq!(shape.len(), 3, "attention expects [B, T, d_model], got {shape:?}");
+        let (b, t) = (shape[0], shape[1]);
+        let (hq, hkv, dh) = (self.n_q_heads, self.n_kv_heads, self.d_head);
+        let n_rep = hq / hkv;
+
+        let q = rope.apply(&x.matmul(&self.wq).reshape(&[b, t, hq, dh]), 0).transpose(1, 2);
+        let mut k = rope.apply(&x.matmul(&self.wk).reshape(&[b, t, hkv, dh]), 0).transpose(1, 2);
+        let mut v = x.matmul(&self.wv).reshape(&[b, t, hkv, dh]).transpose(1, 2);
+        if n_rep > 1 {
+            k = k.repeat_interleave(1, n_rep);
+            v = v.repeat_interleave(1, n_rep);
+        }
+        // [B, H_q, T, T]
+        let scores = q.matmul(&k.transpose(2, 3)).scale(1.0 / (dh as f32).sqrt()).add(&causal_mask(t));
+        let out = scores.softmax().matmul(&v); // [B, H_q, T, d_head]
+        out.transpose(1, 2).reshape(&[b, t, hq * dh]).matmul(&self.wo)
+    }
+}
+
 /// `1 / sqrt(mean(row²) + ε)`.
 #[inline]
 fn rms_inverse(row: &[f32], eps: f32) -> f32 {
@@ -551,6 +615,86 @@ mod tests {
         for w in [&ffn.w_gate, &ffn.w_up, &ffn.w_down] {
             assert!(w.grad().unwrap().iter().any(|g| *g != 0.0));
         }
+    }
+
+    /// Reference attention with explicit loops and the `h / n_rep` KV-head mapping.
+    fn naive_gqa(attn: &GroupedQueryAttention, rope: &Rope, x: &[f32], t: usize) -> Vec<f32> {
+        let (d, hq, hkv, dh) = (attn.d_model, attn.n_q_heads, attn.n_kv_heads, attn.d_head);
+        let proj = |w: &Tensor, cols: usize| {
+            let mut out = vec![0.0; t * cols];
+            kernels::gemm(t, d, cols, x, false, &w.data(), false, &mut out, false);
+            out
+        };
+        let (mut q, mut k, v) = (proj(&attn.wq, hq * dh), proj(&attn.wk, hkv * dh), proj(&attn.wv, hkv * dh));
+        rope.apply_rows(&mut q, t, hq, 0);
+        rope.apply_rows(&mut k, t, hkv, 0);
+        let mut o = vec![0.0; t * hq * dh];
+        for i in 0..t {
+            for h in 0..hq {
+                let kh = h / (hq / hkv);
+                let qi = &q[(i * hq + h) * dh..][..dh];
+                let mut sc: Vec<f32> =
+                    (0..=i).map(|j| dot(qi, &k[(j * hkv + kh) * dh..][..dh]) / (dh as f32).sqrt()).collect();
+                kernels::softmax_inplace(&mut sc);
+                for (j, p) in sc.iter().enumerate() {
+                    for c in 0..dh {
+                        o[(i * hq + h) * dh + c] += p * v[(j * hkv + kh) * dh + c];
+                    }
+                }
+            }
+        }
+        let mut out = vec![0.0; t * d];
+        kernels::gemm(t, hq * dh, d, &o, false, &attn.wo.data(), false, &mut out, false);
+        out
+    }
+
+    #[test]
+    fn gqa_matches_naive_reference() {
+        let cfg = ModelConfig::tiny_test(); // 4 Q heads, 2 KV heads
+        let attn = GroupedQueryAttention::new(&cfg, &mut Initializer::new(3));
+        let rope = Rope::new(cfg.d_head(), cfg.max_seq_len, cfg.rope_theta);
+        let x = Initializer::new(4).normal(&[1, 5, cfg.d_model], 1.0);
+        let y = attn.forward(&x, &rope);
+        assert_eq!(y.shape(), vec![1, 5, cfg.d_model]);
+        let expect = naive_gqa(&attn, &rope, &x.to_vec(), 5);
+        for (a, b) in y.to_vec().iter().zip(&expect) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn causal_mask_layout() {
+        assert_eq!(causal_mask(3).to_vec()[..3], [0.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(causal_mask(3).to_vec()[6..], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn gqa_is_causal() {
+        let cfg = ModelConfig::tiny_test();
+        let attn = GroupedQueryAttention::new(&cfg, &mut Initializer::new(5));
+        let rope = Rope::new(cfg.d_head(), cfg.max_seq_len, cfg.rope_theta);
+        let x = Initializer::new(6).normal(&[1, 4, cfg.d_model], 1.0);
+        let y1 = attn.forward(&x, &rope).to_vec();
+        // Perturb only the last token.
+        x.data_mut()[3 * cfg.d_model..].iter_mut().for_each(|v| *v += 1.0);
+        let y2 = attn.forward(&x, &rope).to_vec();
+        let past = 3 * cfg.d_model;
+        assert_eq!(y1[..past], y2[..past]);
+        assert_ne!(y1[past..], y2[past..]);
+    }
+
+    #[test]
+    fn gqa_gradients() {
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.d_model = 8;
+        cfg.n_q_heads = 2;
+        cfg.n_kv_heads = 1;
+        let attn = GroupedQueryAttention::new(&cfg, &mut Initializer::new(7));
+        let rope = Rope::new(cfg.d_head(), 16, cfg.rope_theta);
+        let x = Initializer::new(8).normal(&[2, 3, 8], 1.0);
+        let wk = attn.wk.clone();
+        let base = attn.clone();
+        assert_grads(&[x, wk], |t| GroupedQueryAttention { wk: t[1].clone(), ..base.clone() }.forward(&t[0], &rope));
     }
 
     #[test]
