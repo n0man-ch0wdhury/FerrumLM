@@ -50,6 +50,13 @@ pub mod kernels {
             }
             return;
         }
+        if m == 1 {
+            // Row-vector product (the decode hot path). SGEMM allocates packing buffers on
+            // every call, so a single row is handled here without touching the heap. A 1×k
+            // matrix has the same layout whether or not it is transposed.
+            gemv_row(k, n, &a[..k], b, b_trans, &mut c[..n], accumulate);
+            return;
+        }
         let (rsa, csa) = if a_trans { (1, m as isize) } else { (k as isize, 1) };
         let (rsb, csb) = if b_trans { (1, k as isize) } else { (n as isize, 1) };
         let beta = if accumulate { 1.0 } else { 0.0 };
@@ -72,6 +79,29 @@ pub mod kernels {
                 n as isize,
                 1,
             );
+        }
+    }
+
+    /// `c = x · op(B)` for a single row `x` (`[k]`), allocation-free.
+    fn gemv_row(k: usize, n: usize, x: &[f32], b: &[f32], b_trans: bool, c: &mut [f32], accumulate: bool) {
+        if !accumulate {
+            c.fill(0.0);
+        }
+        if b_trans {
+            // B stored [n, k]: each output is a contiguous dot product.
+            for (j, cj) in c.iter_mut().enumerate() {
+                let row = &b[j * k..(j + 1) * k];
+                *cj += row.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
+            }
+        } else {
+            // B stored [k, n]: accumulate scaled rows (streams B once, vectorises well).
+            for (p, &xp) in x.iter().enumerate() {
+                if xp == 0.0 {
+                    continue;
+                }
+                let row = &b[p * n..(p + 1) * n];
+                c.iter_mut().zip(row).for_each(|(cj, &w)| *cj += xp * w);
+            }
         }
     }
 
@@ -1396,7 +1426,12 @@ mod tests {
 
     #[test]
     fn gemm_matches_naive_for_all_transpose_combinations() {
-        let (m, k, n) = (5, 7, 3);
+        for m in [5, 1] {
+            check_gemm_shape(m, 7, 3);
+        }
+    }
+
+    fn check_gemm_shape(m: usize, k: usize, n: usize) {
         let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.37).sin()).collect();
         let b: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.71).cos()).collect();
         let expect = naive_matmul(m, k, n, &a, &b);
