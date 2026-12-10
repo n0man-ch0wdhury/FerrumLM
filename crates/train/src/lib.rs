@@ -83,10 +83,13 @@ impl TextDataset {
     }
 }
 
-/// Encodes blank-line-separated documents in parallel, appending `<EOS>` after each.
+/// Encodes blank-line-separated documents in parallel, wrapping each as `<BOS> … <EOS>`.
+///
+/// The leading `<BOS>` matches inference, where every prompt is encoded with `<BOS>`
+/// first; without it the model would start generation from a token it never trained on.
 pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer) -> Vec<u32> {
     let docs: Vec<&str> = text.split("\n\n").map(str::trim).filter(|d| !d.is_empty()).collect();
-    let encoded: Vec<Vec<u32>> = docs.par_iter().map(|d| tokenizer.encode(d, false, true)).collect();
+    let encoded: Vec<Vec<u32>> = docs.par_iter().map(|d| tokenizer.encode(d, true, true)).collect();
     let mut out = Vec::with_capacity(encoded.iter().map(Vec::len).sum());
     for e in encoded {
         out.extend(e);
@@ -383,6 +386,7 @@ pub fn load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_tokenizer::BOS_ID;
 
     #[test]
     fn dataset_batches_are_shifted_windows() {
@@ -414,15 +418,24 @@ mod tests {
     }
 
     #[test]
-    fn dataset_from_file_inserts_eos_between_documents() {
+    fn dataset_from_file_wraps_documents_in_bos_eos() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corpus.txt");
         std::fs::write(&path, "first doc line\nstill first\n\nsecond doc\n\n\n").unwrap();
         let tok = ByteLevelBpeTokenizer::new();
         let ds = TextDataset::from_file(&path, &tok, 4, 1, 0).unwrap();
-        let eos: Vec<usize> = ds.tokens().iter().enumerate().filter(|(_, &t)| t == EOS_ID).map(|(i, _)| i).collect();
-        assert_eq!(eos.len(), 2);
+        let positions = |id: u32| -> Vec<usize> {
+            ds.tokens().iter().enumerate().filter(|(_, &t)| t == id).map(|(i, _)| i).collect()
+        };
+        let (bos, eos) = (positions(BOS_ID), positions(EOS_ID));
+        assert_eq!((bos.len(), eos.len()), (2, 2));
+        // The stream starts with <BOS>, ends with <EOS>, and each <EOS> is followed by <BOS>.
+        assert_eq!(bos[0], 0);
         assert_eq!(*eos.last().unwrap(), ds.num_tokens() - 1);
+        assert_eq!(bos[1], eos[0] + 1);
+        // Inference encodes prompts the same way, so a prompt matches a document's prefix.
+        let prompt = tok.encode("second doc", true, false);
+        assert_eq!(&ds.tokens()[bos[1]..bos[1] + prompt.len()], prompt.as_slice());
         assert_eq!(tok.decode(ds.tokens()), "first doc line\nstill firstsecond doc");
     }
 

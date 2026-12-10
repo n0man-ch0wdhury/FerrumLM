@@ -23,8 +23,10 @@ TextDataset::from_tokens(tokens: Vec<u32>, seq_len, batch_size, seed) -> Result<
 dataset.next_batch() -> (Vec<u32> /*inputs B·T*/, Vec<u32> /*targets B·T*/)
 ```
 
-The file is encoded once into one contiguous `Vec<u32>` stream. Lines are joined, and an
-`<EOS>` (257) is inserted at every blank-line document boundary. Each sample is a window
+The file is encoded once into one contiguous `Vec<u32>` stream. Lines are joined, and each
+blank-line-separated document is wrapped as `<BOS>` (256) … `<EOS>` (257). The leading
+`<BOS>` matches inference, which encodes every prompt with `<BOS>` first, so generation
+starts from a token the model was trained on. Each sample is a window
 of `T + 1` tokens starting at a random offset `o`:
 
 ```text
