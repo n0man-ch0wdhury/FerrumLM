@@ -3,6 +3,7 @@
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
 //! * `chat`: stream a KV-cached completion from a checkpoint.
+//! * `bench`: measure prefill latency, decode throughput and KV-cache footprint.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use rand::{Rng, SeedableRng};
 use ferrum_infer::{InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
@@ -40,6 +42,24 @@ enum Command {
     Pretrain(PretrainArgs),
     /// Generate a streamed completion from a checkpoint.
     Chat(ChatArgs),
+    /// Benchmark prefill and decode on a randomly initialised model.
+    Bench(BenchArgs),
+}
+
+#[derive(Args)]
+struct BenchArgs {
+    /// Architecture preset: tiny, nano or small.
+    #[arg(long, default_value = "nano")]
+    preset: String,
+    /// Prompt length in tokens.
+    #[arg(long, default_value_t = 128)]
+    prompt_len: usize,
+    /// Tokens to generate.
+    #[arg(long, default_value_t = 128)]
+    gen_tokens: usize,
+    /// Seed for weights and the synthetic prompt.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
 }
 
 #[derive(Args)]
@@ -75,6 +95,7 @@ fn main() -> Result<()> {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
         Command::Pretrain(args) => pretrain(args),
         Command::Chat(args) => chat(args),
+        Command::Bench(args) => bench(args),
     }
 }
 
@@ -215,6 +236,71 @@ fn chat(a: ChatArgs) -> Result<()> {
         if stats.stopped_on_eos { " | stopped on <EOS>" } else { "" }
     );
     Ok(())
+}
+
+fn bench(a: BenchArgs) -> Result<()> {
+    let cfg = preset_config(&a.preset)?;
+    ensure!(a.prompt_len > 0, "--prompt-len must be positive");
+    ensure!(
+        a.prompt_len + a.gen_tokens <= cfg.max_seq_len,
+        "prompt ({}) + generated ({}) tokens exceed the {} context of {}",
+        a.prompt_len,
+        a.gen_tokens,
+        cfg.max_seq_len,
+        a.preset
+    );
+    let model = FerrumForCausalLM::new(cfg.clone(), a.seed)?;
+    let params = model.num_parameters();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(a.seed);
+    let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.gen_range(0..cfg.vocab_size as u32)).collect();
+    let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+
+    // Untimed warm-up: grows scratch to the prompt length and spins up worker threads.
+    engine.prefill_into(&prompt);
+
+    let t0 = Instant::now();
+    engine.prefill_into(&prompt);
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    for _ in 0..a.gen_tokens {
+        let next = engine.sample_current();
+        let pos = engine.cache().pos();
+        engine.decode_step_into(next, pos);
+    }
+    let decode_s = t1.elapsed().as_secs_f64();
+
+    let cache = engine.cache();
+    println!("preset            : {} ({:.2}M params, vocab {})", a.preset, params as f64 / 1e6, cfg.vocab_size);
+    println!("threads           : {}", available_threads());
+    println!(
+        "prefill           : {:.2} ms for {} tokens ({:.0} tok/s)",
+        prefill_ms,
+        a.prompt_len,
+        a.prompt_len as f64 / (prefill_ms / 1e3)
+    );
+    if a.gen_tokens > 0 {
+        println!(
+            "decode            : {:.1} tok/s ({:.2} ms/token over {} tokens)",
+            a.gen_tokens as f64 / decode_s,
+            decode_s * 1e3 / a.gen_tokens as f64,
+            a.gen_tokens
+        );
+    }
+    println!(
+        "kv-cache          : {:.2} MB allocated (2 x {} layers x {} kv-heads x {} d_head x {} ctx x 4 B)",
+        cache.memory_bytes() as f64 / 1e6,
+        cfg.n_layers,
+        cfg.n_kv_heads,
+        cfg.d_head(),
+        cfg.max_seq_len
+    );
+    println!("kv-cache in use   : {:.2} MB ({} positions)", cache.used_bytes() as f64 / 1e6, cache.pos());
+    Ok(())
+}
+
+fn available_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
 fn train_tok(input: PathBuf, vocab_size: usize, out: PathBuf) -> Result<()> {
