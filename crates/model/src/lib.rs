@@ -583,6 +583,196 @@ impl FerrumForCausalLM {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Kernel path: KV-cache interface and scratch buffers
+// ---------------------------------------------------------------------------------------------
+
+/// Storage for per-layer keys and values, each laid out `[capacity, n_kv_heads, d_head]`.
+/// Implemented by `ferrum_infer::KvCache`; defined here so `model` need not depend on `infer`.
+pub trait KvCacheStorage {
+    /// Maximum number of positions the cache can hold.
+    fn capacity(&self) -> usize;
+    /// Mutable key and value buffers of `layer`.
+    fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]);
+}
+
+/// Scratch buffers for the attention kernel path.
+#[derive(Debug, Default)]
+pub struct AttnScratch {
+    /// Queries `[n, H_q·d_head]`.
+    pub q: Vec<f32>,
+    /// New keys `[n, H_kv·d_head]`.
+    pub k: Vec<f32>,
+    /// New values `[n, H_kv·d_head]`.
+    pub v: Vec<f32>,
+    /// Concatenated head outputs `[n, H_q·d_head]`.
+    pub out: Vec<f32>,
+    /// One row of attention scores `[max_seq_len]`.
+    pub scores: Vec<f32>,
+}
+
+/// Every intermediate buffer the kernel path needs, sized for `capacity` tokens per call.
+#[derive(Debug, Default)]
+pub struct InferenceScratch {
+    capacity: usize,
+    /// Residual stream `[n, d_model]`.
+    pub x: Vec<f32>,
+    /// Normalised activations `[n, d_model]`.
+    pub xn: Vec<f32>,
+    /// Sub-layer output `[n, d_model]`.
+    pub proj: Vec<f32>,
+    /// Attention buffers.
+    pub attn: AttnScratch,
+    /// Feed-forward buffers.
+    pub ffn: FfnScratch,
+    cfg: Option<ModelConfig>,
+}
+
+impl InferenceScratch {
+    /// Allocates scratch for up to `capacity` tokens per forward call.
+    pub fn new(cfg: &ModelConfig, capacity: usize) -> Self {
+        let mut s = Self { cfg: Some(cfg.clone()), ..Self::default() };
+        s.attn.scores = vec![0.0; cfg.max_seq_len];
+        s.ensure_capacity(capacity);
+        s
+    }
+
+    /// Current per-call token capacity.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Grows the buffers to hold `n` tokens. A no-op (no allocation) when `n <= capacity`.
+    pub fn ensure_capacity(&mut self, n: usize) {
+        if n <= self.capacity {
+            return;
+        }
+        let cfg = self.cfg.as_ref().expect("scratch built with InferenceScratch::new");
+        let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
+        self.x.resize(n * d, 0.0);
+        self.xn.resize(n * d, 0.0);
+        self.proj.resize(n * d, 0.0);
+        self.attn.q.resize(n * q, 0.0);
+        self.attn.k.resize(n * kv, 0.0);
+        self.attn.v.resize(n * kv, 0.0);
+        self.attn.out.resize(n * q, 0.0);
+        self.ffn.gate.resize(n * f, 0.0);
+        self.ffn.up.resize(n * f, 0.0);
+        self.capacity = n;
+    }
+}
+
+impl GroupedQueryAttention {
+    /// Kernel path: attends `n` new tokens (`x` is `[n, d_model]`, positions
+    /// `start_pos..start_pos+n`) over the cache, writing `[n, d_model]` into `out`.
+    /// The new tokens' rotated keys and values are stored in the cache first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cached(
+        &self,
+        x: &[f32],
+        n: usize,
+        start_pos: usize,
+        layer: usize,
+        rope: &Rope,
+        cache: &mut dyn KvCacheStorage,
+        s: &mut AttnScratch,
+        out: &mut [f32],
+    ) {
+        let (d, hq, hkv, dh) = (self.d_model, self.n_q_heads, self.n_kv_heads, self.d_head);
+        let (qd, kvd, n_rep) = (hq * dh, hkv * dh, hq / hkv);
+        let (q, k, v) = (&mut s.q[..n * qd], &mut s.k[..n * kvd], &mut s.v[..n * kvd]);
+        kernels::gemm(n, d, qd, x, false, &self.wq.data(), false, q, false);
+        kernels::gemm(n, d, kvd, x, false, &self.wk.data(), false, k, false);
+        kernels::gemm(n, d, kvd, x, false, &self.wv.data(), false, v, false);
+        rope.apply_rows(q, n, hq, start_pos);
+        rope.apply_rows(k, n, hkv, start_pos);
+
+        let (k_cache, v_cache) = cache.layer_mut(layer);
+        k_cache[start_pos * kvd..(start_pos + n) * kvd].copy_from_slice(k);
+        v_cache[start_pos * kvd..(start_pos + n) * kvd].copy_from_slice(v);
+
+        let scale = 1.0 / (dh as f32).sqrt();
+        let o = &mut s.out[..n * qd];
+        for t in 0..n {
+            let len = start_pos + t + 1; // causal: positions 0..=start_pos+t
+            for h in 0..hq {
+                let kh = h / n_rep;
+                let qv = &q[t * qd + h * dh..][..dh];
+                let scores = &mut s.scores[..len];
+                for (p, sc) in scores.iter_mut().enumerate() {
+                    let kv = &k_cache[p * kvd + kh * dh..][..dh];
+                    *sc = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                kernels::softmax_inplace(scores);
+                let oh = &mut o[t * qd + h * dh..][..dh];
+                oh.fill(0.0);
+                for (p, &w) in scores.iter().enumerate() {
+                    let vv = &v_cache[p * kvd + kh * dh..][..dh];
+                    oh.iter_mut().zip(vv).for_each(|(acc, &val)| *acc += w * val);
+                }
+            }
+        }
+        kernels::gemm(n, qd, d, o, false, &self.wo.data(), false, &mut out[..n * d], false);
+    }
+}
+
+impl TransformerBlock {
+    /// Kernel path over the first `n` rows of `s.x`, updated in place.
+    pub fn forward_cached(
+        &self,
+        n: usize,
+        start_pos: usize,
+        layer: usize,
+        rope: &Rope,
+        cache: &mut dyn KvCacheStorage,
+        s: &mut InferenceScratch,
+    ) {
+        let d = self.attn.d_model;
+        let rows = n * d;
+        self.attn_norm.forward_rows(&s.x[..rows], &mut s.xn[..rows]);
+        self.attn.forward_cached(&s.xn[..rows], n, start_pos, layer, rope, cache, &mut s.attn, &mut s.proj);
+        s.x[..rows].iter_mut().zip(&s.proj[..rows]).for_each(|(x, p)| *x += p);
+        self.ffn_norm.forward_rows(&s.x[..rows], &mut s.xn[..rows]);
+        self.ffn.forward_rows(n, &s.xn[..rows], &mut s.ffn, &mut s.proj);
+        s.x[..rows].iter_mut().zip(&s.proj[..rows]).for_each(|(x, p)| *x += p);
+    }
+}
+
+impl FerrumForCausalLM {
+    /// Kernel path: runs `tokens` at positions `start_pos..start_pos+n` through every layer,
+    /// appending their K/V to `cache`, and writes the **last** token's logits into
+    /// `logits_out` (`[vocab_size]`). Allocates only if `scratch` must grow.
+    pub fn forward_cached(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        cache: &mut dyn KvCacheStorage,
+        scratch: &mut InferenceScratch,
+        logits_out: &mut [f32],
+    ) {
+        let n = tokens.len();
+        let (d, vocab) = (self.config.d_model, self.config.vocab_size);
+        assert!(n > 0, "forward_cached needs at least one token");
+        assert!(start_pos + n <= cache.capacity(), "KV-cache overflow: {} > {}", start_pos + n, cache.capacity());
+        assert!(logits_out.len() >= vocab, "logits buffer too small");
+        scratch.ensure_capacity(n);
+        {
+            let emb = self.embed_tokens.data();
+            for (t, &id) in tokens.iter().enumerate() {
+                let id = id as usize;
+                assert!(id < vocab, "token id {id} out of range");
+                scratch.x[t * d..(t + 1) * d].copy_from_slice(&emb[id * d..(id + 1) * d]);
+            }
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            layer.forward_cached(n, start_pos, l, &self.rope, cache, scratch);
+        }
+        let last = (n - 1) * d;
+        self.norm.forward_rows(&scratch.x[last..last + d], &mut scratch.xn[..d]);
+        kernels::gemm(1, d, vocab, &scratch.xn[..d], false, &self.lm_head.data(), false, logits_out, false);
+    }
+}
+
 /// `1 / sqrt(mean(row²) + ε)`.
 #[inline]
 fn rms_inverse(row: &[f32], eps: f32) -> f32 {
@@ -865,6 +1055,47 @@ mod tests {
         let _g = ferrum_tensor::no_grad();
         let logits = model.forward(&[1, 2, 3], 1, 3);
         assert!(logits.is_leaf());
+    }
+
+    struct VecCache {
+        k: Vec<Vec<f32>>,
+        v: Vec<Vec<f32>>,
+        cap: usize,
+    }
+
+    impl KvCacheStorage for VecCache {
+        fn capacity(&self) -> usize {
+            self.cap
+        }
+        fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
+            (&mut self.k[layer], &mut self.v[layer])
+        }
+    }
+
+    #[test]
+    fn kernel_path_matches_graph_path_token_by_token() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 9).unwrap();
+        let ids = [3u32, 141, 59, 26, 53, 58, 97];
+        let full = model.forward(&ids, 1, ids.len()).to_vec();
+        let size = cfg.max_seq_len * cfg.kv_dim();
+        let mut cache = VecCache { k: vec![vec![0.0; size]; 2], v: vec![vec![0.0; size]; 2], cap: cfg.max_seq_len };
+        let mut scratch = InferenceScratch::new(&cfg, 1);
+        let mut logits = vec![0.0; cfg.vocab_size];
+        // Prefill 4 tokens at once, then one token at a time.
+        model.forward_cached(&ids[..4], 0, &mut cache, &mut scratch, &mut logits);
+        let check = |pos: usize, logits: &[f32]| {
+            let expect = &full[pos * cfg.vocab_size..(pos + 1) * cfg.vocab_size];
+            for (a, b) in logits.iter().zip(expect) {
+                assert!((a - b).abs() < 1e-4, "pos {pos}: {a} vs {b}");
+            }
+        };
+        check(3, &logits);
+        assert_eq!(scratch.capacity(), 4);
+        for pos in 4..ids.len() {
+            model.forward_cached(&ids[pos..pos + 1], pos, &mut cache, &mut scratch, &mut logits);
+            check(pos, &logits);
+        }
     }
 
     #[test]
