@@ -156,12 +156,19 @@ impl ModelConfig {
 /// Seeded Gaussian initialiser (Box–Muller over `StdRng`).
 pub struct Initializer {
     rng: StdRng,
+    /// Produce zeros instead of samples (for models whose weights are loaded afterwards).
+    zeros: bool,
 }
 
 impl Initializer {
     /// Creates an initialiser with a fixed seed.
     pub fn new(seed: u64) -> Self {
-        Self { rng: StdRng::seed_from_u64(seed) }
+        Self { rng: StdRng::seed_from_u64(seed), zeros: false }
+    }
+
+    /// An initialiser whose [`Self::normal`] returns zeros without sampling.
+    pub fn zeros() -> Self {
+        Self { rng: StdRng::seed_from_u64(0), zeros: true }
     }
 
     /// One sample from `N(0, 1)`.
@@ -174,6 +181,9 @@ impl Initializer {
 
     /// A trainable tensor with i.i.d. `N(0, std²)` entries.
     pub fn normal(&mut self, shape: &[usize], std: f32) -> Tensor {
+        if self.zeros {
+            return Tensor::zeros(shape).requires_grad(true);
+        }
         let n: usize = shape.iter().product();
         let data = (0..n).map(|_| self.standard_normal() * std).collect();
         Tensor::new(data, shape).requires_grad(true)
@@ -538,8 +548,17 @@ pub struct FerrumForCausalLM {
 impl FerrumForCausalLM {
     /// Builds a randomly initialised model (seeded, reproducible).
     pub fn new(config: ModelConfig, seed: u64) -> Result<Self> {
+        Self::build(config, Initializer::new(seed))
+    }
+
+    /// Builds a model with zero linear weights and embeddings (unit norm gains), skipping
+    /// random sampling. Meant for loading a checkpoint, which overwrites every weight.
+    pub fn zeros(config: ModelConfig) -> Result<Self> {
+        Self::build(config, Initializer::zeros())
+    }
+
+    fn build(config: ModelConfig, mut init: Initializer) -> Result<Self> {
         config.validate()?;
-        let mut init = Initializer::new(seed);
         let embed_tokens = init.normal(&[config.vocab_size, config.d_model], INIT_STD);
         let layers = (0..config.n_layers).map(|_| TransformerBlock::new(&config, &mut init)).collect();
         let norm = RmsNorm::new(config.d_model, config.norm_eps);
