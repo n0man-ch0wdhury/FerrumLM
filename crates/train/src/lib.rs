@@ -379,28 +379,50 @@ pub const OPTIMIZER_FILE: &str = "optimizer.safetensors";
 pub const TRAINER_STATE_FILE: &str = "trainer_state.json";
 
 /// Writes `bytes` to `path` atomically: a temporary file in the same directory is written,
-/// flushed to disk and renamed over `path`, so a crash never leaves a truncated file.
+/// flushed to disk and renamed over `path`, and the directory is synced so the rename
+/// survives a power loss. A crash never leaves a truncated file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut tmp_name = path.file_name().context("checkpoint path has no file name")?.to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.tmp", std::process::id())); // unique per writer process
     let tmp = path.with_file_name(tmp_name);
     let mut file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     file.write_all(bytes).with_context(|| format!("writing {}", tmp.display()))?;
     file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
     drop(file);
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
+    }
+    Ok(())
 }
 
-/// Serializes named `f32` tensors (little-endian) as a SafeTensors file image.
-fn serialize_f32(tensors: &[(String, Vec<usize>, &[f32])]) -> Result<Vec<u8>> {
+/// SafeTensors metadata key recording the training step a weights or optimizer file
+/// belongs to, so [`load_training_state`] can detect files from different saves.
+const STEP_METADATA_KEY: &str = "ferrum.step";
+
+/// Serializes named `f32` tensors (little-endian) as a SafeTensors file image, recording
+/// `step` in its metadata when given.
+fn serialize_f32_with_step(tensors: &[(String, Vec<usize>, &[f32])], step: Option<usize>) -> Result<Vec<u8>> {
     let buffers: Vec<Vec<u8>> = tensors.iter().map(|(_, _, d)| d.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
     let views = tensors
         .iter()
         .zip(&buffers)
         .map(|((name, shape, _), bytes)| Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?)))
         .collect::<Result<Vec<_>>>()?;
-    Ok(safetensors::serialize(views, &None)?)
+    let metadata = step.map(|s| std::collections::HashMap::from([(STEP_METADATA_KEY.to_string(), s.to_string())]));
+    Ok(safetensors::serialize(views, &metadata)?)
+}
+
+/// The training step recorded in a SafeTensors image's metadata, if any.
+fn recorded_step(bytes: &[u8]) -> Result<Option<usize>> {
+    let (_, meta) = SafeTensors::read_metadata(bytes).context("parsing safetensors header")?;
+    match meta.metadata().as_ref().and_then(|m| m.get(STEP_METADATA_KEY)) {
+        None => Ok(None),
+        Some(v) => Ok(Some(v.parse().with_context(|| format!("bad {STEP_METADATA_KEY} metadata `{v}`"))?)),
+    }
 }
 
 /// Reads exactly the tensors in `expected` (name, shape) from a SafeTensors image, rejecting
@@ -424,6 +446,11 @@ fn deserialize_f32(bytes: &[u8], expected: &[(String, Vec<usize>)]) -> Result<Ve
 /// Writes `config.json` and `model.safetensors` (all named parameters, F32 LE) into `dir`.
 /// Each file is replaced atomically, so an interrupted save leaves the previous file intact.
 pub fn save_checkpoint(dir: &Path, model: &FerrumForCausalLM) -> Result<()> {
+    save_checkpoint_at(dir, model, None)
+}
+
+/// [`save_checkpoint`] that records the training `step` in the weights' metadata.
+fn save_checkpoint_at(dir: &Path, model: &FerrumForCausalLM, step: Option<usize>) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let config = serde_json::to_string_pretty(&model.config)?;
     write_atomic(&dir.join(CONFIG_FILE), config.as_bytes())?;
@@ -432,7 +459,7 @@ pub fn save_checkpoint(dir: &Path, model: &FerrumForCausalLM) -> Result<()> {
     let guards: Vec<_> = named.iter().map(|(_, t)| t.data()).collect();
     let tensors: Vec<(String, Vec<usize>, &[f32])> =
         named.iter().zip(&guards).map(|((name, t), d)| (name.clone(), t.shape(), &d[..])).collect();
-    write_atomic(&dir.join(WEIGHTS_FILE), &serialize_f32(&tensors)?)
+    write_atomic(&dir.join(WEIGHTS_FILE), &serialize_f32_with_step(&tensors, step)?)
 }
 
 /// Loads a checkpoint written by [`save_checkpoint`]. Every parameter must be present with
@@ -457,10 +484,14 @@ pub fn load_checkpoint(dir: &Path) -> Result<FerrumForCausalLM> {
 
 /// Saves everything needed to resume training into `dir`: the model (as
 /// [`save_checkpoint`]), the AdamW moments, and `trainer_state.json` with the number of
-/// completed steps. The state file is written last, so it only ever names a step whose
-/// weights and optimizer state are already on disk.
+/// completed steps.
+///
+/// Each file is replaced atomically, but the three are not replaced together: a crash
+/// between them leaves files from two different saves. Both SafeTensors files therefore
+/// record `step` in their metadata, and [`load_training_state`] refuses a set whose steps
+/// disagree instead of resuming from mismatched weights and moments.
 pub fn save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, step: usize) -> Result<()> {
-    save_checkpoint(dir, model)?;
+    save_checkpoint_at(dir, model, Some(step))?;
     let named = model.named_parameters();
     let (m, v) = opt.moments();
     ensure!(m.len() == named.len(), "optimizer tracks {} tensors, model has {}", m.len(), named.len());
@@ -469,7 +500,7 @@ pub fn save_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &AdamW, s
         tensors.push((format!("{name}.exp_avg"), t.shape(), mi.as_slice()));
         tensors.push((format!("{name}.exp_avg_sq"), t.shape(), vi.as_slice()));
     }
-    write_atomic(&dir.join(OPTIMIZER_FILE), &serialize_f32(&tensors)?)?;
+    write_atomic(&dir.join(OPTIMIZER_FILE), &serialize_f32_with_step(&tensors, Some(step))?)?;
     let state = serde_json::json!({ "step": step, "optimizer_steps": opt.step_count() });
     write_atomic(&dir.join(TRAINER_STATE_FILE), serde_json::to_string_pretty(&state)?.as_bytes())
 }
@@ -491,6 +522,18 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
     }
     let bytes = std::fs::read(dir.join(OPTIMIZER_FILE))
         .with_context(|| format!("reading {}", dir.join(OPTIMIZER_FILE).display()))?;
+    // All three files must come from the same save (see `save_training_state`).
+    let weights = std::fs::read(dir.join(WEIGHTS_FILE))
+        .with_context(|| format!("reading {}", dir.join(WEIGHTS_FILE).display()))?;
+    let (weights_step, opt_step) = (recorded_step(&weights)?, recorded_step(&bytes)?);
+    ensure!(
+        weights_step == Some(step) && opt_step == Some(step),
+        "checkpoint in {} is inconsistent (an interrupted save?): trainer_state.json is at step {step}, \
+         {WEIGHTS_FILE} at {}, {OPTIMIZER_FILE} at {}",
+        dir.display(),
+        weights_step.map_or("no recorded step".into(), |s| s.to_string()),
+        opt_step.map_or("no recorded step".into(), |s| s.to_string()),
+    );
     let mut values = deserialize_f32(&bytes, &expected).context("loading optimizer state")?.into_iter();
     let (mut m, mut v) = (Vec::with_capacity(named.len()), Vec::with_capacity(named.len()));
     while let (Some(mi), Some(vi)) = (values.next(), values.next()) {
@@ -731,6 +774,32 @@ mod tests {
         for ((name, a), (_, b)) in full.named_parameters().iter().zip(resumed.named_parameters()) {
             assert_eq!(a.to_vec(), b.to_vec(), "{name} differs after resume");
         }
+    }
+
+    #[test]
+    fn torn_training_state_is_rejected() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg, 6).unwrap();
+        let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
+        let (inputs, targets) = ([1u32, 2, 3, 4], [2u32, 3, 4, 5]);
+        train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        save_training_state(dir.path(), &model, &opt, 1).unwrap();
+        let fresh = |m: &FerrumForCausalLM| AdamW::new(m.parameters(), AdamWConfig::default());
+        assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 1);
+
+        // Simulate a crash after the new weights were renamed into place but before the
+        // optimizer state and trainer_state.json of the same save were written.
+        train_step(&model, &mut opt, &inputs, &targets, 1, 4, 1e-3, 1.0);
+        save_checkpoint_at(dir.path(), &model, Some(2)).unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+        // Weights saved without a step (plain save_checkpoint) are not resumable either.
+        save_checkpoint(dir.path(), &model).unwrap();
+        assert!(load_training_state(dir.path(), &model, &mut fresh(&model)).is_err());
+        // A complete save is accepted again.
+        save_training_state(dir.path(), &model, &opt, 2).unwrap();
+        assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 2);
     }
 
     #[test]

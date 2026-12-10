@@ -165,16 +165,23 @@ and loading it never runs code.
 tensor in. It checks every shape. A missing tensor, an unexpected tensor, or a shape
 mismatch is a hard error, never a silent partial load.
 
-**Atomic writes.** Each file is written to `<name>.tmp`, flushed with `fsync`, and renamed
-over the old file. A crash during a periodic save therefore leaves the previous checkpoint
-intact instead of a truncated one.
+**Atomic writes.** Each file is written to `<name>.<pid>.tmp`, flushed with `fsync`, and
+renamed over the old file, and then the directory is synced. A crash during a periodic
+save therefore never leaves a truncated file.
 
 **Resuming.** `save_training_state` writes the checkpoint above plus:
 
 * `optimizer.safetensors`: the AdamW moments, `<param>.exp_avg` and `<param>.exp_avg_sq`
   for every parameter,
-* `trainer_state.json`: `{ "step": <completed steps>, "optimizer_steps": <AdamW t> }`. It is
-  written last, so it only ever names a step whose weights and moments are already on disk.
+* `trainer_state.json`: `{ "step": <completed steps>, "optimizer_steps": <AdamW t> }`, written
+  last.
+
+Each file is replaced atomically, but the three are not replaced together. A crash between
+them can leave, for example, new weights next to the previous save's moments and step. So
+`model.safetensors` and `optimizer.safetensors` both record the step in their SafeTensors
+metadata (`ferrum.step`). `load_training_state` rejects a set whose steps disagree with an
+"inconsistent (an interrupted save?)" error instead of resuming from mismatched state. In
+that case, resume from the previous `--save-every` copy, or start again.
 
 `pretrain --resume` loads all of it from `--out-dir` and continues at the saved step.
 `--steps` is the total for the whole run, so the learning-rate schedule continues where it
@@ -195,6 +202,7 @@ stopped. The resumed run draws a fresh batch stream, seeded with `seed + step`.
   curve never increases after the peak.
 * **Clipping:** the post-clip global norm equals `max_norm`.
 * **Resume:** 4 steps, save, reload into fresh objects, then 4 more steps gives weights and
-  a loss bit-identical to 8 uninterrupted steps. Repeated saves leave no temporary files.
+  a loss bit-identical to 8 uninterrupted steps. Repeated saves leave no temporary files. A
+  torn save (weights from a later step than the optimizer state) is rejected.
 * **Documents:** each document is wrapped `<BOS> … <EOS>`, and a custom separator keeps
   blank lines inside documents.
