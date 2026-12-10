@@ -22,7 +22,8 @@ use ferrum_train::{load_checkpoint, save_checkpoint, train_step, AdamW, AdamWCon
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
 struct Cli {
     /// Compute device: auto (GPU if usable, else CPU), gpu (required) or cpu.
-    /// Defaults to $FERRUM_DEVICE, or auto.
+    /// Defaults to $FERRUM_DEVICE, or auto. With auto, `pretrain` runs on the CPU: GPU
+    /// training sends each matmul to the device and back, which is slower than the CPU.
     #[arg(long, global = true)]
     device: Option<String>,
     #[command(subcommand)]
@@ -99,6 +100,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(d) = &cli.device {
         device::set_preference(d.parse::<DevicePreference>().map_err(anyhow::Error::msg)?);
+    }
+    if matches!(cli.command, Command::Pretrain(_)) && device::preference() == DevicePreference::Auto {
+        // Training only offloads individual matmuls (each one uploads its inputs and waits
+        // for the result), so the CPU is faster; an explicit --device gpu still opts in.
+        device::set_preference(DevicePreference::Cpu);
+        eprintln!("note: pretrain uses the CPU by default; pass --device gpu to offload matmuls to the GPU");
     }
     if !matches!(cli.command, Command::TrainTok { .. }) {
         if device::preference() == DevicePreference::Gpu && device::gpu().is_none() {
