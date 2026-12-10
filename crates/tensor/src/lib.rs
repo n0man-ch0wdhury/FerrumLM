@@ -77,6 +77,35 @@ pub mod kernels {
         }
     }
 
+    /// Gradients of `C[rows, n] = A[rows, k] · B[k, n]`: `ga = G · Bᵀ` and `gb = Aᵀ · G`, for
+    /// whichever is requested. On the GPU both run in one submission that uploads `G` once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_backward(
+        rows: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        b: &[f32],
+        g: &[f32],
+        mut ga: Option<&mut [f32]>,
+        mut gb: Option<&mut [f32]>,
+    ) {
+        if device::current() == Device::Gpu {
+            if let Some(gpu) = device::gpu() {
+                match gpu.linear_backward(rows, k, n, a, b, g, ga.as_deref_mut(), gb.as_deref_mut()) {
+                    Ok(()) => return,
+                    Err(e) => device::warn_fallback(&e),
+                }
+            }
+        }
+        if let Some(ga) = ga {
+            gemm_cpu(rows, n, k, g, false, b, true, ga, false);
+        }
+        if let Some(gb) = gb {
+            gemm_cpu(k, rows, n, a, true, g, false, gb, false);
+        }
+    }
+
     /// Runs `dims` on the GPU if that is the current device; `false` means "use the CPU".
     fn try_gpu(dims: &MatmulDims, a: &[f32], b: &[f32], c: &mut [f32]) -> bool {
         if device::current() != Device::Gpu {
@@ -861,16 +890,10 @@ impl Tensor {
             kernels::gemm(rows, k, n, &self.data(), false, &other.data(), false, &mut out, false);
             return Tensor::from_op(out, &out_shape, vec![self.clone(), other.clone()], "matmul", move |g, inputs| {
                 let (a_t, b_t) = (&inputs[0], &inputs[1]);
-                let ga = a_t.is_requires_grad().then(|| {
-                    let mut ga = vec![0.0; rows * k];
-                    kernels::gemm(rows, n, k, g, false, &b_t.data(), true, &mut ga, false);
-                    ga
-                });
-                let gb = b_t.is_requires_grad().then(|| {
-                    let mut gb = vec![0.0; k * n];
-                    kernels::gemm(k, rows, n, &a_t.data(), true, g, false, &mut gb, false);
-                    gb
-                });
+                let mut ga = a_t.is_requires_grad().then(|| vec![0.0; rows * k]);
+                let mut gb = b_t.is_requires_grad().then(|| vec![0.0; k * n]);
+                let (a, b) = (a_t.data(), b_t.data());
+                kernels::linear_backward(rows, k, n, &a, &b, g, ga.as_deref_mut(), gb.as_deref_mut());
                 vec![ga, gb]
             });
         }

@@ -119,6 +119,9 @@ struct HostPool {
     a: Option<wgpu::Buffer>,
     b: Option<wgpu::Buffer>,
     c: Option<wgpu::Buffer>,
+    /// Outputs of [`GpuContext::linear_backward`].
+    ga: Option<wgpu::Buffer>,
+    gb: Option<wgpu::Buffer>,
     staging: Option<wgpu::Buffer>,
 }
 
@@ -427,6 +430,98 @@ impl GpuContext {
         encoder.copy_buffer_to_buffer(&cb, 0, &sb, 0, c_len as u64 * 4);
         self.queue.submit([encoder.finish()]);
         self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)?;
+        self.health()
+    }
+
+    /// Both gradients of a linear layer `C[rows, n] = A[rows, k] · B[k, n]` in one
+    /// submission: `ga = G · Bᵀ` (`[rows, k]`) and `gb = Aᵀ · G` (`[k, n]`), for whichever of
+    /// the two is requested. `G` is uploaded once and both results come back in one
+    /// readback, where two [`GpuContext::matmul`] calls would upload `G` twice and wait for
+    /// the GPU twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_backward(
+        &self,
+        rows: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        b: &[f32],
+        g: &[f32],
+        mut ga: Option<&mut [f32]>,
+        mut gb: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        let (a_len, b_len, g_len) = (rows * k, k * n, rows * n);
+        assert!(g.len() >= g_len, "linear_backward: gradient shorter than rows x n");
+        let ga_len = if ga.is_some() { a_len } else { 0 };
+        let gb_len = if gb.is_some() { b_len } else { 0 };
+        if ga_len + gb_len == 0 {
+            return Ok(());
+        }
+        if n == 0 {
+            // Empty contraction: both gradients are zero.
+            ga.iter_mut().for_each(|s| s[..a_len].fill(0.0));
+            gb.iter_mut().for_each(|s| s[..b_len].fill(0.0));
+            return Ok(());
+        }
+        self.health()?;
+        self.check_len("G", g_len)?;
+        self.check_len("gradient outputs", ga_len + gb_len)?;
+        if ga.is_some() {
+            assert!(
+                b.len() >= b_len && ga.as_ref().is_some_and(|s| s.len() >= a_len),
+                "linear_backward: short B or ga"
+            );
+            self.check_len("B", b_len)?;
+        }
+        if gb.is_some() {
+            assert!(
+                a.len() >= a_len && gb.as_ref().is_some_and(|s| s.len() >= b_len),
+                "linear_backward: short A or gb"
+            );
+            self.check_len("A", a_len)?;
+        }
+
+        use wgpu::BufferUsages as U;
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let gbuf = self.ensure(&mut pool.c, g_len as u64 * 4, U::STORAGE | U::COPY_DST | U::COPY_SRC, "matmul-c")?;
+        let out_usage = U::STORAGE | U::COPY_SRC;
+        let staging_bytes = (ga_len + gb_len) as u64 * 4;
+        let sb = self.ensure(&mut pool.staging, staging_bytes, U::MAP_READ | U::COPY_DST, "matmul-staging")?;
+        self.queue.write_buffer(&gbuf, 0, bytemuck::cast_slice(&g[..g_len]));
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("linear-bwd") });
+        if ga.is_some() {
+            let bb = self.ensure(&mut pool.b, b_len as u64 * 4, U::STORAGE | U::COPY_DST, "matmul-b")?;
+            let out = self.ensure(&mut pool.ga, a_len as u64 * 4, out_usage, "linear-bwd-ga")?;
+            self.queue.write_buffer(&bb, 0, bytemuck::cast_slice(&b[..b_len]));
+            let dims = MatmulDims::single(rows, n, k, false, true, false);
+            self.encode_matmul(&mut encoder, &dims, (0, 0, 0), &gbuf, &bb, &out)?;
+            encoder.copy_buffer_to_buffer(&out, 0, &sb, 0, a_len as u64 * 4);
+        }
+        if gb.is_some() {
+            let ab = self.ensure(&mut pool.a, a_len as u64 * 4, U::STORAGE | U::COPY_DST, "matmul-a")?;
+            let out = self.ensure(&mut pool.gb, b_len as u64 * 4, out_usage, "linear-bwd-gb")?;
+            self.queue.write_buffer(&ab, 0, bytemuck::cast_slice(&a[..a_len]));
+            let dims = MatmulDims::single(k, rows, n, true, false, false);
+            self.encode_matmul(&mut encoder, &dims, (0, 0, 0), &ab, &gbuf, &out)?;
+            encoder.copy_buffer_to_buffer(&out, 0, &sb, ga_len as u64 * 4, b_len as u64 * 4);
+        }
+        self.queue.submit([encoder.finish()]);
+        match (ga, gb) {
+            (Some(ga), None) => self.read_staging(&sb, &mut ga[..a_len]),
+            (None, Some(gb)) => self.read_staging(&sb, &mut gb[..b_len]),
+            (Some(ga), Some(gb)) => {
+                let mut both = vec![0.0f32; a_len + b_len];
+                let r = self.read_staging(&sb, &mut both);
+                if r.is_ok() {
+                    ga[..a_len].copy_from_slice(&both[..a_len]);
+                    gb[..b_len].copy_from_slice(&both[a_len..]);
+                }
+                r
+            }
+            (None, None) => unreachable!("handled above"),
+        }
+        .inspect_err(|_| pool.staging = None)?;
         self.health()
     }
 
@@ -1058,6 +1153,29 @@ mod tests {
                 eprintln!("skipping {what}: {e}");
                 None
             }
+        }
+    }
+
+    #[test]
+    fn linear_backward_matches_two_matmuls() {
+        let Some(ctx) = gpu() else { return };
+        for &(rows, k, n) in &[(1, 1, 1), (7, 13, 5), (300, 64, 130), (65, 129, 3)] {
+            let (a, b, g) = (pseudo(rows * k, 1), pseudo(k * n, 2), pseudo(rows * n, 3));
+            let mut want_ga = vec![0.0; rows * k];
+            let mut want_gb = vec![0.0; k * n];
+            ctx.matmul(&MatmulDims::single(rows, n, k, false, true, false), &g, &b, &mut want_ga).unwrap();
+            ctx.matmul(&MatmulDims::single(k, rows, n, true, false, false), &a, &g, &mut want_gb).unwrap();
+            let (mut ga, mut gb) = (vec![f32::NAN; rows * k], vec![f32::NAN; k * n]);
+            ctx.linear_backward(rows, k, n, &a, &b, &g, Some(&mut ga), Some(&mut gb)).unwrap();
+            assert_eq!((&ga, &gb), (&want_ga, &want_gb), "rows={rows} k={k} n={n}");
+            // Either gradient alone.
+            let mut only_a = vec![f32::NAN; rows * k];
+            ctx.linear_backward(rows, k, n, &a, &b, &g, Some(&mut only_a), None).unwrap();
+            assert_eq!(only_a, want_ga);
+            let mut only_b = vec![f32::NAN; k * n];
+            ctx.linear_backward(rows, k, n, &[], &b, &g, None, None).unwrap();
+            ctx.linear_backward(rows, k, n, &a, &[], &g, None, Some(&mut only_b)).unwrap();
+            assert_eq!(only_b, want_gb);
         }
     }
 
