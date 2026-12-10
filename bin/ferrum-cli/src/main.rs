@@ -14,12 +14,17 @@ use clap::{Args, Parser, Subcommand};
 use rand::{Rng, SeedableRng};
 use ferrum_infer::{InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
+use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{load_checkpoint, save_checkpoint, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
 struct Cli {
+    /// Compute device: auto (GPU if usable, else CPU), gpu (required) or cpu.
+    /// Defaults to $FERRUM_DEVICE, or auto.
+    #[arg(long, global = true)]
+    device: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -91,7 +96,17 @@ struct ChatArgs {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if let Some(d) = &cli.device {
+        device::set_preference(d.parse::<DevicePreference>().map_err(anyhow::Error::msg)?);
+    }
+    if !matches!(cli.command, Command::TrainTok { .. }) {
+        if device::preference() == DevicePreference::Gpu && device::gpu().is_none() {
+            bail!("--device gpu requested but {}", device::gpu_unavailable_reason().unwrap_or_default());
+        }
+        eprintln!("device: {}", device::describe());
+    }
+    match cli.command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
         Command::Pretrain(args) => pretrain(args),
         Command::Chat(args) => chat(args),
