@@ -3,10 +3,12 @@
 //! KV-cached inference for `FerrumForCausalLM`:
 //! * [`KvCache`]: static per-layer K/V buffers `[max_seq_len, n_kv_heads, d_head]`.
 //! * [`Sampler`]: temperature → top-k → top-p → multinomial, allocation-free per call.
+//! * [`InferenceEngine`]: prefill / decode split over the model's kernel path.
 //!
 //! See `docs/06-inference-kv-cache.md`.
 
-use ferrum_model::{KvCacheStorage, ModelConfig};
+use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
+use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -198,6 +200,97 @@ impl Sampler {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------------------------
+
+/// Owns the model, a static KV-cache, scratch buffers and a logits buffer.
+pub struct InferenceEngine {
+    model: FerrumForCausalLM,
+    tokenizer: ByteLevelBpeTokenizer,
+    sampler: Sampler,
+    cache: KvCache,
+    scratch: InferenceScratch,
+    logits: Vec<f32>,
+}
+
+impl InferenceEngine {
+    /// Allocates the cache (`max_seq_len` positions), single-token scratch and logits buffer.
+    pub fn new(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler) -> Self {
+        let cfg = model.config.clone();
+        sampler.reserve(cfg.vocab_size);
+        Self {
+            cache: KvCache::new(&cfg),
+            scratch: InferenceScratch::new(&cfg, 1),
+            logits: vec![0.0; cfg.vocab_size],
+            model,
+            tokenizer,
+            sampler,
+        }
+    }
+
+    /// The wrapped model.
+    pub fn model(&self) -> &FerrumForCausalLM {
+        &self.model
+    }
+
+    /// The KV-cache.
+    pub fn cache(&self) -> &KvCache {
+        &self.cache
+    }
+
+    /// The tokenizer.
+    pub fn tokenizer(&self) -> &ByteLevelBpeTokenizer {
+        &self.tokenizer
+    }
+
+    /// Mutable access to the sampler (e.g. to change temperature between calls).
+    pub fn sampler_mut(&mut self) -> &mut Sampler {
+        &mut self.sampler
+    }
+
+    /// Resets the cache and runs the whole prompt in one batched pass, filling cache rows
+    /// `0..P`. Returns the logits of the last prompt position.
+    pub fn prefill(&mut self, prompt_tokens: &[u32]) -> Vec<f32> {
+        self.prefill_into(prompt_tokens).to_vec()
+    }
+
+    /// [`Self::prefill`] without copying the logits out.
+    pub fn prefill_into(&mut self, prompt_tokens: &[u32]) -> &[f32] {
+        assert!(!prompt_tokens.is_empty(), "prefill needs at least one token");
+        assert!(
+            prompt_tokens.len() <= self.cache.max_seq_len(),
+            "prompt of {} tokens exceeds context {}",
+            prompt_tokens.len(),
+            self.cache.max_seq_len()
+        );
+        self.cache.reset();
+        self.model.forward_cached(prompt_tokens, 0, &mut self.cache, &mut self.scratch, &mut self.logits);
+        self.cache.advance(prompt_tokens.len());
+        &self.logits
+    }
+
+    /// Runs one token at `pos` (must equal the cache position), appends its K/V and returns
+    /// an owned copy of the logits.
+    pub fn decode_step(&mut self, token: u32, pos: usize) -> Vec<f32> {
+        self.decode_step_into(token, pos).to_vec()
+    }
+
+    /// Zero-allocation decode step: returns a borrow of the engine's logits buffer.
+    pub fn decode_step_into(&mut self, token: u32, pos: usize) -> &[f32] {
+        assert_eq!(pos, self.cache.pos(), "decode_step position must equal the cache position");
+        assert!(pos < self.cache.max_seq_len(), "context window ({}) is full", self.cache.max_seq_len());
+        self.model.forward_cached(&[token], pos, &mut self.cache, &mut self.scratch, &mut self.logits);
+        self.cache.advance(1);
+        &self.logits
+    }
+
+    /// Samples a token from the current logits buffer.
+    pub fn sample_current(&mut self) -> u32 {
+        self.sampler.sample(&self.logits)
+    }
+}
+
 /// Index of the largest logit (first on ties).
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best = 0;
@@ -270,6 +363,47 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(a.sample(&logits), b.sample(&logits));
         }
+    }
+
+    #[test]
+    fn prefill_and_decode_match_uncached_forward() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 2024).unwrap();
+        let ids: Vec<u32> = (0..20).map(|i| ((i * 97 + 13) % cfg.vocab_size) as u32).collect();
+        let reference = {
+            let _g = ferrum_tensor::no_grad();
+            model.forward(&ids, 1, ids.len()).to_vec()
+        };
+        let row = |p: usize| &reference[p * cfg.vocab_size..(p + 1) * cfg.vocab_size];
+        let assert_close = |got: &[f32], p: usize| {
+            let max_err = got.iter().zip(row(p)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "position {p}: max |Δ| = {max_err}");
+        };
+
+        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+        let prompt_len = 7;
+        let logits = engine.prefill(&ids[..prompt_len]);
+        assert_close(&logits, prompt_len - 1);
+        assert_eq!(engine.cache().pos(), prompt_len);
+        for (pos, &tok) in ids.iter().enumerate().skip(prompt_len) {
+            let logits = engine.decode_step(tok, pos);
+            assert_close(&logits, pos);
+        }
+        assert_eq!(engine.cache().pos(), ids.len());
+
+        // A second prefill resets the cache and reproduces the same logits.
+        let again = engine.prefill(&ids[..prompt_len]);
+        assert_close(&again, prompt_len - 1);
+        assert_eq!(engine.cache().pos(), prompt_len);
+    }
+
+    #[test]
+    #[should_panic(expected = "must equal the cache position")]
+    fn decode_rejects_out_of_order_positions() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 0).unwrap();
+        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+        engine.prefill(&[1, 2, 3]);
+        engine.decode_step(4, 5);
     }
 
     #[test]
