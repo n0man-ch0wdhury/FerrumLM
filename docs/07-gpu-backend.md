@@ -54,10 +54,18 @@ depends on the path:
   the model's weights do not fit, or its context exceeds `MAX_ATTENTION_CONTEXT = 2048`,
   the engine is built on the CPU and says so on stderr. `InferenceEngine::device()` reports
   where it really runs. A CPU request never opens the GPU.
-* **Inference forward passes**: any GPU error (out of memory when a longer prompt grows the
-  activation buffers, a device loss, a limit) switches the engine to the CPU for good. It
-  rebuilds the KV-cache from the token history and returns the correct logits for the
-  failing call, with a warning on stderr.
+* **Inference forward passes**: a GPU error returned to the engine switches it to the CPU for
+  good. It rebuilds the KV-cache from the token history and returns the correct logits for
+  the failing call, with a warning on stderr. Three kinds of error are returned this way:
+  * an allocation failing with out-of-memory (for example when a longer prompt grows the
+    activation buffers), caught with an error scope,
+  * a dispatch or buffer exceeding a device limit,
+  * a failed readback.
+
+  Errors that wgpu raises asynchronously after a submit, such as a validation error or a
+  lost device, are not returned to the engine. They reach wgpu's default uncaptured-error
+  handler, which panics. Covering those would need an error scope around every submit, or
+  a device-lost callback.
 
 `ferrum-cli --device gpu` exits with an error if no GPU can be opened at all.
 
