@@ -492,6 +492,73 @@ impl Tensor {
         }
     }
 
+    // ----- broadcasting binary ops ------------------------------------------------------------
+
+    /// Element-wise `self + other` with NumPy broadcasting.
+    pub fn add(&self, other: &Tensor) -> Tensor {
+        self.binary(other, BinaryKind::Add)
+    }
+
+    /// Element-wise `self − other` with NumPy broadcasting.
+    pub fn sub(&self, other: &Tensor) -> Tensor {
+        self.binary(other, BinaryKind::Sub)
+    }
+
+    /// Element-wise `self ⊙ other` with NumPy broadcasting.
+    pub fn mul(&self, other: &Tensor) -> Tensor {
+        self.binary(other, BinaryKind::Mul)
+    }
+
+    fn binary(&self, other: &Tensor, kind: BinaryKind) -> Tensor {
+        let (a_shape, b_shape) = (self.shape(), other.shape());
+        let bc = Broadcast::new(&a_shape, &b_shape);
+        let mut out = vec![0.0; bc.numel()];
+        {
+            let (a, b) = (self.data(), other.data());
+            if a_shape == b_shape {
+                for ((o, &x), &y) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = kind.apply(x, y);
+                }
+            } else {
+                bc.for_each(|o, ia, ib| out[o] = kind.apply(a[ia], b[ib]));
+            }
+        }
+        let out_shape = bc.out_shape.clone();
+        let (a_len, b_len) = (self.numel(), other.numel());
+        Tensor::from_op(out, &out_shape, vec![self.clone(), other.clone()], kind.name(), move |g, inputs| {
+            let (a_t, b_t) = (&inputs[0], &inputs[1]);
+            let need_a = a_t.is_requires_grad();
+            let need_b = b_t.is_requires_grad();
+            let mut ga = need_a.then(|| vec![0.0; a_len]);
+            let mut gb = need_b.then(|| vec![0.0; b_len]);
+            match kind {
+                BinaryKind::Add | BinaryKind::Sub => {
+                    let sign_b = if kind == BinaryKind::Sub { -1.0 } else { 1.0 };
+                    bc.for_each(|o, ia, ib| {
+                        if let Some(ga) = ga.as_mut() {
+                            ga[ia] += g[o];
+                        }
+                        if let Some(gb) = gb.as_mut() {
+                            gb[ib] += sign_b * g[o];
+                        }
+                    });
+                }
+                BinaryKind::Mul => {
+                    let (a, b) = (a_t.data(), b_t.data());
+                    bc.for_each(|o, ia, ib| {
+                        if let Some(ga) = ga.as_mut() {
+                            ga[ia] += g[o] * b[ib];
+                        }
+                        if let Some(gb) = gb.as_mut() {
+                            gb[ib] += g[o] * a[ia];
+                        }
+                    });
+                }
+            }
+            vec![ga, gb]
+        })
+    }
+
     // ----- elementary ops ---------------------------------------------------------------------
 
     /// `s · self`.
@@ -524,6 +591,122 @@ impl Tensor {
         Tensor::from_op(vec![total * inv], &[], vec![self.clone()], "mean", move |g, _| {
             vec![Some(vec![g[0] * inv; n])]
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Broadcasting
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryKind {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl BinaryKind {
+    #[inline]
+    fn apply(self, a: f32, b: f32) -> f32 {
+        match self {
+            BinaryKind::Add => a + b,
+            BinaryKind::Sub => a - b,
+            BinaryKind::Mul => a * b,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            BinaryKind::Add => "add",
+            BinaryKind::Sub => "sub",
+            BinaryKind::Mul => "mul",
+        }
+    }
+}
+
+/// Index mapping for a broadcast binary op. Each operand gets per-output-dimension strides,
+/// with stride 0 on broadcast dimensions, so one odometer walk visits every
+/// `(out, a, b)` offset triple without materialising the broadcast.
+#[derive(Clone)]
+struct Broadcast {
+    out_shape: Vec<usize>,
+    a_strides: Vec<usize>,
+    b_strides: Vec<usize>,
+}
+
+impl Broadcast {
+    fn new(a: &[usize], b: &[usize]) -> Self {
+        let nd = a.len().max(b.len());
+        let dim = |s: &[usize], d: usize| -> usize {
+            let off = nd - s.len();
+            if d < off {
+                1
+            } else {
+                s[d - off]
+            }
+        };
+        let out_shape: Vec<usize> = (0..nd)
+            .map(|d| {
+                let (x, y) = (dim(a, d), dim(b, d));
+                match (x, y) {
+                    _ if x == y => x,
+                    (1, _) => y,
+                    (_, 1) => x,
+                    _ => panic!("shapes {a:?} and {b:?} are not broadcast-compatible"),
+                }
+            })
+            .collect();
+        let strides_for = |s: &[usize]| -> Vec<usize> {
+            let own = kernels::contiguous_strides(s);
+            let off = nd - s.len();
+            (0..nd)
+                .map(|d| if d < off || (s[d - off] == 1 && out_shape[d] != 1) { 0 } else { own[d - off] })
+                .collect()
+        };
+        Self { a_strides: strides_for(a), b_strides: strides_for(b), out_shape }
+    }
+
+    fn numel(&self) -> usize {
+        self.out_shape.iter().product()
+    }
+
+    /// Calls `f(out_offset, a_offset, b_offset)` for every output element in row-major order.
+    fn for_each(&self, mut f: impl FnMut(usize, usize, usize)) {
+        let nd = self.out_shape.len();
+        if self.numel() == 0 {
+            return;
+        }
+        if nd == 0 {
+            f(0, 0, 0);
+            return;
+        }
+        let last = nd - 1;
+        let (inner, sa_l, sb_l) = (self.out_shape[last], self.a_strides[last], self.b_strides[last]);
+        let mut idx = vec![0usize; nd];
+        let (mut oa, mut ob, mut o) = (0usize, 0usize, 0usize);
+        loop {
+            for i in 0..inner {
+                f(o + i, oa + i * sa_l, ob + i * sb_l);
+            }
+            o += inner;
+            // Advance the odometer over the outer dimensions.
+            let mut d = last;
+            loop {
+                if d == 0 {
+                    return;
+                }
+                d -= 1;
+                idx[d] += 1;
+                oa += self.a_strides[d];
+                ob += self.b_strides[d];
+                if idx[d] < self.out_shape[d] {
+                    break;
+                }
+                oa -= self.a_strides[d] * self.out_shape[d];
+                ob -= self.b_strides[d] * self.out_shape[d];
+                idx[d] = 0;
+            }
+        }
     }
 }
 
@@ -685,6 +868,66 @@ mod tests {
         }
         y.sum().backward();
         assert_eq!(x.grad().unwrap(), vec![1.0]);
+    }
+
+    #[test]
+    fn broadcast_forward_values() {
+        let a = Tensor::from_fn(&[2, 3], |i| i as f32); // [[0,1,2],[3,4,5]]
+        let row = Tensor::new(vec![10.0, 20.0, 30.0], &[3]);
+        let col = Tensor::new(vec![100.0, 200.0], &[2, 1]);
+        assert_eq!(a.add(&row).to_vec(), vec![10., 21., 32., 13., 24., 35.]);
+        assert_eq!(a.sub(&col).to_vec(), vec![-100., -99., -98., -197., -196., -195.]);
+        let outer = col.mul(&row); // [2,1] * [3] -> [2,3]
+        assert_eq!(outer.shape(), vec![2, 3]);
+        assert_eq!(outer.to_vec(), vec![1000., 2000., 3000., 2000., 4000., 6000.]);
+        assert_eq!(a.mul(&Tensor::scalar(2.0)).to_vec(), vec![0., 2., 4., 6., 8., 10.]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not broadcast-compatible")]
+    fn broadcast_rejects_incompatible_shapes() {
+        let _ = Tensor::zeros(&[2, 3]).add(&Tensor::zeros(&[2]));
+    }
+
+    #[test]
+    fn broadcast_add_mul_sub_gradients() {
+        let x = param(&[2, 3, 4], 10);
+        let bias = param(&[4], 11);
+        assert_grads(&[x.clone(), bias.clone()], |t| t[0].add(&t[1]));
+        assert_grads(&[x.clone(), bias.clone()], |t| t[0].mul(&t[1]));
+        assert_grads(&[x.clone(), bias.clone()], |t| t[1].sub(&t[0]));
+
+        let p = param(&[2, 1, 4], 12);
+        let q = param(&[3, 1], 13);
+        assert_grads(&[p.clone(), q.clone()], |t| t[0].mul(&t[1]));
+        assert_grads(&[p.clone(), q.clone()], |t| t[0].add(&t[1]));
+
+        let s = param(&[], 14);
+        assert_grads(&[x.clone(), s], |t| t[0].mul(&t[1]));
+        let same = param(&[2, 3, 4], 15);
+        assert_grads(&[x, same], |t| t[0].mul(&t[1]).sub(&t[1]));
+    }
+
+    #[test]
+    fn residual_branch_gradients_accumulate() {
+        // y = x + x ⊙ x  =>  dy/dx = 1 + 2x
+        let x = param(&[5], 16);
+        let y = x.add(&x.mul(&x));
+        y.sum().backward();
+        let g = x.grad().unwrap();
+        for (gi, xi) in g.iter().zip(x.to_vec()) {
+            assert!((gi - (1.0 + 2.0 * xi)).abs() < 1e-6);
+        }
+        assert_grads(&[x], |t| t[0].add(&t[0].mul(&t[0])));
+    }
+
+    #[test]
+    fn constant_operand_gets_no_gradient() {
+        let x = param(&[3], 17);
+        let c = Tensor::new(vec![1.0, 2.0, 3.0], &[3]);
+        x.mul(&c).sum().backward();
+        assert_eq!(x.grad().unwrap(), vec![1.0, 2.0, 3.0]);
+        assert!(c.grad().is_none());
     }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
