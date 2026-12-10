@@ -744,8 +744,13 @@ impl KernelSink for PlanUpdater<'_> {
     }
 
     fn emit(&mut self, kernel: Kernel, params: KernelParams, _buffers: &[&GpuBuffer], groups: (u32, u32, u32)) {
-        let step = &self.plan.steps[self.cursor];
-        assert!(step.kernel == kernel && step.groups == groups, "plan update diverged from the recorded plan at step {}", self.cursor);
+        let step = self.plan.steps.get(self.cursor);
+        assert!(
+            step.is_some_and(|s| s.kernel == kernel && s.groups == groups),
+            "plan update diverged from the recorded plan at step {} of {}",
+            self.cursor,
+            self.plan.steps.len()
+        );
         let base = self.cursor * self.plan.stride_words;
         self.plan.params[base..base + 16].copy_from_slice(&params);
         self.cursor += 1;
