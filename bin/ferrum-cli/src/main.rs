@@ -2,15 +2,18 @@
 //!
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
+//! * `chat`: stream a KV-cached completion from a checkpoint.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use ferrum_infer::{InferenceEngine, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
-use ferrum_train::{save_checkpoint, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset};
+use ferrum_train::{load_checkpoint, save_checkpoint, train_step, AdamW, AdamWConfig, CosineScheduler, TextDataset};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -35,12 +38,43 @@ enum Command {
     },
     /// Pre-train a model from scratch.
     Pretrain(PretrainArgs),
+    /// Generate a streamed completion from a checkpoint.
+    Chat(ChatArgs),
+}
+
+#[derive(Args)]
+struct ChatArgs {
+    /// Checkpoint directory (config.json + model.safetensors).
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Tokenizer JSON used for training.
+    #[arg(long)]
+    tokenizer: PathBuf,
+    /// Prompt text.
+    #[arg(long)]
+    prompt: String,
+    /// Maximum number of new tokens.
+    #[arg(long, default_value_t = 128)]
+    max_tokens: usize,
+    /// Sampling temperature (0 = greedy).
+    #[arg(long, default_value_t = 0.8)]
+    temp: f32,
+    /// Top-k cutoff (0 = disabled).
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    /// Nucleus cutoff (1.0 = disabled).
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+    /// Sampling seed.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::TrainTok { input, vocab_size, out } => train_tok(input, vocab_size, out),
         Command::Pretrain(args) => pretrain(args),
+        Command::Chat(args) => chat(args),
     }
 }
 
@@ -142,6 +176,44 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
     }
     save_checkpoint(&a.out_dir, &model)?;
     println!("trained {} steps in {:.1}s; checkpoint written to {}", a.steps, start.elapsed().as_secs_f64(), a.out_dir.display());
+    Ok(())
+}
+
+fn chat(a: ChatArgs) -> Result<()> {
+    let model = load_checkpoint(&a.checkpoint)?;
+    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
+    ensure!(
+        tok.vocab_size() == model.config.vocab_size,
+        "tokenizer vocab {} does not match checkpoint vocab {}",
+        tok.vocab_size(),
+        model.config.vocab_size
+    );
+    let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
+    let mut engine = InferenceEngine::new(model, tok, sampler);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write!(out, "{}", a.prompt)?;
+    out.flush()?;
+    let mut io_error = None;
+    let stats = engine.generate_stream(&a.prompt, a.max_tokens, |text| {
+        if io_error.is_none() {
+            if let Err(e) = out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+                io_error = Some(e);
+            }
+        }
+    });
+    if let Some(e) = io_error {
+        return Err(e).context("writing generated text");
+    }
+    writeln!(out)?;
+    eprintln!(
+        "[{} prompt tokens | prefill {:.1} ms | {} new tokens at {:.1} tok/s{}]",
+        stats.prompt_tokens,
+        stats.prefill_ms,
+        stats.generated_tokens,
+        stats.decode_tokens_per_sec(),
+        if stats.stopped_on_eos { " | stopped on <EOS>" } else { "" }
+    );
     Ok(())
 }
 
