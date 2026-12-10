@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::{kernels, Tensor};
-use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
+use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -98,6 +98,75 @@ impl TextDataset {
         }
         (inputs, targets)
     }
+
+    /// Moves the last `fraction` of the token stream out of the dataset and returns it as a
+    /// held-out validation stream. The cut is moved forward to the next `<BOS>`, so no
+    /// document is shared between the two sets (unless the tail has no document start).
+    pub fn split_validation(&mut self, fraction: f64) -> Result<Vec<u32>> {
+        ensure!(fraction > 0.0 && fraction < 1.0, "validation fraction must be in (0, 1), got {fraction}");
+        let len = self.tokens.len();
+        let mut cut = len - ((len as f64 * fraction).ceil() as usize).min(len);
+        if let Some(i) = self.tokens[cut..].iter().position(|&t| t == BOS_ID) {
+            cut += i;
+        }
+        let need = self.seq_len + 1;
+        ensure!(
+            len - cut >= need && cut >= need,
+            "corpus of {len} tokens is too small to hold out {:.1}% for validation with seq_len {} \
+             (each side needs at least {need} tokens)",
+            fraction * 100.0,
+            self.seq_len
+        );
+        Ok(self.tokens.split_off(cut))
+    }
+}
+
+/// Mean next-token loss of a model on held-out tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvalStats {
+    /// Mean cross-entropy in nats per token.
+    pub loss: f32,
+    /// `exp(loss)`.
+    pub perplexity: f32,
+    /// Number of predicted tokens the mean is over.
+    pub tokens: usize,
+}
+
+/// Evaluates `model` on `tokens` without building a graph: the stream is cut into
+/// non-overlapping `seq_len` windows, each predicting its next `seq_len` tokens, run in
+/// batches of `batch_size`. With `max_windows`, that many windows are taken, evenly spaced
+/// over the stream, so a periodic evaluation stays cheap but representative.
+pub fn evaluate(
+    model: &FerrumForCausalLM,
+    tokens: &[u32],
+    seq_len: usize,
+    batch_size: usize,
+    max_windows: Option<usize>,
+) -> Result<EvalStats> {
+    ensure!(seq_len > 0 && batch_size > 0, "seq_len and batch_size must be positive");
+    let available = tokens.len().saturating_sub(1) / seq_len;
+    ensure!(available > 0, "evaluation needs at least seq_len + 1 = {} tokens, got {}", seq_len + 1, tokens.len());
+    let n = max_windows.map_or(available, |m| m.clamp(1, available));
+    let starts: Vec<usize> = (0..n).map(|i| i * available / n * seq_len).collect();
+
+    let _no_grad = ferrum_tensor::no_grad();
+    let (mut total, mut count) = (0.0f64, 0usize);
+    let (mut inputs, mut targets) = (Vec::new(), Vec::new());
+    for chunk in starts.chunks(batch_size) {
+        inputs.clear();
+        targets.clear();
+        for &o in chunk {
+            inputs.extend_from_slice(&tokens[o..o + seq_len]);
+            targets.extend_from_slice(&tokens[o + 1..o + seq_len + 1]);
+        }
+        let logits = model.forward(&inputs, chunk.len(), seq_len);
+        let valid = targets.iter().filter(|&&t| t != ferrum_tokenizer::PAD_ID).count();
+        let loss = cross_entropy_loss(&logits, &targets, ferrum_tokenizer::PAD_ID).item();
+        total += loss as f64 * valid as f64;
+        count += valid;
+    }
+    let loss = if count == 0 { 0.0 } else { (total / count as f64) as f32 };
+    Ok(EvalStats { loss, perplexity: loss.exp(), tokens: count })
 }
 
 /// Default document separator: a blank line.
@@ -611,7 +680,6 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_tokenizer::BOS_ID;
 
     #[test]
     fn dataset_batches_are_shifted_windows() {
@@ -892,6 +960,45 @@ mod tests {
         save_checkpoint(plain.path(), &model).unwrap();
         let err = load_training_state(plain.path(), &model, &mut fresh(&model)).unwrap_err();
         assert!(format!("{err:#}").contains("no resumable training state"), "{err:#}");
+    }
+
+    #[test]
+    fn validation_split_starts_at_a_document_and_shares_nothing() {
+        let doc = |id: u32, len: usize| -> Vec<u32> {
+            let mut d = vec![BOS_ID];
+            d.extend((0..len).map(|i| 300 + id * 50 + i as u32));
+            d.push(EOS_ID);
+            d
+        };
+        let tokens: Vec<u32> = (0..10).flat_map(|i| doc(i, 18)).collect(); // 10 docs × 20 tokens
+        let mut data = TextDataset::from_tokens(tokens.clone(), 8, 2, 0).unwrap();
+        let val = data.split_validation(0.25).unwrap();
+        // 25% of 200 = 50 tokens → cut at 150, which is mid-document 7; moved to doc 8's <BOS>.
+        assert_eq!(val.len(), 40);
+        assert_eq!(val[0], BOS_ID);
+        assert_eq!(data.num_tokens() + val.len(), tokens.len());
+        assert_eq!([data.tokens(), &val[..]].concat(), tokens);
+        assert!(data.split_validation(0.0).is_err());
+        let mut tiny = TextDataset::from_tokens(tokens[..12].to_vec(), 8, 1, 0).unwrap();
+        assert!(tiny.split_validation(0.5).is_err(), "both halves must fit a window");
+    }
+
+    #[test]
+    fn evaluate_matches_the_training_loss_and_builds_no_graph() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 9).unwrap();
+        let tokens: Vec<u32> = (0..65).map(|i| ((i * 7 + 3) % 250) as u32).collect();
+        // Four non-overlapping 16-token windows, so one batch of 4 is the same computation.
+        let stats = evaluate(&model, &tokens, 16, 3, None).unwrap();
+        assert_eq!(stats.tokens, 64);
+        let (inputs, targets): (Vec<u32>, Vec<u32>) =
+            ((0..4).flat_map(|w| tokens[w * 16..w * 16 + 16].to_vec()).collect(), tokens[1..65].to_vec());
+        let reference = cross_entropy_loss(&model.forward(&inputs, 4, 16), &targets, ferrum_tokenizer::PAD_ID).item();
+        assert!((stats.loss - reference).abs() < 1e-5, "{} vs {reference}", stats.loss);
+        assert!((stats.perplexity - reference.exp()).abs() < 1e-3);
+        assert!(model.parameters().iter().all(|p| p.grad().is_none()), "evaluation must not touch gradients");
+        // Subsampling picks evenly spaced windows.
+        assert_eq!(evaluate(&model, &tokens, 16, 3, Some(2)).unwrap().tokens, 32);
+        assert!(evaluate(&model, &tokens[..16], 16, 3, None).is_err());
     }
 
     #[test]
