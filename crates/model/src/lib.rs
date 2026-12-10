@@ -465,6 +465,124 @@ impl GroupedQueryAttention {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Transformer block & full model
+// ---------------------------------------------------------------------------------------------
+
+/// Pre-norm block: `h = x + GQA(norm₁(x))`, `y = h + SwiGLU(norm₂(h))`.
+#[derive(Clone)]
+pub struct TransformerBlock {
+    /// Norm before attention.
+    pub attn_norm: RmsNorm,
+    /// Self-attention.
+    pub attn: GroupedQueryAttention,
+    /// Norm before the feed-forward network.
+    pub ffn_norm: RmsNorm,
+    /// Feed-forward network.
+    pub ffn: SwiGlu,
+}
+
+impl TransformerBlock {
+    /// Initialises one block.
+    pub fn new(cfg: &ModelConfig, init: &mut Initializer) -> Self {
+        Self {
+            attn_norm: RmsNorm::new(cfg.d_model, cfg.norm_eps),
+            attn: GroupedQueryAttention::new(cfg, init),
+            ffn_norm: RmsNorm::new(cfg.d_model, cfg.norm_eps),
+            ffn: SwiGlu::new(cfg, init),
+        }
+    }
+
+    /// Graph path over `[B, T, d_model]`.
+    pub fn forward(&self, x: &Tensor, rope: &Rope) -> Tensor {
+        let h = x.add(&self.attn.forward(&self.attn_norm.forward(x), rope));
+        h.add(&self.ffn.forward(&self.ffn_norm.forward(&h)))
+    }
+
+    fn named_parameters(&self, prefix: &str, out: &mut Vec<(String, Tensor)>) {
+        let p = |name: &str| format!("{prefix}.{name}");
+        out.push((p("input_layernorm.weight"), self.attn_norm.weight.clone()));
+        out.push((p("self_attn.q_proj.weight"), self.attn.wq.clone()));
+        out.push((p("self_attn.k_proj.weight"), self.attn.wk.clone()));
+        out.push((p("self_attn.v_proj.weight"), self.attn.wv.clone()));
+        out.push((p("self_attn.o_proj.weight"), self.attn.wo.clone()));
+        out.push((p("post_attention_layernorm.weight"), self.ffn_norm.weight.clone()));
+        out.push((p("mlp.gate_proj.weight"), self.ffn.w_gate.clone()));
+        out.push((p("mlp.up_proj.weight"), self.ffn.w_up.clone()));
+        out.push((p("mlp.down_proj.weight"), self.ffn.w_down.clone()));
+    }
+}
+
+/// Decoder-only causal language model.
+#[derive(Clone)]
+pub struct FerrumForCausalLM {
+    /// Architecture.
+    pub config: ModelConfig,
+    /// Token embeddings `[V, d_model]`.
+    pub embed_tokens: Tensor,
+    /// Transformer blocks.
+    pub layers: Vec<TransformerBlock>,
+    /// Final norm.
+    pub norm: RmsNorm,
+    /// Output projection `[d_model, V]` (untied).
+    pub lm_head: Tensor,
+    /// Shared rotary tables.
+    pub rope: Rope,
+}
+
+impl FerrumForCausalLM {
+    /// Builds a randomly initialised model (seeded, reproducible).
+    pub fn new(config: ModelConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let mut init = Initializer::new(seed);
+        let embed_tokens = init.normal(&[config.vocab_size, config.d_model], INIT_STD);
+        let layers = (0..config.n_layers).map(|_| TransformerBlock::new(&config, &mut init)).collect();
+        let norm = RmsNorm::new(config.d_model, config.norm_eps);
+        let lm_head = init.normal(&[config.d_model, config.vocab_size], INIT_STD);
+        let rope = Rope::new(config.d_head(), config.max_seq_len, config.rope_theta);
+        Ok(Self { config, embed_tokens, layers, norm, lm_head, rope })
+    }
+
+    /// Graph path: `input_ids` is row-major `[batch, seq]`; returns logits `[batch, seq, V]`.
+    pub fn forward(&self, input_ids: &[u32], batch: usize, seq: usize) -> Tensor {
+        assert_eq!(input_ids.len(), batch * seq, "input_ids length must equal batch * seq");
+        assert!(seq <= self.config.max_seq_len, "sequence length {seq} exceeds context {}", self.config.max_seq_len);
+        let mut x = Tensor::embedding_lookup(&self.embed_tokens, input_ids).reshape(&[batch, seq, self.config.d_model]);
+        for layer in &self.layers {
+            x = layer.forward(&x, &self.rope);
+        }
+        self.norm.forward(&x).matmul(&self.lm_head)
+    }
+
+    /// Every parameter with its Llama-style name, in a stable order.
+    pub fn named_parameters(&self) -> Vec<(String, Tensor)> {
+        let mut out = vec![("model.embed_tokens.weight".to_string(), self.embed_tokens.clone())];
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer.named_parameters(&format!("model.layers.{i}"), &mut out);
+        }
+        out.push(("model.norm.weight".to_string(), self.norm.weight.clone()));
+        out.push(("lm_head.weight".to_string(), self.lm_head.clone()));
+        out
+    }
+
+    /// All trainable tensors (same order as [`Self::named_parameters`]).
+    pub fn parameters(&self) -> Vec<Tensor> {
+        self.named_parameters().into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Total number of scalar parameters.
+    pub fn num_parameters(&self) -> usize {
+        self.parameters().iter().map(Tensor::numel).sum()
+    }
+
+    /// Clears every parameter's gradient.
+    pub fn zero_grad(&self) {
+        for p in self.parameters() {
+            p.zero_grad();
+        }
+    }
+}
+
 /// `1 / sqrt(mean(row²) + ε)`.
 #[inline]
 fn rms_inverse(row: &[f32], eps: f32) -> f32 {
@@ -695,6 +813,58 @@ mod tests {
         let wk = attn.wk.clone();
         let base = attn.clone();
         assert_grads(&[x, wk], |t| GroupedQueryAttention { wk: t[1].clone(), ..base.clone() }.forward(&t[0], &rope));
+    }
+
+    #[test]
+    fn model_forward_shapes_and_parameter_count() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 0).unwrap();
+        assert_eq!(model.num_parameters(), cfg.num_parameters());
+        let named = model.named_parameters();
+        assert_eq!(named.len(), 1 + 9 * cfg.n_layers + 2);
+        assert_eq!(named[1].0, "model.layers.0.input_layernorm.weight");
+        let ids: Vec<u32> = (0..2 * 7).map(|i| (i * 37 % cfg.vocab_size) as u32).collect();
+        let logits = model.forward(&ids, 2, 7);
+        assert_eq!(logits.shape(), vec![2, 7, cfg.vocab_size]);
+        assert!(logits.to_vec().iter().all(|v| v.is_finite()));
+        let block_out = model.layers[0].forward(&Tensor::zeros(&[2, 7, cfg.d_model]), &model.rope);
+        assert_eq!(block_out.shape(), vec![2, 7, cfg.d_model]);
+    }
+
+    #[test]
+    fn model_is_causal() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 1).unwrap();
+        let mut ids = vec![5, 17, 99, 3, 250, 42];
+        let a = model.forward(&ids, 1, 6).to_vec();
+        ids[5] = 7;
+        let b = model.forward(&ids, 1, 6).to_vec();
+        let past = 5 * cfg.vocab_size;
+        assert_eq!(a[..past], b[..past]);
+        assert_ne!(a[past..], b[past..]);
+    }
+
+    #[test]
+    fn every_parameter_receives_finite_nonzero_gradient() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg, 2).unwrap();
+        let ids = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        model.forward(&ids, 2, 4).mean().backward();
+        for (name, p) in model.named_parameters() {
+            let g = p.grad().unwrap_or_else(|| panic!("{name} has no gradient"));
+            assert!(g.iter().all(|v| v.is_finite()), "{name} has non-finite gradient");
+            assert!(g.iter().any(|v| *v != 0.0), "{name} has all-zero gradient");
+        }
+        model.zero_grad();
+        assert!(model.parameters().iter().all(|p| p.grad().is_none()));
+    }
+
+    #[test]
+    fn no_grad_forward_builds_no_graph() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 3).unwrap();
+        let _g = ferrum_tensor::no_grad();
+        let logits = model.forward(&[1, 2, 3], 1, 3);
+        assert!(logits.is_leaf());
     }
 
     #[test]
