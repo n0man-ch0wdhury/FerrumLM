@@ -11,7 +11,10 @@
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
 use std::time::Instant;
 
-use ferrum_gpu::{GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, MAX_ATTENTION_CONTEXT};
+use ferrum_gpu::{
+    DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, NormQkvRope, NormSwiglu,
+    MAX_ATTENTION_CONTEXT,
+};
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
@@ -274,6 +277,8 @@ struct GpuRunner {
     /// Projection matrices and the output head, in `precision`.
     proj: GpuBuffer,
     precision: GpuWeights,
+    /// Whether single-token steps use the fused decode kernels (all widths even).
+    fused_decode: bool,
     embed: usize,
     norm: usize,
     lm_head: usize,
@@ -338,6 +343,10 @@ impl GpuRunner {
             weights: ctx.upload(&packed, "weights")?,
             proj,
             precision,
+            // Every matrix width is even when these are, so every projection offset is too.
+            fused_decode: [cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.d_head(), cfg.ffn_dim, cfg.vocab_size]
+                .iter()
+                .all(|v| v % 2 == 0),
             k_cache: ctx.zeros(cache_len, "k_cache")?,
             v_cache: ctx.zeros(cache_len, "v_cache")?,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
@@ -369,6 +378,9 @@ impl GpuRunner {
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
         let f16 = self.precision == GpuWeights::F16;
+        // A single token (decode) takes the fused kernels: 4 dispatches per layer instead of 13.
+        // They need even widths and offsets, which every preset has; see `GpuRunner::new`.
+        let fused = n == 1 && self.fused_decode;
         // `out (+)= x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
         let matmul = |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w_off: usize, out: (&GpuBuffer, usize), acc| {
             let dims = MatmulDims::single(n, k, m, false, false, acc);
@@ -386,12 +398,32 @@ impl GpuRunner {
         for (l, o) in self.layers.iter().enumerate() {
             let cache_off = l * t_max * kvd;
             let row_off = cache_off + start_pos * kvd;
-            sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
-            project(sink, d, qd, &a.xn, o.wq, (&a.q, 0))?;
-            project(sink, d, kvd, &a.xn, o.wk, (&self.k_cache, row_off))?;
-            project(sink, d, kvd, &a.xn, o.wv, (&self.v_cache, row_off))?;
-            sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
-            sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+            if fused {
+                let shape = NormQkvRope {
+                    d,
+                    q_dim: qd,
+                    kv_dim: kvd,
+                    d_head: dh,
+                    norm_off: o.attn_norm,
+                    wq_off: o.wq,
+                    wk_off: o.wk,
+                    wv_off: o.wv,
+                    eps,
+                    k_row_off: row_off,
+                    v_row_off: row_off,
+                    cos_off: self.cos,
+                    sin_off: self.sin,
+                    pos: start_pos,
+                };
+                sink.norm_qkv_rope(&a.x, w, &self.proj, f16, &a.q, &self.k_cache, &self.v_cache, &shape)?;
+            } else {
+                sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
+                project(sink, d, qd, &a.xn, o.wq, (&a.q, 0))?;
+                project(sink, d, kvd, &a.xn, o.wk, (&self.k_cache, row_off))?;
+                project(sink, d, kvd, &a.xn, o.wv, (&self.v_cache, row_off))?;
+                sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
+                sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+            }
             sink.attention(
                 &a.q,
                 (&self.k_cache, cache_off),
@@ -404,10 +436,15 @@ impl GpuRunner {
                 dh,
             )?;
             residual(sink, qd, d, &a.att, o.wo)?;
-            sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
-            project(sink, d, f, &a.xn, o.w_gate, (&a.gate, 0))?;
-            project(sink, d, f, &a.xn, o.w_up, (&a.up, 0))?;
-            sink.silu_mul(&a.gate, &a.up, n * f)?;
+            if fused {
+                let shape = NormSwiglu { d, ffn: f, norm_off: o.ffn_norm, w_gate_off: o.w_gate, w_up_off: o.w_up, eps };
+                sink.norm_swiglu(&a.x, w, &self.proj, f16, &a.gate, &shape)?;
+            } else {
+                sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
+                project(sink, d, f, &a.xn, o.w_gate, (&a.gate, 0))?;
+                project(sink, d, f, &a.xn, o.w_up, (&a.up, 0))?;
+                sink.silu_mul(&a.gate, &a.up, n * f)?;
+            }
             residual(sink, f, d, &a.gate, o.w_down)?;
         }
         sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
@@ -1124,6 +1161,36 @@ mod tests {
             check(&engine.decode_step(tok, pos), pos);
         }
         assert_eq!(engine.device(), Device::Gpu);
+    }
+
+    #[test]
+    fn odd_widths_fall_back_to_unfused_decode_and_stay_correct() {
+        if !device::gpu_for_test("the unfused GPU decode check") {
+            return;
+        }
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.ffn_dim = 127; // odd: the fused kernels cannot read column pairs
+        for precision in [GpuWeights::F32, GpuWeights::F16] {
+            let model = FerrumForCausalLM::new(cfg.clone(), 93).unwrap();
+            let ids: Vec<u32> = (0..12).map(|i| ((i * 37 + 1) % cfg.vocab_size) as u32).collect();
+            let mut cpu =
+                InferenceEngine::on_device(model.clone(), ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Cpu);
+            let mut gpu = InferenceEngine::on_device_with(
+                model,
+                ByteLevelBpeTokenizer::new(),
+                Sampler::greedy(),
+                Device::Gpu,
+                precision,
+            );
+            let Backend::Gpu(runner) = &gpu.backend else { panic!("expected a GPU engine") };
+            assert!(!runner.fused_decode);
+            let tol = if precision == GpuWeights::F32 { 1e-4 } else { 5e-2 };
+            let close = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max) < tol;
+            assert!(close(&cpu.prefill(&ids[..4]), &gpu.prefill(&ids[..4])));
+            for (pos, &t) in ids.iter().enumerate().skip(4) {
+                assert!(close(&cpu.decode_step(t, pos), &gpu.decode_step(t, pos)), "{precision:?} at {pos}");
+            }
+        }
     }
 
     #[test]
