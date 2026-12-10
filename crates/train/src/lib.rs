@@ -284,6 +284,43 @@ impl CosineScheduler {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Training step
+// ---------------------------------------------------------------------------------------------
+
+/// Statistics of one optimisation step.
+#[derive(Debug, Clone, Copy)]
+pub struct StepStats {
+    /// Mean cross-entropy before the update.
+    pub loss: f32,
+    /// Global gradient norm before clipping.
+    pub grad_norm: f32,
+}
+
+/// Forward, loss, backward, clip, AdamW update, zero-grad — for one `[batch, seq]` batch.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step(
+    model: &FerrumForCausalLM,
+    opt: &mut AdamW,
+    inputs: &[u32],
+    targets: &[u32],
+    batch: usize,
+    seq: usize,
+    lr: f32,
+    max_grad_norm: f32,
+) -> StepStats {
+    let logits = model.forward(inputs, batch, seq);
+    let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
+    let value = loss.item();
+    loss.backward();
+    drop(loss);
+    drop(logits);
+    let grad_norm = clip_grad_norm(&model.parameters(), max_grad_norm);
+    opt.step(lr);
+    opt.zero_grad();
+    StepStats { loss: value, grad_norm }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Checkpointing
 // ---------------------------------------------------------------------------------------------
 
@@ -515,6 +552,24 @@ mod tests {
         std::fs::write(dir.path().join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(load_checkpoint(dir.path()).is_err());
         assert!(load_checkpoint(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn tiny_model_overfits_a_single_sequence() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 42).unwrap();
+        let seq: Vec<u32> = (0..17).map(|i| ((i * 31 + 7) % 300) as u32).collect();
+        let (inputs, targets) = (&seq[..16], &seq[1..]);
+        let mut opt = AdamW::new(model.parameters(), AdamWConfig { weight_decay: 0.0, ..Default::default() });
+        let steps = 300;
+        let sched = CosineScheduler::new(1e-2, 1e-3, 10, steps);
+        let first = train_step(&model, &mut opt, inputs, targets, 1, 16, sched.lr(0), 1.0).loss;
+        assert!((first - (cfg.vocab_size as f32).ln()).abs() < 0.5, "initial loss {first} should be ≈ ln V");
+        let mut last = first;
+        for s in 1..steps {
+            last = train_step(&model, &mut opt, inputs, targets, 1, 16, sched.lr(s), 1.0).loss;
+        }
+        assert!(last < 0.05, "loss after {steps} steps: {last} (start {first})");
     }
 
     #[test]
