@@ -421,20 +421,28 @@ impl InferenceEngine {
         Self::on_device(model, tokenizer, sampler, device::current())
     }
 
-    /// Builds an engine on `device`. A GPU request falls back to the CPU (with a warning)
-    /// only if no GPU can be used or the model does not fit on it.
+    /// Builds an engine on `device`. A GPU request falls back to the CPU, with a warning on
+    /// stderr, only if no GPU can be used or the model does not fit on it; check
+    /// [`Self::device`] for where it actually runs. A CPU request never opens the GPU.
     pub fn on_device(model: FerrumForCausalLM, tokenizer: ByteLevelBpeTokenizer, mut sampler: Sampler, device: Device) -> Self {
         let cfg = model.config.clone();
         sampler.reserve(cfg.vocab_size);
-        let gpu = match (device, device::gpu()) {
-            (Device::Gpu, Some(ctx)) => match GpuRunner::new(ctx, &model) {
-                Ok(r) => Some(Box::new(r)),
-                Err(e) => {
-                    eprintln!("ferrum: {e}; running inference on the CPU");
+        let gpu = match device {
+            Device::Cpu => None,
+            Device::Gpu => match device::gpu() {
+                None => {
+                    let reason = device::gpu_unavailable_reason().unwrap_or_else(|| "no GPU".into());
+                    eprintln!("ferrum: GPU requested but unavailable ({reason}); running inference on the CPU");
                     None
                 }
+                Some(ctx) => match GpuRunner::new(ctx, &model) {
+                    Ok(r) => Some(Box::new(r)),
+                    Err(e) => {
+                        eprintln!("ferrum: {e}; running inference on the CPU");
+                        None
+                    }
+                },
             },
-            _ => None,
         };
         let backend = match gpu {
             Some(r) => Backend::Gpu(r),
