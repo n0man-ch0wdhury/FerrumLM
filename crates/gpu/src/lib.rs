@@ -284,11 +284,13 @@ impl GpuContext {
             source: wgpu::ShaderSource::Wgsl(f16_source.into()),
         });
         let matmul_f16 = pipeline(&module_f16, "main");
+        // Kernels with whole-workgroup reductions get the prelude that implements them.
+        let reduce = include_str!("shaders/reduce.wgsl");
         let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("transformer"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transformer.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{reduce}{}", include_str!("shaders/transformer.wgsl")).into()),
         });
-        let decode_src = include_str!("shaders/decode.wgsl");
+        let decode_src = format!("{reduce}{}", include_str!("shaders/decode.wgsl"));
         let decode_f16_src = decode_src
             .replace(
                 "var<storage, read> wp: array<f32>; // FERRUM_WP_BINDING",

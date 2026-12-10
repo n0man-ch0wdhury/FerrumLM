@@ -34,28 +34,20 @@ var<workgroup> part0: array<f32, 256>;
 var<workgroup> part1: array<f32, 256>;
 var<workgroup> part2: array<f32, 256>;
 var<workgroup> part3: array<f32, 256>;
-var<workgroup> sumsq: array<f32, 256>;
-
-// Sum of x² over the row of width d, reduced across the whole workgroup into sumsq[0].
-fn reduce_sumsq(li: u32, d: u32) {
+// Sum of x² over the row of width d, reduced across the whole workgroup (wg_sum comes from
+// the reduction prelude, reduce.wgsl or reduce_subgroup.wgsl).
+fn sum_sq(lane: Lane, d: u32) -> f32 {
     var s = 0.0;
-    for (var q = li; q < d; q += 256u) {
+    for (var q = lane.li; q < d; q += 256u) {
         let v = x[q];
         s += v * v;
     }
-    sumsq[li] = s;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
-        if (li < stride) {
-            sumsq[li] += sumsq[li + stride];
-        }
-        workgroupBarrier();
-    }
+    return wg_sum(s, lane);
 }
 
 // ----------------------------------------------------------------------------------------
 // norm_qkv_rope: columns 0..qd go to Q, qd..qd+kvd to the K cache row, the rest to the V
-// cache row. Workgroup (16, 16): 16 column pairs, the k loop split 16 ways.
+// cache row. 256 invocations as 16 × 16 (lid): 16 column pairs, the k loop split 16 ways.
 // p0 = d, p1 = qd, p2 = kvd, p3 = d_head, p5 = norm_off, p6 = wq_off, p7 = wk_off,
 // p8 = wv_off, p9 = bits(eps), p10 = k_row_off, p11 = v_row_off, p12 = cos_off,
 // p13 = sin_off, p14 = pos
@@ -65,9 +57,10 @@ fn reduce_sumsq(li: u32, d: u32) {
 @group(0) @binding(5) var<storage, read_write> k_cache: array<f32>;
 @group(0) @binding(6) var<storage, read_write> v_cache: array<f32>;
 
-@compute @workgroup_size(16, 16, 1)
-fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
-                 @builtin(local_invocation_index) li: u32) {
+@compute @workgroup_size(256, 1, 1)
+fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
+    let li = lane.li;
+    let lid = vec2<u32>(li % 16u, li / 16u);
     let d = p.p0;
     let qd = p.p1;
     let kvd = p.p2;
@@ -96,7 +89,7 @@ fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     }
     part0[li] = s.x;
     part1[li] = s.y;
-    reduce_sumsq(li, d);
+    let ss = sum_sq(lane, d);
     for (var stride = 8u; stride > 0u; stride = stride / 2u) {
         if (lid.y < stride) {
             part0[li] += part0[li + stride * 16u];
@@ -107,7 +100,7 @@ fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     if (lid.y != 0u || pair >= pairs) {
         return;
     }
-    let r = inverseSqrt(sumsq[0] / f32(d) + bitcast<f32>(p.p9));
+    let r = inverseSqrt(ss / f32(d) + bitcast<f32>(p.p9));
     var a = part0[lid.x] * r;
     var b = part1[lid.x] * r;
     if (c < qd + kvd) {
@@ -136,7 +129,7 @@ fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
 
 // ----------------------------------------------------------------------------------------
 // norm_swiglu: OUT[j] = silu(r · Σ x̂ W_gate[:, j]) · (r · Σ x̂ W_up[:, j]), x̂ = x ⊙ γ.
-// Workgroup (16, 16): 16 column pairs, the k loop split 16 ways.
+// 256 invocations as 16 × 16 (lid): 16 column pairs, the k loop split 16 ways.
 // p0 = d, p1 = f, p2 = norm_off, p3 = w_gate_off, p4 = w_up_off, p5 = bits(eps)
 // ----------------------------------------------------------------------------------------
 
@@ -146,9 +139,10 @@ fn silu(v: f32) -> f32 {
     return v / (1.0 + exp(-v));
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn norm_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
-               @builtin(local_invocation_index) li: u32) {
+@compute @workgroup_size(256, 1, 1)
+fn norm_swiglu(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
+    let li = lane.li;
+    let lid = vec2<u32>(li % 16u, li / 16u);
     let d = p.p0;
     let f = p.p1;
     let pair = wg.x * 16u + lid.x;
@@ -167,7 +161,7 @@ fn norm_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     part1[li] = g.y;
     part2[li] = u.x;
     part3[li] = u.y;
-    reduce_sumsq(li, d);
+    let ss = sum_sq(lane, d);
     for (var stride = 8u; stride > 0u; stride = stride / 2u) {
         if (lid.y < stride) {
             part0[li] += part0[li + stride * 16u];
@@ -180,7 +174,7 @@ fn norm_swiglu(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     if (lid.y != 0u || j >= f) {
         return;
     }
-    let r = inverseSqrt(sumsq[0] / f32(d) + bitcast<f32>(p.p5));
+    let r = inverseSqrt(ss / f32(d) + bitcast<f32>(p.p5));
     sw_out[j] = silu(part0[lid.x] * r) * (part2[lid.x] * r);
     sw_out[j + 1u] = silu(part1[lid.x] * r) * (part3[lid.x] * r);
 }
