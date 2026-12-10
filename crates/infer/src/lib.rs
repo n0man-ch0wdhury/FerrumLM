@@ -8,7 +8,9 @@
 //! See `docs/06-inference-kv-cache.md`.
 
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
-use ferrum_tokenizer::ByteLevelBpeTokenizer;
+use std::time::Instant;
+
+use ferrum_tokenizer::{ByteLevelBpeTokenizer, EOS_ID};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -289,6 +291,131 @@ impl InferenceEngine {
     pub fn sample_current(&mut self) -> u32 {
         self.sampler.sample(&self.logits)
     }
+
+    /// Encodes `prompt` (with `<BOS>`), prefills, then samples up to `max_tokens` tokens,
+    /// streaming decoded text to `callback`. Stops on `<EOS>`, `max_tokens` or a full context.
+    ///
+    /// After prefill the loop performs no heap allocation: logits, cache, scratch, sampler
+    /// buffers and the UTF-8 pending buffer are all sized up front.
+    pub fn generate_stream(&mut self, prompt: &str, max_tokens: usize, mut callback: impl FnMut(&str)) -> GenerationStats {
+        let mut tokens = self.tokenizer.encode(prompt, true, false);
+        let max_prompt = self.cache.max_seq_len().saturating_sub(1).max(1);
+        if tokens.len() > max_prompt {
+            tokens.drain(..tokens.len() - max_prompt); // keep the most recent context
+        }
+        let longest_token = (0..self.tokenizer.vocab_size() as u32).map(|id| self.tokenizer.token_bytes(id).len()).max();
+        let mut stream = Utf8Stream::with_capacity(longest_token.unwrap_or(1) + 4);
+
+        let t0 = Instant::now();
+        self.prefill_into(&tokens);
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut generated = 0;
+        let mut stopped_on_eos = false;
+        while generated < max_tokens {
+            let next = self.sample_current();
+            if next == EOS_ID {
+                stopped_on_eos = true;
+                break;
+            }
+            generated += 1;
+            stream.push(self.tokenizer.token_bytes(next), &mut callback);
+            if generated == max_tokens || self.cache.remaining() == 0 {
+                break;
+            }
+            let pos = self.cache.pos();
+            self.decode_step_into(next, pos);
+        }
+        stream.finish(&mut callback);
+        GenerationStats {
+            prompt_tokens: tokens.len(),
+            generated_tokens: generated,
+            prefill_ms,
+            decode_ms: t1.elapsed().as_secs_f64() * 1e3,
+            stopped_on_eos,
+        }
+    }
+}
+
+/// Timing and token counts of one [`InferenceEngine::generate_stream`] call.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationStats {
+    /// Prompt length after tokenization (including `<BOS>`).
+    pub prompt_tokens: usize,
+    /// Number of tokens emitted (excluding `<EOS>`).
+    pub generated_tokens: usize,
+    /// Wall time of the prefill pass.
+    pub prefill_ms: f64,
+    /// Wall time of the sampling/decode loop.
+    pub decode_ms: f64,
+    /// Whether generation ended because `<EOS>` was sampled.
+    pub stopped_on_eos: bool,
+}
+
+impl GenerationStats {
+    /// Decode throughput in tokens per second.
+    pub fn decode_tokens_per_sec(&self) -> f64 {
+        if self.decode_ms > 0.0 {
+            self.generated_tokens as f64 / (self.decode_ms / 1e3)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Incremental UTF-8 decoder: emits the longest valid prefix, holds back an incomplete
+/// trailing sequence, and replaces invalid bytes with U+FFFD.
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    /// Creates a stream whose buffer never needs to grow for chunks up to `capacity` bytes.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { pending: Vec::with_capacity(capacity) }
+    }
+
+    /// Appends `bytes` and emits every complete character.
+    pub fn push(&mut self, bytes: &[u8], emit: &mut impl FnMut(&str)) {
+        self.pending.extend_from_slice(bytes);
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    if !s.is_empty() {
+                        emit(s);
+                    }
+                    self.pending.clear();
+                    return;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        emit(std::str::from_utf8(&self.pending[..valid]).expect("prefix validated"));
+                    }
+                    match e.error_len() {
+                        None => {
+                            // Incomplete multi-byte sequence: wait for the next token.
+                            self.pending.drain(..valid);
+                            return;
+                        }
+                        Some(bad) => {
+                            emit("\u{FFFD}");
+                            self.pending.drain(..valid + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes a dangling incomplete sequence as U+FFFD.
+    pub fn finish(&mut self, emit: &mut impl FnMut(&str)) {
+        if !self.pending.is_empty() {
+            emit("\u{FFFD}");
+            self.pending.clear();
+        }
+    }
 }
 
 /// Index of the largest logit (first on ties).
@@ -404,6 +531,96 @@ mod tests {
         let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
         engine.prefill(&[1, 2, 3]);
         engine.decode_step(4, 5);
+    }
+
+    fn collect_stream(chunks: &[&[u8]]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut s = Utf8Stream::with_capacity(8);
+        for c in chunks {
+            s.push(c, &mut |t: &str| out.push(t.to_string()));
+        }
+        s.finish(&mut |t: &str| out.push(t.to_string()));
+        out
+    }
+
+    #[test]
+    fn utf8_stream_holds_back_split_characters() {
+        let crab = "🦀".as_bytes(); // 4 bytes
+        let out = collect_stream(&[b"hi ", &crab[..1], &crab[1..3], &crab[3..], b"!"]);
+        assert_eq!(out, vec!["hi ", "🦀", "!"]);
+        assert_eq!(collect_stream(&[b"a\xFFb"]).concat(), "a\u{FFFD}b");
+        assert_eq!(collect_stream(&[b"x", &crab[..2]]).concat(), "x\u{FFFD}");
+    }
+
+    fn engine_with_trained_tokenizer(seed: u64) -> InferenceEngine {
+        let corpus = "the cat sat on the mat. the dog ran to the cat. 日本語 テキスト 🦀🦀\n".repeat(30);
+        let tok = ByteLevelBpeTokenizer::train(&corpus, 320);
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.vocab_size = tok.vocab_size();
+        cfg.max_seq_len = 64;
+        let model = FerrumForCausalLM::new(cfg, seed).unwrap();
+        InferenceEngine::new(model, tok, Sampler::new(1.0, 0, 1.0, seed))
+    }
+
+    #[test]
+    fn generate_stream_text_equals_decoded_tokens() {
+        let mut engine = engine_with_trained_tokenizer(3);
+        engine.sampler_mut().temperature = 0.0;
+        let mut streamed = String::new();
+        let stats = engine.generate_stream("the cat", 30, |s| streamed.push_str(s));
+
+        // Reproduce the same greedy run by hand and decode the ids in one go.
+        let prompt = engine.tokenizer().encode("the cat", true, false);
+        let mut logits = engine.prefill(&prompt);
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let next = argmax(&logits);
+            if next == EOS_ID {
+                break;
+            }
+            ids.push(next);
+            if ids.len() == 30 {
+                break;
+            }
+            let pos = engine.cache().pos();
+            logits = engine.decode_step(next, pos);
+        }
+        assert_eq!(stats.generated_tokens, ids.len());
+        assert_eq!(streamed, engine.tokenizer().decode(&ids));
+        assert!(stats.decode_tokens_per_sec() >= 0.0);
+    }
+
+    #[test]
+    fn generate_stream_respects_context_window() {
+        let mut engine = engine_with_trained_tokenizer(4);
+        engine.sampler_mut().temperature = 0.0;
+        let long_prompt = "the cat sat on the mat ".repeat(40);
+        let stats = engine.generate_stream(&long_prompt, 1000, |_| {});
+        assert!(stats.prompt_tokens <= 63);
+        assert!(engine.cache().pos() <= 64);
+    }
+
+    #[test]
+    fn generate_stream_stops_on_eos() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 5).unwrap();
+        // Identity blocks, all-ones embeddings, lm_head that only scores <EOS>.
+        for layer in &model.layers {
+            layer.attn.wo.copy_from_slice(&vec![0.0; layer.attn.wo.numel()]);
+            layer.ffn.w_down.copy_from_slice(&vec![0.0; layer.ffn.w_down.numel()]);
+        }
+        model.embed_tokens.copy_from_slice(&vec![1.0; model.embed_tokens.numel()]);
+        let mut head = vec![0.0; model.lm_head.numel()];
+        for i in 0..cfg.d_model {
+            head[i * cfg.vocab_size + EOS_ID as usize] = 1.0;
+        }
+        model.lm_head.copy_from_slice(&head);
+        let mut engine = InferenceEngine::new(model, ByteLevelBpeTokenizer::new(), Sampler::greedy());
+        let mut text = String::new();
+        let stats = engine.generate_stream("hello", 50, |s| text.push_str(s));
+        assert!(stats.stopped_on_eos);
+        assert_eq!(stats.generated_tokens, 0);
+        assert!(text.is_empty());
     }
 
     #[test]
