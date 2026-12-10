@@ -9,7 +9,7 @@ Crate: `crates/tensor` (`ferrum-tensor`)
 pub struct Tensor(Arc<RwLock<TensorInner>>);
 
 pub struct TensorInner {
-    data:          Vec<f32>,             // row-major storage
+    data:          Arc<Vec<f32>>,        // row-major storage, shared copy-on-write
     grad:          Option<Vec<f32>>,     // same length as data, lazily allocated
     shape:         Vec<usize>,
     strides:       Vec<usize>,           // element strides
@@ -42,8 +42,12 @@ data: ┌─────────── i=0 ───────────
       └───────────────────────────┘└───────────────────────────┘
 ```
 
-Every op writes a fresh, contiguous, row-major result, so a stored tensor always has
-standard strides. Strides matter in two places:
+Every op writes a contiguous, row-major result, so a stored tensor always has standard
+strides. Because of that, `reshape` and `detach` need no new data: the result shares the
+input's `Arc` buffer. Every in-place write (`data_mut`, `copy_from_slice`, the optimizer's
+`with_data_and_grad_mut`) goes through `Arc::make_mut`, which copies first if the buffer
+is still shared, so no tensor ever sees another's writes. `shares_storage_with` reports
+whether two tensors currently share a buffer. Strides matter in two places:
 
 1. **Broadcasting.** An operand dimension of size 1 that is broadcast against size `n`
    gets stride `0`. One odometer loop then walks every operand with
@@ -92,7 +96,7 @@ training.
 | `sum(x)`                  | scalar `Σ x`                              | `gx = g · 1`                                                  |
 | `mean(x)`                 | scalar `Σ x / n`                          | `gx = g / n`                                                  |
 | `transpose(x, d0, d1)`    | swap two axes                             | transpose `g` back                                            |
-| `reshape(x, shape)`       | same data, new shape                      | reshape `g` back                                              |
+| `reshape(x, shape)`       | same (shared) data, new shape             | reshape `g` back                                              |
 | `repeat_interleave(x,a,r)`| repeat every slice on axis `a` `r` times  | sum the `r` copies                                            |
 | `embedding_lookup(W, idx)`| `yₜ = W[idxₜ]`                            | scatter-add: `gW[idxₜ] += gₜ`                                  |
 

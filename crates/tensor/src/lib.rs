@@ -423,7 +423,9 @@ pub struct BackwardOp {
 
 /// Storage and autograd state behind a [`Tensor`] handle.
 pub struct TensorInner {
-    data: Vec<f32>,
+    /// Shared so shape-only ops (`reshape`, `detach`) need no copy. Writers go through
+    /// `Arc::make_mut`, which copies first if another tensor still shares the buffer.
+    data: Arc<Vec<f32>>,
     grad: Option<Vec<f32>>,
     shape: Vec<usize>,
     strides: Vec<usize>,
@@ -463,7 +465,7 @@ pub struct DataRef<'a>(RwLockReadGuard<'a, TensorInner>);
 impl Deref for DataRef<'_> {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
-        &self.0.data
+        self.0.data.as_slice()
     }
 }
 
@@ -473,13 +475,13 @@ pub struct DataMut<'a>(RwLockWriteGuard<'a, TensorInner>);
 impl Deref for DataMut<'_> {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
-        &self.0.data
+        self.0.data.as_slice()
     }
 }
 
 impl DerefMut for DataMut<'_> {
     fn deref_mut(&mut self) -> &mut [f32] {
-        &mut self.0.data
+        Arc::make_mut(&mut self.0.data).as_mut_slice()
     }
 }
 
@@ -501,6 +503,11 @@ impl Tensor {
 
     /// Creates a leaf tensor from row-major `data`. Panics if `data.len() != Π shape`.
     pub fn new(data: Vec<f32>, shape: &[usize]) -> Self {
+        Self::from_storage(Arc::new(data), shape)
+    }
+
+    /// A leaf over (possibly shared) storage.
+    fn from_storage(data: Arc<Vec<f32>>, shape: &[usize]) -> Self {
         let numel: usize = shape.iter().product();
         assert_eq!(data.len(), numel, "data length {} does not match shape {:?}", data.len(), shape);
         Self(Arc::new(RwLock::new(TensorInner {
@@ -606,7 +613,7 @@ impl Tensor {
 
     /// Copies the data out.
     pub fn to_vec(&self) -> Vec<f32> {
-        self.read().data.clone()
+        self.read().data.to_vec()
     }
 
     /// The single value of a one-element tensor.
@@ -631,18 +638,24 @@ impl Tensor {
     pub fn with_data_and_grad_mut<R>(&self, f: impl FnOnce(&mut [f32], Option<&mut [f32]>) -> R) -> R {
         let mut inner = self.write();
         let TensorInner { data, grad, .. } = &mut *inner;
-        f(data, grad.as_deref_mut())
+        f(Arc::make_mut(data).as_mut_slice(), grad.as_deref_mut())
     }
 
     /// Overwrites the data with `values` (same length), keeping shape and graph state.
     pub fn copy_from_slice(&self, values: &[f32]) {
-        self.write().data.copy_from_slice(values);
+        Arc::make_mut(&mut self.write().data).copy_from_slice(values);
     }
 
-    /// A new leaf sharing no graph history (data is copied).
+    /// A new leaf sharing no graph history. The data buffer is shared copy-on-write, so
+    /// writing to either tensor later never affects the other.
     pub fn detach(&self) -> Tensor {
         let inner = self.read();
-        Tensor::new(inner.data.clone(), &inner.shape)
+        Tensor::from_storage(inner.data.clone(), &inner.shape)
+    }
+
+    /// `true` if both tensors currently share one data buffer (see [`Tensor::reshape`]).
+    pub fn shares_storage_with(&self, other: &Tensor) -> bool {
+        Arc::ptr_eq(&self.read().data, &other.read().data)
     }
 
     /// `true` if both handles refer to the same tensor node.
@@ -668,7 +681,17 @@ impl Tensor {
         name: &'static str,
         backward: impl Fn(&[f32], &[Tensor]) -> Vec<Option<Vec<f32>>> + Send + Sync + 'static,
     ) -> Tensor {
-        let out = Tensor::new(data, shape);
+        Self::from_op_storage(Arc::new(data), shape, inputs, name, backward)
+    }
+
+    fn from_op_storage(
+        data: Arc<Vec<f32>>,
+        shape: &[usize],
+        inputs: Vec<Tensor>,
+        name: &'static str,
+        backward: impl Fn(&[f32], &[Tensor]) -> Vec<Option<Vec<f32>>> + Send + Sync + 'static,
+    ) -> Tensor {
+        let out = Tensor::from_storage(data, shape);
         if is_grad_enabled() && inputs.iter().any(Tensor::is_requires_grad) {
             let mut inner = out.write();
             inner.requires_grad = true;
@@ -962,11 +985,14 @@ impl Tensor {
         })
     }
 
-    /// Reinterprets the data with a new shape of the same element count.
+    /// Reinterprets the data with a new shape of the same element count. Every stored
+    /// tensor is row-major contiguous, so the result shares this tensor's buffer instead of
+    /// copying it (copy-on-write if either is later modified in place).
     pub fn reshape(&self, shape: &[usize]) -> Tensor {
         let numel: usize = shape.iter().product();
         assert_eq!(numel, self.numel(), "reshape {:?} -> {:?} changes element count", self.shape(), shape);
-        Tensor::from_op(self.to_vec(), shape, vec![self.clone()], "reshape", |g, _| vec![Some(g.to_vec())])
+        let storage = self.read().data.clone();
+        Tensor::from_op_storage(storage, shape, vec![self.clone()], "reshape", |g, _| vec![Some(g.to_vec())])
     }
 
     /// Repeats every slice along `axis` `repeats` times consecutively
@@ -1577,6 +1603,28 @@ mod tests {
         assert_grads(std::slice::from_ref(&x), |t| t[0].reshape(&[6, 4]).transpose(0, 1));
         assert_grads(std::slice::from_ref(&x), |t| t[0].repeat_interleave(1, 2));
         assert_grads(&[x], |t| t[0].repeat_interleave(2, 3).mul(&t[0].repeat_interleave(2, 3)));
+    }
+
+    #[test]
+    fn reshape_and_detach_share_storage_copy_on_write() {
+        let x = Tensor::new((0..12).map(|i| i as f32).collect(), &[3, 4]).requires_grad(true);
+        let y = x.reshape(&[2, 6]);
+        assert!(y.shares_storage_with(&x), "reshape must not copy");
+        assert_eq!(y.shape(), vec![2, 6]);
+        let d = x.detach();
+        assert!(d.shares_storage_with(&x));
+        // Writing through any handle copies first, so the others keep their values.
+        d.copy_from_slice(&[0.0; 12]);
+        assert!(!d.shares_storage_with(&x));
+        assert_eq!(x.to_vec()[11], 11.0);
+        assert_eq!(y.to_vec()[11], 11.0);
+        x.with_data_and_grad_mut(|data, _| data[0] = 100.0);
+        assert_eq!((x.to_vec()[0], y.to_vec()[0]), (100.0, 0.0), "y keeps the values it was made from");
+        y.data_mut()[1] = -1.0;
+        assert_eq!(x.to_vec()[1], 1.0);
+        // Gradients still flow through the shared reshape.
+        y.scale(2.0).sum().backward();
+        assert_eq!(x.grad().unwrap(), vec![2.0; 12]);
     }
 
     #[test]
