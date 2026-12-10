@@ -1,0 +1,20 @@
+[package]
+name = "ferrum-train"
+description = "Pre-training pipeline: token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors checkpoints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ferrum-model.workspace = true
+ferrum-tensor.workspace = true
+ferrum-tokenizer.workspace = true
+rand.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
