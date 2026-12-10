@@ -125,6 +125,7 @@ struct HostPool {
 /// Compiled compute pipelines.
 struct Pipelines {
     gemv: wgpu::ComputePipeline,
+    gemv_f16: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
@@ -143,6 +144,8 @@ pub struct GpuContext {
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
     matmul: wgpu::ComputePipeline,
+    /// The SGEMM with `B` read as packed f16 pairs.
+    matmul_f16: wgpu::ComputePipeline,
     kernels: Pipelines,
     pool: Mutex<HostPool>,
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
@@ -244,12 +247,28 @@ impl GpuContext {
             })
         };
         let matmul = pipeline(&module, "main");
+        let f16_source = include_str!("shaders/matmul.wgsl")
+            .replace(
+                "var<storage, read> B: array<f32>; // FERRUM_B_BINDING",
+                "var<storage, read> B: array<u32>; // FERRUM_B_BINDING",
+            )
+            .replace(
+                "fn load_b(i: u32) -> f32 { return B[i]; } // FERRUM_LOAD_B",
+                "fn load_b(i: u32) -> f32 { return unpack2x16float(B[i >> 1u])[i & 1u]; }",
+            );
+        debug_assert!(f16_source.contains("array<u32>") && f16_source.contains("unpack2x16float"));
+        let module_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("matmul_f16"),
+            source: wgpu::ShaderSource::Wgsl(f16_source.into()),
+        });
+        let matmul_f16 = pipeline(&module_f16, "main");
         let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("transformer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transformer.wgsl").into()),
         });
         let kernels = Pipelines {
             gemv: pipeline(&tf, "gemv"),
+            gemv_f16: pipeline(&tf, "gemv_f16"),
             rms_norm: pipeline(&tf, "rms_norm"),
             rope: pipeline(&tf, "rope"),
             attention: pipeline(&tf, "attention"),
@@ -257,7 +276,17 @@ impl GpuContext {
             add_assign: pipeline(&tf, "add_assign"),
             embed: pipeline(&tf, "embed"),
         };
-        Ok(Self { device, queue, info, limits, matmul, kernels, pool: Mutex::new(HostPool::default()), fault })
+        Ok(Self {
+            device,
+            queue,
+            info,
+            limits,
+            matmul,
+            matmul_f16,
+            kernels,
+            pool: Mutex::new(HostPool::default()),
+            fault,
+        })
     }
 
     /// `Err` once wgpu has reported an asynchronous error (a validation error or a lost
@@ -432,6 +461,23 @@ impl GpuContext {
         Ok(b)
     }
 
+    /// Uploads `data` rounded to f16 and packed two per 32-bit word (element `i` is the low
+    /// half of word `i / 2` when `i` is even, the high half otherwise). The buffer's `len()`
+    /// counts words; offsets passed to [`Kernels::matmul_f16`] count halves.
+    pub fn upload_f16(&self, data: &[f32], label: &str) -> Result<GpuBuffer, GpuError> {
+        let words: Vec<u32> = data
+            .chunks(2)
+            .map(|pair| {
+                let lo = half::f16::from_f32(pair[0]).to_bits() as u32;
+                let hi = pair.get(1).map_or(0, |&v| half::f16::from_f32(v).to_bits() as u32);
+                lo | (hi << 16)
+            })
+            .collect();
+        let b = self.zeros(words.len(), label)?;
+        self.write_u32(&b, 0, &words);
+        Ok(b)
+    }
+
     /// Overwrites elements `offset..offset + data.len()` of `buf`.
     pub fn write(&self, buf: &GpuBuffer, offset: usize, data: &[f32]) {
         assert!(offset + data.len() <= buf.len, "write past the end of a GPU buffer");
@@ -516,8 +562,12 @@ impl GpuContext {
 pub enum Kernel {
     /// Tiled, batched SGEMM.
     Matmul,
+    /// Tiled SGEMM with f16 `B`.
+    MatmulF16,
     /// Single-row matrix product.
     Gemv,
+    /// Single-row matrix product with f16 `B`.
+    GemvF16,
     /// Row-wise RMSNorm.
     RmsNorm,
     /// Rotary position embedding (in place).
@@ -549,7 +599,9 @@ impl GpuContext {
         let k = &self.kernels;
         match kernel {
             Kernel::Matmul => &self.matmul,
+            Kernel::MatmulF16 => &self.matmul_f16,
             Kernel::Gemv => &k.gemv,
+            Kernel::GemvF16 => &k.gemv_f16,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
             Kernel::Attention => &k.attention,
@@ -628,6 +680,31 @@ pub trait Kernels: KernelSink {
         b: (&GpuBuffer, usize),
         c: (&GpuBuffer, usize),
     ) -> Result<(), GpuError> {
+        self.matmul_with(dims, a, b, c, false)
+    }
+
+    /// [`Kernels::matmul`] with `b` holding f16 weights from [`GpuContext::upload_f16`];
+    /// `b`'s offset counts halves. Products and sums are still computed in f32.
+    fn matmul_f16(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+    ) -> Result<(), GpuError> {
+        self.matmul_with(dims, a, b, c, true)
+    }
+
+    #[doc(hidden)]
+    fn matmul_with(
+        &mut self,
+        dims: &MatmulDims,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        c: (&GpuBuffer, usize),
+        b_f16: bool,
+    ) -> Result<(), GpuError> {
+        let (gemv, tiled) = if b_f16 { (Kernel::GemvF16, Kernel::MatmulF16) } else { (Kernel::Gemv, Kernel::Matmul) };
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
             let params = params8([
                 dims.k as u32,
@@ -639,13 +716,12 @@ pub trait Kernels: KernelSink {
                 0,
                 0,
             ]);
-            let groups = checked_groups(self.context(), Kernel::Gemv, (dims.n.div_ceil(16), 1, 1))?;
-            self.emit(Kernel::Gemv, params, &[a.0, b.0, c.0], groups);
+            let groups = checked_groups(self.context(), gemv, (dims.n.div_ceil(16), 1, 1))?;
+            self.emit(gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
-        let groups =
-            checked_groups(self.context(), Kernel::Matmul, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
-        self.emit(Kernel::Matmul, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
+        let groups = checked_groups(self.context(), tiled, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
+        self.emit(tiled, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
         Ok(())
     }
 
@@ -982,6 +1058,37 @@ mod tests {
                 eprintln!("skipping {what}: {e}");
                 None
             }
+        }
+    }
+
+    #[test]
+    fn f16_weight_matmuls_match_f32_math_on_rounded_weights() {
+        let Some(ctx) = gpu() else { return };
+        let round = |v: &[f32]| v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect::<Vec<f32>>();
+        // m = 1 takes the GEMV kernel, m > 1 the tiled one; odd sizes and an odd offset
+        // exercise both halves of a packed word.
+        for &(m, k, n, b_off) in &[(1, 37, 51, 3), (1, 384, 1024, 0), (5, 33, 70, 1), (70, 129, 65, 2)] {
+            let a = pseudo(m * k, 1);
+            let b = pseudo(b_off + k * n, 2);
+            let b_rounded = round(&b);
+            let mut want = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    want[i * n + j] = (0..k).map(|q| a[i * k + q] * b_rounded[b_off + q * n + j]).sum();
+                }
+            }
+            let (ab, bb, cb) =
+                (ctx.upload(&a, "a").unwrap(), ctx.upload_f16(&b, "b16").unwrap(), ctx.zeros(m * n, "c").unwrap());
+            assert_eq!(bb.len(), b.len().div_ceil(2));
+            let mut batch = ctx.batch();
+            batch
+                .matmul_f16(&MatmulDims::single(m, k, n, false, false, false), (&ab, 0), (&bb, b_off), (&cb, 0))
+                .unwrap();
+            batch.submit();
+            let mut got = vec![0.0f32; m * n];
+            ctx.read(&cb, 0, &mut got).unwrap();
+            let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
+            assert!(err < 1e-4 * (k as f32).sqrt(), "m={m} k={k} n={n}: max error {err}");
         }
     }
 
