@@ -94,6 +94,30 @@ Transposes (`Aᵀ`, `Bᵀ` in the backward pass) and batch layouts are expressed
 element strides, so nothing is materialised. Element-wise ops, softmax, RMSNorm, RoPE and
 the loss stay on the CPU, because their cost is linear in the activations.
 
+The backward pass of a linear layer, `C = A·W`, needs both `dA = G·Wᵀ` and `dW = Aᵀ·G`.
+`kernels::linear_backward` computes both with `GpuContext::linear_backward`: `G` is
+uploaded once and both results come back in one readback, where two `matmul` calls would
+upload `G` twice and wait for the GPU twice.
+
+**Where a training step goes.** Measured on the nano preset at batch 4 × 256 (RTX 2050,
+12-thread CPU), before `linear_backward`:
+
+| Part | Time |
+| --- | --- |
+| GPU matmuls (upload, compute, readback) | ~217 ms, 129 calls, 635 MB over PCIe |
+| matmul compute alone, at the resident SGEMM rate | ~55 ms |
+| causal attention backward (CPU) | ~38 ms |
+| other CPU ops (SwiGLU, residual adds, RMSNorm, RoPE, loss) | ~60 ms |
+| graph teardown, gradient clipping and AdamW | ~70 ms |
+| **step** | **~514 ms** |
+
+The matmuls run at about 300 GFLOP/s effective, against about 1,100 on device-resident
+data. They are bound by moving activations and gradients across PCIe, not by compute,
+and weights are only about a tenth of that traffic. So caching weights on the device, or
+merging the two gradient products (`linear_backward`, about +4% for nano), helps only a
+little. The CPU-side work bounds the rest: even free matmuls would give at most about
+1.6×.
+
 ## 4. Inference path: everything resident
 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:
@@ -196,9 +220,12 @@ registers into local memory. In the earlier array version the RTX 2050 reached o
 
 Known limits and next steps:
 
-* **Training round trips.** Each training matmul uploads its operands and reads back the
-  result, because activations and gradients live on the host. Keeping weights resident
-  between the forward and backward passes would remove most of this traffic.
+* **Training round trips.** Activations and gradients live on the host, so each training
+  matmul moves its operands across PCIe (see "Where a training step goes" in section 3).
+  The real fix is device-resident training: every op's forward and backward (attention,
+  RMSNorm, RoPE, SwiGLU, cross-entropy), the autograd tape and AdamW, all as WGSL kernels
+  over device buffers. Only token ids and the loss would cross PCIe. That is a rewrite of
+  the tensor crate's execution model, not an incremental change.
 * **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
   reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
   Vectorised global loads and subgroup operations are the next steps.
