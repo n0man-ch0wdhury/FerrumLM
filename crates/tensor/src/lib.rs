@@ -634,6 +634,71 @@ impl Tensor {
         })
     }
 
+    // ----- activations ------------------------------------------------------------------------
+
+    /// SiLU / swish activation `x · σ(x)`.
+    pub fn silu(&self) -> Tensor {
+        let (data, shape) = {
+            let inner = self.read();
+            (inner.data.iter().map(|&x| kernels::silu(x)).collect(), inner.shape.clone())
+        };
+        Tensor::from_op(data, &shape, vec![self.clone()], "silu", |g, inputs| {
+            let x = inputs[0].data();
+            let gx = g
+                .iter()
+                .zip(x.iter())
+                .map(|(&gi, &xi)| {
+                    let s = kernels::sigmoid(xi);
+                    gi * s * (1.0 + xi * (1.0 - s))
+                })
+                .collect();
+            vec![Some(gx)]
+        })
+    }
+
+    /// Softmax over the last dimension (max-shifted for numerical stability).
+    pub fn softmax(&self) -> Tensor {
+        let shape = self.shape();
+        let cols = *shape.last().expect("softmax on a 0-D tensor");
+        let mut y = self.to_vec();
+        for_each_row_mut(&mut y, cols, kernels::softmax_inplace);
+        let saved = y.clone();
+        Tensor::from_op(y, &shape, vec![self.clone()], "softmax", move |g, _| {
+            // gx = y ⊙ (g − Σ g ⊙ y), per row.
+            let mut gx = g.to_vec();
+            for_each_row_pair_mut(&mut gx, &saved, cols, |gr, yr| {
+                let dot: f32 = gr.iter().zip(yr).map(|(a, b)| a * b).sum();
+                for (gi, &yi) in gr.iter_mut().zip(yr) {
+                    *gi = yi * (*gi - dot);
+                }
+            });
+            vec![Some(gx)]
+        })
+    }
+
+    /// Log-softmax over the last dimension: `x − max − log Σ exp(x − max)`.
+    pub fn log_softmax(&self) -> Tensor {
+        let shape = self.shape();
+        let cols = *shape.last().expect("log_softmax on a 0-D tensor");
+        let mut y = self.to_vec();
+        for_each_row_mut(&mut y, cols, |row| {
+            let lse = kernels::log_sum_exp(row);
+            row.iter_mut().for_each(|v| *v -= lse);
+        });
+        let saved = y.clone();
+        Tensor::from_op(y, &shape, vec![self.clone()], "log_softmax", move |g, _| {
+            // gx = g − softmax(x) · Σ g, with softmax(x) = exp(y).
+            let mut gx = g.to_vec();
+            for_each_row_pair_mut(&mut gx, &saved, cols, |gr, yr| {
+                let total: f32 = gr.iter().sum();
+                for (gi, &yi) in gr.iter_mut().zip(yr) {
+                    *gi -= yi.exp() * total;
+                }
+            });
+            vec![Some(gx)]
+        })
+    }
+
     // ----- elementary ops ---------------------------------------------------------------------
 
     /// `s · self`.
@@ -666,6 +731,39 @@ impl Tensor {
         Tensor::from_op(vec![total * inv], &[], vec![self.clone()], "mean", move |g, _| {
             vec![Some(vec![g[0] * inv; n])]
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Row-parallel helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Element count above which row-wise kernels are spread across Rayon workers.
+const PARALLEL_ROWS_THRESHOLD: usize = 1 << 15;
+
+/// Applies `f` to every `cols`-wide row of `data`, in parallel for large inputs.
+fn for_each_row_mut(data: &mut [f32], cols: usize, f: impl Fn(&mut [f32]) + Sync + Send) {
+    use rayon::prelude::*;
+    if cols == 0 {
+        return;
+    }
+    if data.len() >= PARALLEL_ROWS_THRESHOLD {
+        data.par_chunks_mut(cols).for_each(f);
+    } else {
+        data.chunks_mut(cols).for_each(f);
+    }
+}
+
+/// Applies `f(row_of_a, row_of_b)` over matching rows, in parallel for large inputs.
+fn for_each_row_pair_mut(a: &mut [f32], b: &[f32], cols: usize, f: impl Fn(&mut [f32], &[f32]) + Sync + Send) {
+    use rayon::prelude::*;
+    if cols == 0 {
+        return;
+    }
+    if a.len() >= PARALLEL_ROWS_THRESHOLD {
+        a.par_chunks_mut(cols).zip(b.par_chunks(cols)).for_each(|(x, y)| f(x, y));
+    } else {
+        a.chunks_mut(cols).zip(b.chunks(cols)).for_each(|(x, y)| f(x, y));
     }
 }
 
@@ -1045,6 +1143,54 @@ mod tests {
     #[should_panic(expected = "inner dimensions differ")]
     fn matmul_rejects_mismatched_inner_dim() {
         let _ = Tensor::zeros(&[2, 3]).matmul(&Tensor::zeros(&[4, 2]));
+    }
+
+    #[test]
+    fn activation_forward_values() {
+        let x = Tensor::new(vec![-2.0, 0.0, 3.0], &[3]);
+        let s = x.silu().to_vec();
+        assert!((s[0] - (-2.0 / (1.0 + 2f32.exp()))).abs() < 1e-6);
+        assert_eq!(s[1], 0.0);
+        let p = Tensor::new(vec![1.0, 2.0, 3.0, 0.0, 0.0, 0.0], &[2, 3]).softmax().to_vec();
+        assert!((p[..3].iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((p[3] - 1.0 / 3.0).abs() < 1e-6);
+        let ls = Tensor::new(vec![1.0, 2.0, 3.0], &[1, 3]).log_softmax().to_vec();
+        let probs: Vec<f32> = Tensor::new(vec![1.0, 2.0, 3.0], &[1, 3]).softmax().to_vec();
+        for (l, p) in ls.iter().zip(&probs) {
+            assert!((l - p.ln()).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn softmax_handles_masked_minus_infinity() {
+        let x = Tensor::new(vec![0.5, f32::NEG_INFINITY, 1.5], &[1, 3]);
+        let p = x.softmax().to_vec();
+        assert_eq!(p[1], 0.0);
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn activation_gradients() {
+        let x = param(&[3, 7], 30).scale(3.0).detach().requires_grad(true);
+        assert_grads(&[x.clone()], |t| t[0].silu());
+        assert_grads(&[x.clone()], |t| t[0].softmax());
+        assert_grads(&[x.clone()], |t| t[0].log_softmax());
+        // Composition: softmax feeding a matmul, as in attention.
+        let v = param(&[7, 2], 31);
+        assert_grads(&[x, v], |t| t[0].softmax().matmul(&t[1]));
+    }
+
+    #[test]
+    fn large_softmax_uses_parallel_path_correctly() {
+        let rows = 512;
+        let cols = 128;
+        assert!(rows * cols >= PARALLEL_ROWS_THRESHOLD);
+        let x = Tensor::from_fn(&[rows, cols], |i| ((i * 7919) % 101) as f32 * 0.1);
+        let p = x.softmax().to_vec();
+        for r in 0..rows {
+            let s: f32 = p[r * cols..(r + 1) * cols].iter().sum();
+            assert!((s - 1.0).abs() < 1e-4);
+        }
     }
 
     fn naive_matmul(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
