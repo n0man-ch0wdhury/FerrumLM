@@ -513,6 +513,11 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
     let state: serde_json::Value = serde_json::from_str(&json).context("parsing trainer_state.json")?;
     let field = |k: &str| state.get(k).and_then(serde_json::Value::as_u64).with_context(|| format!("trainer_state.json: missing `{k}`"));
     let (step, opt_steps) = (field("step")? as usize, field("optimizer_steps")?);
+    // AdamW's bias correction computes β^t with an i32 exponent; larger counts are corrupt.
+    ensure!(
+        opt_steps <= i32::MAX as u64,
+        "trainer_state.json: optimizer_steps {opt_steps} is out of range (corrupt file?)"
+    );
 
     let named = model.named_parameters();
     let mut expected = Vec::with_capacity(2 * named.len());
@@ -797,6 +802,10 @@ mod tests {
         // Weights saved without a step (plain save_checkpoint) are not resumable either.
         save_checkpoint(dir.path(), &model).unwrap();
         assert!(load_training_state(dir.path(), &model, &mut fresh(&model)).is_err());
+        // A corrupt optimizer step count is rejected up front.
+        std::fs::write(dir.path().join(TRAINER_STATE_FILE), r#"{"step": 1, "optimizer_steps": 18446744073709551615}"#).unwrap();
+        let err = load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap_err();
+        assert!(format!("{err:#}").contains("out of range"), "{err:#}");
         // A complete save is accepted again.
         save_training_state(dir.path(), &model, &opt, 2).unwrap();
         assert_eq!(load_training_state(dir.path(), &model, &mut fresh(&model)).unwrap(), 2);
