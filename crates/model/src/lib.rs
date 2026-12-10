@@ -123,14 +123,14 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.vocab_size > 0 && self.d_model > 0 && self.n_layers > 0, "sizes must be positive");
         ensure!(self.n_q_heads > 0 && self.n_kv_heads > 0, "head counts must be positive");
-        ensure!(self.d_model % self.n_q_heads == 0, "d_model {} not divisible by n_q_heads {}", self.d_model, self.n_q_heads);
+        ensure!(self.d_model.is_multiple_of(self.n_q_heads), "d_model {} not divisible by n_q_heads {}", self.d_model, self.n_q_heads);
         ensure!(
-            self.n_q_heads % self.n_kv_heads == 0,
+            self.n_q_heads.is_multiple_of(self.n_kv_heads),
             "n_q_heads {} not divisible by n_kv_heads {}",
             self.n_q_heads,
             self.n_kv_heads
         );
-        ensure!(self.d_head() % 2 == 0, "d_head {} must be even for RoPE", self.d_head());
+        ensure!(self.d_head().is_multiple_of(2), "d_head {} must be even for RoPE", self.d_head());
         ensure!(self.ffn_dim > 0 && self.max_seq_len > 0, "ffn_dim and max_seq_len must be positive");
         ensure!(self.rope_theta > 0.0 && self.norm_eps > 0.0, "rope_theta and norm_eps must be positive");
         Ok(())
@@ -280,7 +280,7 @@ pub struct Rope {
 impl Rope {
     /// Builds tables with `ω_i = θ^{−2i/d_head}` and angle `p·ω_i`.
     pub fn new(d_head: usize, max_seq_len: usize, theta: f32) -> Self {
-        assert!(d_head % 2 == 0, "RoPE needs an even head dimension");
+        assert!(d_head.is_multiple_of(2), "RoPE needs an even head dimension");
         let half = d_head / 2;
         let mut cos = Vec::with_capacity(max_seq_len * half);
         let mut sin = Vec::with_capacity(max_seq_len * half);

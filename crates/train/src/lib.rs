@@ -91,7 +91,7 @@ pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer) -> Vec<
     for e in encoded {
         out.extend(e);
     }
-    debug_assert!(out.last().map_or(true, |&t| t == EOS_ID));
+    debug_assert!(out.last().is_none_or(|&t| t == EOS_ID));
     out
 }
 
