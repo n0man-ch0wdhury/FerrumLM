@@ -18,7 +18,7 @@ use ferrum_gpu::{
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 // ---------------------------------------------------------------------------------------------
 // KV-cache
@@ -196,7 +196,7 @@ impl Sampler {
             }
         }
 
-        let u = self.rng.gen::<f32>() * kept_mass;
+        let u = self.rng.random::<f32>() * kept_mass;
         let mut acc = 0.0;
         for j in 0..kept {
             acc += probs[j];

@@ -13,7 +13,7 @@
 use anyhow::{ensure, Result};
 use ferrum_tensor::{kernels, Tensor};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------------
@@ -179,8 +179,8 @@ impl Initializer {
     /// One sample from `N(0, 1)`.
     pub fn standard_normal(&mut self) -> f32 {
         // Box–Muller; 1 - u keeps the logarithm's argument in (0, 1].
-        let u1: f64 = 1.0 - self.rng.gen::<f64>();
-        let u2: f64 = self.rng.gen::<f64>();
+        let u1: f64 = 1.0 - self.rng.random::<f64>();
+        let u2: f64 = self.rng.random::<f64>();
         ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
     }
 

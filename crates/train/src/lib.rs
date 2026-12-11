@@ -17,7 +17,7 @@ use ferrum_model::{FerrumForCausalLM, ModelConfig};
 use ferrum_tensor::{kernels, Tensor};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
@@ -227,7 +227,7 @@ impl TextDataset {
         let mut inputs = Vec::with_capacity(b * t);
         let mut targets = Vec::with_capacity(b * t);
         for _ in 0..b {
-            let o = self.rng.gen_range(0..=max_start);
+            let o = self.rng.random_range(0..=max_start);
             inputs.extend_from_slice(&tokens[o..o + t]);
             targets.extend_from_slice(&tokens[o + 1..o + t + 1]);
         }
@@ -653,7 +653,7 @@ fn serialize_f32_with_step(tensors: &[(String, Vec<usize>, &[f32])], step: Optio
         .map(|((name, shape, _), bytes)| Ok((name.as_str(), TensorView::new(Dtype::F32, shape.clone(), bytes)?)))
         .collect::<Result<Vec<_>>>()?;
     let metadata = step.map(|s| std::collections::HashMap::from([(STEP_METADATA_KEY.to_string(), s.to_string())]));
-    Ok(safetensors::serialize(views, &metadata)?)
+    Ok(safetensors::serialize(views, metadata)?)
 }
 
 /// The training step recorded in a SafeTensors image's metadata, if any.
