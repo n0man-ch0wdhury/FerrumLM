@@ -57,6 +57,9 @@ pub(crate) struct Imported {
     /// Ids that end generation; never empty.
     pub(crate) stop: Vec<u32>,
     steps: Vec<Step>,
+    /// `ignore_merges` (Llama 3): a pre-token that is itself in the vocabulary is emitted as
+    /// that token without running merges. Maps token bytes to ids; empty when off.
+    pub(crate) whole: HashMap<Vec<u8>, u32>,
 }
 
 /// A run of input text, or an added token found in it.
@@ -350,6 +353,18 @@ impl ByteLevelBpeTokenizer {
             merges.push((left, right, new_id));
         }
 
+        // Added tokens never come out of BPE, so they are not candidates for whole matches.
+        let whole: HashMap<Vec<u8>, u32> = if model["ignore_merges"].as_bool().unwrap_or(false) {
+            vocab
+                .iter()
+                .enumerate()
+                .filter(|(id, b)| !b.is_empty() && !added.iter().any(|a| a.id as usize == *id))
+                .map(|(id, b)| (b.clone(), id as u32))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         let mut steps = Vec::new();
         parse_pre_tokenizer(&root["pre_tokenizer"], &mut steps)?;
         let bos = parse_post_processor(&root["post_processor"], &ids_by_text)?;
@@ -371,7 +386,7 @@ impl ByteLevelBpeTokenizer {
             merge_map,
             vocab,
             pattern: Regex::new(PRETOKENIZE_PATTERN).expect("pre-tokenizer regex is valid"),
-            layout: Layout::Imported(Box::new(Imported { byte_ids, added, bos, stop: stop_ids, steps })),
+            layout: Layout::Imported(Box::new(Imported { byte_ids, added, bos, stop: stop_ids, steps, whole })),
         })
     }
 
@@ -430,6 +445,12 @@ mod tests {
     /// A small `tokenizer.json` in SmolLM2's format: GPT-2 bytes, `Digits` then
     /// `ByteLevel`, two special added tokens.
     fn smol_like() -> ByteLevelBpeTokenizer {
+        smol_like_with(false)
+    }
+
+    /// [`smol_like`], with `Ġhello` (id 263) in the vocabulary although no merge builds it,
+    /// and `ignore_merges` as given.
+    fn smol_like_with(ignore_merges: bool) -> ByteLevelBpeTokenizer {
         let chars = byte_to_char();
         // Added tokens first (ids 0, 1), then the 256 byte tokens, then the merges.
         let mut vocab = serde_json::Map::new();
@@ -442,6 +463,7 @@ mod tests {
         for (i, m) in merges.iter().enumerate() {
             vocab.insert(m.replace(' ', ""), (258 + i).into());
         }
+        vocab.insert("Ġhello".into(), 263.into());
         let json = serde_json::json!({
             "added_tokens": [
                 {"id": 0, "content": "<|endoftext|>", "special": true, "lstrip": false, "rstrip": false, "single_word": false},
@@ -454,7 +476,7 @@ mod tests {
             ]},
             "post_processor": null,
             "decoder": {"type": "ByteLevel"},
-            "model": {"type": "BPE", "vocab": vocab, "merges": merges, "byte_fallback": false},
+            "model": {"type": "BPE", "vocab": vocab, "merges": merges, "byte_fallback": false, "ignore_merges": ignore_merges},
         });
         ByteLevelBpeTokenizer::from_hf_json(&json.to_string(), &[StopToken::Text("<|im_end|>".into())]).unwrap()
     }
@@ -483,7 +505,7 @@ mod tests {
     fn encodes_with_merges_added_tokens_and_ids_of_the_file() {
         let tok = smol_like();
         assert!(!tok.is_native());
-        assert_eq!(tok.vocab_size(), 263);
+        assert_eq!(tok.vocab_size(), 264);
         // " the": Ġ t → Ġt (rank 0), h e → he (1), Ġt he → 260 (2): one token.
         // " hello": h e → he (1), l l → ll (3); "e ll" never applies, since e is in he.
         let ids = tok.encode(" the hello<|im_end|>7", true, false);
@@ -493,5 +515,16 @@ mod tests {
         assert_eq!(tok.bos_id(), None);
         assert_eq!(tok.stop_ids(), &[1]);
         assert_eq!(tok.special_id("<|endoftext|>"), Some(0));
+    }
+
+    #[test]
+    fn ignore_merges_emits_whole_vocabulary_pre_tokens() {
+        // " hello" is a vocabulary entry that the merges cannot build; checked against
+        // `tokenizers` with the same vocabulary.
+        let byte = |c: u8| 2 + u32::from(c);
+        assert_eq!(smol_like_with(false).encode(" hello", false, false), [byte(b' '), 259, 261, byte(b'o')]);
+        assert_eq!(smol_like_with(true).encode(" hello", false, false), [263]);
+        // Pre-tokens that are not whole entries still go through the merges.
+        assert_eq!(smol_like_with(true).encode(" the", false, false), [260]);
     }
 }

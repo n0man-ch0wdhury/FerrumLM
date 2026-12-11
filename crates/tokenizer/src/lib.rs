@@ -395,6 +395,9 @@ impl ByteLevelBpeTokenizer {
     fn encode_chunk(&self, chunk: &str) -> Vec<u32> {
         let mut ids: Vec<u32> = match &self.layout {
             Layout::Native => chunk.bytes().map(u32::from).collect(),
+            Layout::Imported(i) if !i.whole.is_empty() && i.whole.contains_key(chunk.as_bytes()) => {
+                return vec![i.whole[chunk.as_bytes()]];
+            }
             Layout::Imported(i) => {
                 chunk.bytes().map(|b| i.byte_ids[b as usize]).filter(|&id| id != hf::NO_TOKEN).collect()
             }
