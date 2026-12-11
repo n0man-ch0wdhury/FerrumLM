@@ -17,7 +17,7 @@ use ferrum_model::{FerrumForCausalLM, ModelConfig};
 
 pub mod hf;
 use ferrum_tensor::{kernels, Tensor};
-use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
+use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
@@ -304,14 +304,19 @@ pub fn evaluate(
             targets.extend_from_slice(&tokens[o + 1..o + seq_len + 1]);
         }
         let logits = model.forward(&inputs, chunk.len(), seq_len);
-        let valid = targets.iter().filter(|&&t| t != ferrum_tokenizer::PAD_ID).count();
-        let loss = cross_entropy_loss(&logits, &targets, ferrum_tokenizer::PAD_ID).item();
+        let valid = targets.iter().filter(|&&t| t != NO_IGNORED_TARGET).count();
+        let loss = cross_entropy_loss(&logits, &targets, NO_IGNORED_TARGET).item();
         total += loss as f64 * valid as f64;
         count += valid;
     }
     let loss = if count == 0 { 0.0 } else { (total / count as f64) as f32 };
     Ok(EvalStats { loss, perplexity: loss.exp(), tokens: count })
 }
+
+/// The loss's ignore index for training and evaluation: no token has this id, so every
+/// target counts. Batches are contiguous windows of real tokens and never padded, and an
+/// imported vocabulary (see [`hf`]) uses the native `PAD_ID` (258) for an ordinary token.
+const NO_IGNORED_TARGET: u32 = u32::MAX;
 
 /// Default document separator: a blank line.
 pub const DEFAULT_DOC_SEPARATOR: &str = "\n\n";
@@ -329,7 +334,7 @@ pub fn tokenize_documents(text: &str, tokenizer: &ByteLevelBpeTokenizer, separat
     for e in encoded {
         out.extend(e);
     }
-    debug_assert!(out.last().is_none_or(|&t| t == EOS_ID));
+    debug_assert!(out.last().is_none_or(|&t| t == tokenizer.eos_id()));
     out
 }
 
@@ -591,7 +596,7 @@ pub fn train_step_accumulated(
     let mut total = 0.0f64;
     for &(inputs, targets) in micro_batches {
         let logits = model.forward(inputs, batch, seq);
-        let loss = cross_entropy_loss(&logits, targets, ferrum_tokenizer::PAD_ID);
+        let loss = cross_entropy_loss(&logits, targets, NO_IGNORED_TARGET);
         total += loss.item() as f64;
         if micro_batches.len() == 1 {
             loss.backward();
@@ -849,6 +854,7 @@ pub fn load_training_state(dir: &Path, model: &FerrumForCausalLM, opt: &mut Adam
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_tokenizer::EOS_ID;
 
     #[test]
     fn dataset_batches_are_shifted_windows() {
