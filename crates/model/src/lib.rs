@@ -159,34 +159,38 @@ impl ModelConfig {
 // ---------------------------------------------------------------------------------------------
 
 /// Seeded Gaussian initialiser (Box–Muller over `StdRng`).
+///
+/// The seed makes initialisation reproducible; it is not meant to be unpredictable, so a
+/// fixed seed is intended here.
 pub struct Initializer {
-    rng: StdRng,
-    /// Produce zeros instead of samples (for models whose weights are loaded afterwards).
-    zeros: bool,
+    /// `None` produces zeros instead of samples (for models whose weights are loaded
+    /// afterwards), without creating a random number generator at all.
+    rng: Option<StdRng>,
 }
 
 impl Initializer {
     /// Creates an initialiser with a fixed seed.
     pub fn new(seed: u64) -> Self {
-        Self { rng: StdRng::seed_from_u64(seed), zeros: false }
+        Self { rng: Some(StdRng::seed_from_u64(seed)) }
     }
 
-    /// An initialiser whose [`Self::normal`] returns zeros without sampling.
+    /// An initialiser whose samples are all zero.
     pub fn zeros() -> Self {
-        Self { rng: StdRng::seed_from_u64(0), zeros: true }
+        Self { rng: None }
     }
 
-    /// One sample from `N(0, 1)`.
+    /// One sample from `N(0, 1)`, or `0.0` for [`Self::zeros`].
     pub fn standard_normal(&mut self) -> f32 {
+        let Some(rng) = &mut self.rng else { return 0.0 };
         // Box–Muller; 1 - u keeps the logarithm's argument in (0, 1].
-        let u1: f64 = 1.0 - self.rng.random::<f64>();
-        let u2: f64 = self.rng.random::<f64>();
+        let u1: f64 = 1.0 - rng.random::<f64>();
+        let u2: f64 = rng.random::<f64>();
         ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
     }
 
-    /// A trainable tensor with i.i.d. `N(0, std²)` entries.
+    /// A trainable tensor with i.i.d. `N(0, std²)` entries (zeros for [`Self::zeros`]).
     pub fn normal(&mut self, shape: &[usize], std: f32) -> Tensor {
-        if self.zeros {
+        if self.rng.is_none() {
             return Tensor::zeros(shape).requires_grad(true);
         }
         let n: usize = shape.iter().product();
