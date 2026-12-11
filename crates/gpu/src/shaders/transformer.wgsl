@@ -98,10 +98,9 @@ fn gemv_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
 @group(0) @binding(2) var<storage, read> rn_w: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rn_out: array<f32>;
 
-var<workgroup> rn_red: array<f32, 256>;
-
 @compute @workgroup_size(256, 1, 1)
-fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
+    let li = lane.li;
     let d = p.p1;
     let base = p.p2 + wg.x * d;
     var s = 0.0;
@@ -109,15 +108,7 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         let v = rn_x[base + i];
         s += v * v;
     }
-    rn_red[li] = s;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
-        if (li < stride) {
-            rn_red[li] += rn_red[li + stride];
-        }
-        workgroupBarrier();
-    }
-    let r = inverseSqrt(rn_red[0] / f32(d) + bitcast<f32>(p.p5));
+    let r = inverseSqrt(wg_sum(s, lane) / f32(d) + bitcast<f32>(p.p5));
     let out_base = p.p4 + wg.x * d;
     for (var i = li; i < d; i += 256u) {
         rn_out[out_base + i] = rn_x[base + i] * r * rn_w[p.p3 + i];
@@ -169,10 +160,9 @@ const MAX_CTX: u32 = 2048u;
 @group(0) @binding(4) var<storage, read_write> at_out: array<f32>;
 
 var<workgroup> at_scores: array<f32, 2048>;
-var<workgroup> at_red: array<f32, 256>;
-
 @compute @workgroup_size(256, 1, 1)
-fn attention(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
+    let li = lane.li;
     let h = wg.x;
     let t = wg.y;
     let hq = p.p1;
@@ -197,16 +187,7 @@ fn attention(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     for (var s = li; s < len; s += 256u) {
         m = max(m, at_scores[s]);
     }
-    at_red[li] = m;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
-        if (li < stride) {
-            at_red[li] = max(at_red[li], at_red[li + stride]);
-        }
-        workgroupBarrier();
-    }
-    let mx = at_red[0];
-    workgroupBarrier();
+    let mx = wg_max(m, lane);
 
     var sum = 0.0;
     for (var s = li; s < len; s += 256u) {
@@ -214,15 +195,7 @@ fn attention(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         at_scores[s] = e;
         sum += e;
     }
-    at_red[li] = sum;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
-        if (li < stride) {
-            at_red[li] += at_red[li + stride];
-        }
-        workgroupBarrier();
-    }
-    let inv = 1.0 / at_red[0];
+    let inv = 1.0 / wg_sum(sum, lane);
 
     for (var d = li; d < dh; d += 256u) {
         var acc = 0.0;
