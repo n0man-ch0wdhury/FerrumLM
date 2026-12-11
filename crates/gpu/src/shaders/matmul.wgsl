@@ -13,10 +13,11 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> A: array<f32>;
-@group(0) @binding(2) var<storage, read> B: array<f32>; // FERRUM_B_BINDING
-// Element i of B. The f16 variant of this shader (built by ferrum-gpu) replaces the binding
-// with packed half pairs (array<u32>) and this function with an unpack.
-fn load_b(i: u32) -> f32 { return B[i]; } // FERRUM_LOAD_B
+@group(0) @binding(2) var<storage, read> B: array<f32>; // FERRUM_W_BINDING
+// ferrum-gpu builds one module per weight format: B's element type and load_w (element
+// (r, c) of B, inserted at the loaders marker) differ. f32 and f16 B honour the strides;
+// quantized B must be a plain row-major [k, n] matrix (no transpose, no batch).
+// FERRUM_W_LOADERS
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
 
 const BM: u32 = 64u;
@@ -62,7 +63,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let gc = col0 + nn;
             var bv = 0.0;
             if (gkb < p.k && gc < p.n) {
-                bv = load_b(b_base + gkb * p.b_rs + gc * p.b_cs);
+                bv = load_w(b_base, gkb, gc, p.n, p.k);
             }
             Bs[kb * BN + nn] = bv;
         }

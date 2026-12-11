@@ -13,7 +13,10 @@
 //! See `docs/07-gpu-backend.md`.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+mod weights;
+pub use weights::{WeightFormat, QUANT_GROUP};
 
 use wgpu::util::DeviceExt;
 
@@ -110,6 +113,12 @@ impl MatmulDims {
     }
 }
 
+/// Output columns per GEMV workgroup (`CT · 8` in `gemv.wgsl`).
+const GEMV_COLS: usize = 32;
+
+/// Output columns per fused decode workgroup (`CT · 8` in `decode.wgsl`).
+const FUSED_DECODE_GROUP_COLUMNS: usize = 32;
+
 /// Matmul output tile edge (must match `BM`/`BN` in `matmul.wgsl`).
 const TILE: usize = 64;
 
@@ -127,19 +136,23 @@ struct HostPool {
 
 /// Compiled compute pipelines.
 struct Pipelines {
-    gemv: wgpu::ComputePipeline,
-    gemv_f16: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
     embed: wgpu::ComputePipeline,
-    /// Fused decode kernels (`decode.wgsl`), for f32 and packed-f16 projection weights.
+}
+
+/// The kernels that read weight matrices, compiled for one [`WeightFormat`].
+struct WeightPipelines {
+    /// Tiled, batched SGEMM (`matmul.wgsl`).
+    matmul: wgpu::ComputePipeline,
+    /// Single-row product (`gemv.wgsl`).
+    gemv: wgpu::ComputePipeline,
+    /// Fused decode kernels (`decode.wgsl`).
     norm_qkv_rope: wgpu::ComputePipeline,
-    norm_qkv_rope_f16: wgpu::ComputePipeline,
     norm_swiglu: wgpu::ComputePipeline,
-    norm_swiglu_f16: wgpu::ComputePipeline,
 }
 
 /// Longest context the attention kernel supports (its score row lives in workgroup memory).
@@ -151,10 +164,9 @@ pub struct GpuContext {
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
-    matmul: wgpu::ComputePipeline,
-    /// The SGEMM with `B` read as packed f16 pairs.
-    matmul_f16: wgpu::ComputePipeline,
     kernels: Pipelines,
+    /// Weight-reading kernels per [`WeightFormat`], compiled on first use.
+    weight_kernels: [OnceLock<WeightPipelines>; 4],
     pool: Mutex<HostPool>,
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
     /// Once set, the device is treated as unusable and every operation returns it.
@@ -229,6 +241,40 @@ fn adapter_score_with(device_type: wgpu::DeviceType, backend: wgpu::Backend, all
     Some(kind + backend)
 }
 
+/// The prelude implementing whole-workgroup reductions (`wg_sum`, `wg_max`).
+fn reduce_prelude(subgroups: bool) -> &'static str {
+    if subgroups {
+        include_str!("shaders/reduce_subgroup.wgsl")
+    } else {
+        include_str!("shaders/reduce.wgsl")
+    }
+}
+
+/// WGSL sources (label, code) of the weight-reading modules for `format`: the tiled matmul,
+/// the GEMV and the fused decode kernels.
+fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 3] {
+    let name = format.name();
+    // The tiled matmul also serves training with transposed and batched operands, so its
+    // f32/f16 loads go through the strides.
+    let matmul =
+        weights::specialize(include_str!("shaders/matmul.wgsl"), format, "B", "base + r * p.b_rs + c * p.b_cs");
+    let gemv = weights::specialize(include_str!("shaders/gemv.wgsl"), format, "wp", "base + r * n + c");
+    let decode_src = format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/decode.wgsl"));
+    let decode = weights::specialize(&decode_src, format, "wp", "base + r * n + c");
+    [(format!("matmul_{name}"), matmul), (format!("gemv_{name}"), gemv), (format!("decode_{name}"), decode)]
+}
+
+fn compute_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: None,
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 impl GpuContext {
     /// Opens the best hardware GPU, or reports why none can be used.
     pub fn new() -> Result<Self, GpuError> {
@@ -266,84 +312,28 @@ impl GpuContext {
         let f = fault.clone();
         device.set_device_lost_callback(move |reason, msg| record(&f, format!("device lost ({reason:?}): {msg}")));
 
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("matmul"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/matmul.wgsl").into()),
-        });
-        let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let matmul = pipeline(&module, "main");
-        let f16_source = include_str!("shaders/matmul.wgsl")
-            .replace(
-                "var<storage, read> B: array<f32>; // FERRUM_B_BINDING",
-                "var<storage, read> B: array<u32>; // FERRUM_B_BINDING",
-            )
-            .replace(
-                "fn load_b(i: u32) -> f32 { return B[i]; } // FERRUM_LOAD_B",
-                "fn load_b(i: u32) -> f32 { return unpack2x16float(B[i >> 1u])[i & 1u]; }",
-            );
-        debug_assert!(f16_source.contains("array<u32>") && f16_source.contains("unpack2x16float"));
-        let module_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("matmul_f16"),
-            source: wgpu::ShaderSource::Wgsl(f16_source.into()),
-        });
-        let matmul_f16 = pipeline(&module_f16, "main");
-        // Kernels with whole-workgroup reductions get the prelude that implements them.
-        let reduce =
-            if subgroups { include_str!("shaders/reduce_subgroup.wgsl") } else { include_str!("shaders/reduce.wgsl") };
         let tf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("transformer"),
-            source: wgpu::ShaderSource::Wgsl(format!("{reduce}{}", include_str!("shaders/transformer.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/transformer.wgsl")).into(),
+            ),
         });
-        let decode_src = format!("{reduce}{}", include_str!("shaders/decode.wgsl"));
-        let decode_f16_src = decode_src
-            .replace(
-                "var<storage, read> wp: array<f32>; // FERRUM_WP_BINDING",
-                "var<storage, read> wp: array<u32>; // FERRUM_WP_BINDING",
-            )
-            .replace(
-                "fn load_w2(i: u32) -> vec2<f32> { return vec2<f32>(wp[i], wp[i + 1u]); } // FERRUM_LOAD_W2",
-                "fn load_w2(i: u32) -> vec2<f32> { return unpack2x16float(wp[i >> 1u]); }",
-            );
-        debug_assert!(decode_f16_src.contains("array<u32>") && decode_f16_src.contains("unpack2x16float"));
-        let decode = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("decode"),
-            source: wgpu::ShaderSource::Wgsl(decode_src.into()),
-        });
-        let decode_f16 = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("decode_f16"),
-            source: wgpu::ShaderSource::Wgsl(decode_f16_src.into()),
-        });
+        let pipeline = |entry: &str| compute_pipeline(&device, &tf, entry);
         let kernels = Pipelines {
-            gemv: pipeline(&tf, "gemv"),
-            gemv_f16: pipeline(&tf, "gemv_f16"),
-            rms_norm: pipeline(&tf, "rms_norm"),
-            rope: pipeline(&tf, "rope"),
-            attention: pipeline(&tf, "attention"),
-            silu_mul: pipeline(&tf, "silu_mul"),
-            add_assign: pipeline(&tf, "add_assign"),
-            embed: pipeline(&tf, "embed"),
-            norm_qkv_rope: pipeline(&decode, "norm_qkv_rope"),
-            norm_qkv_rope_f16: pipeline(&decode_f16, "norm_qkv_rope"),
-            norm_swiglu: pipeline(&decode, "norm_swiglu"),
-            norm_swiglu_f16: pipeline(&decode_f16, "norm_swiglu"),
+            rms_norm: pipeline("rms_norm"),
+            rope: pipeline("rope"),
+            attention: pipeline("attention"),
+            silu_mul: pipeline("silu_mul"),
+            add_assign: pipeline("add_assign"),
+            embed: pipeline("embed"),
         };
         Ok(Self {
             device,
             queue,
             info,
             limits,
-            matmul,
-            matmul_f16,
             kernels,
+            weight_kernels: Default::default(),
             pool: Mutex::new(HostPool::default()),
             fault,
             subgroups,
@@ -368,6 +358,26 @@ impl GpuContext {
 
     pub fn adapter_name(&self) -> &str {
         &self.info.name
+    }
+
+    /// The weight-reading kernels for `format`, compiling them on first use.
+    fn weight_pipelines(&self, format: WeightFormat) -> &WeightPipelines {
+        self.weight_kernels[format.index()].get_or_init(|| {
+            let module = |label: &str, source: String| {
+                self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            };
+            let [matmul, gemv, decode] =
+                weight_shader_sources(format, self.subgroups).map(|(label, source)| module(&label, source));
+            WeightPipelines {
+                matmul: compute_pipeline(&self.device, &matmul, "main"),
+                gemv: compute_pipeline(&self.device, &gemv, "gemv"),
+                norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
+                norm_swiglu: compute_pipeline(&self.device, &decode, "norm_swiglu"),
+            }
+        })
     }
 
     /// Human-readable adapter description: name, type and API.
@@ -413,7 +423,7 @@ impl GpuContext {
         });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("matmul"),
-            layout: &self.matmul.get_bind_group_layout(0),
+            layout: &self.pipeline(Kernel::Matmul(WeightFormat::F32)).get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: a.as_entire_binding() },
@@ -423,7 +433,7 @@ impl GpuContext {
         });
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
-        pass.set_pipeline(&self.matmul);
+        pass.set_pipeline(self.pipeline(Kernel::Matmul(WeightFormat::F32)));
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(gx as u32, gy as u32, dims.batch as u32);
         Ok(())
@@ -623,7 +633,7 @@ impl GpuContext {
 
     /// Uploads `data` rounded to f16 and packed two per 32-bit word (element `i` is the low
     /// half of word `i / 2` when `i` is even, the high half otherwise). The buffer's `len()`
-    /// counts words; offsets passed to [`Kernels::matmul_f16`] count halves.
+    /// counts words; offsets passed to the kernels with [`WeightFormat::F16`] count halves.
     pub fn upload_f16(&self, data: &[f32], label: &str) -> Result<GpuBuffer, GpuError> {
         let words: Vec<u32> = data
             .chunks(2)
@@ -635,6 +645,13 @@ impl GpuContext {
             .collect();
         let b = self.zeros(words.len(), label)?;
         self.write_u32(&b, 0, &words);
+        Ok(b)
+    }
+
+    /// Uploads raw 32-bit words, e.g. matrices encoded with [`WeightFormat::encode`].
+    pub fn upload_u32(&self, data: &[u32], label: &str) -> Result<GpuBuffer, GpuError> {
+        let b = self.zeros(data.len(), label)?;
+        self.write_u32(&b, 0, data);
         Ok(b)
     }
 
@@ -720,14 +737,10 @@ impl GpuContext {
 /// A compute kernel of this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kernel {
-    /// Tiled, batched SGEMM.
-    Matmul,
-    /// Tiled SGEMM with f16 `B`.
-    MatmulF16,
-    /// Single-row matrix product.
-    Gemv,
-    /// Single-row matrix product with f16 `B`.
-    GemvF16,
+    /// Tiled, batched SGEMM with `B` in the given format.
+    Matmul(WeightFormat),
+    /// Single-row matrix product with the weights in the given format.
+    Gemv(WeightFormat),
     /// Row-wise RMSNorm.
     RmsNorm,
     /// Rotary position embedding (in place).
@@ -741,13 +754,9 @@ pub enum Kernel {
     /// Embedding gather.
     Embed,
     /// Fused decode: RMSNorm, Q/K/V projections, RoPE, K/V into the cache.
-    NormQkvRope,
-    /// [`Kernel::NormQkvRope`] with f16 projection weights.
-    NormQkvRopeF16,
+    NormQkvRope(WeightFormat),
     /// Fused decode: RMSNorm, gate and up projections, SwiGLU.
-    NormSwiglu,
-    /// [`Kernel::NormSwiglu`] with f16 projection weights.
-    NormSwigluF16,
+    NormSwiglu(WeightFormat),
 }
 
 /// Every kernel takes a 16-word uniform block (kernels using fewer words ignore the rest).
@@ -766,20 +775,16 @@ impl GpuContext {
     fn pipeline(&self, kernel: Kernel) -> &wgpu::ComputePipeline {
         let k = &self.kernels;
         match kernel {
-            Kernel::Matmul => &self.matmul,
-            Kernel::MatmulF16 => &self.matmul_f16,
-            Kernel::Gemv => &k.gemv,
-            Kernel::GemvF16 => &k.gemv_f16,
+            Kernel::Matmul(f) => &self.weight_pipelines(f).matmul,
+            Kernel::Gemv(f) => &self.weight_pipelines(f).gemv,
+            Kernel::NormQkvRope(f) => &self.weight_pipelines(f).norm_qkv_rope,
+            Kernel::NormSwiglu(f) => &self.weight_pipelines(f).norm_swiglu,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
             Kernel::Attention => &k.attention,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
             Kernel::Embed => &k.embed,
-            Kernel::NormQkvRope => &k.norm_qkv_rope,
-            Kernel::NormQkvRopeF16 => &k.norm_qkv_rope_f16,
-            Kernel::NormSwiglu => &k.norm_swiglu,
-            Kernel::NormSwigluF16 => &k.norm_swiglu_f16,
         }
     }
 
@@ -844,7 +849,7 @@ fn checked_groups(
 /// The transformer kernels, available on every [`KernelSink`].
 /// Shapes and offsets for [`DecodeKernels::norm_qkv_rope`]. Offsets are element offsets: norm
 /// weights and RoPE tables into the f32 weight buffer, projections into the projection
-/// buffer (counted in halves for f16), cache rows into the caches.
+/// buffer (in the [`WeightFormat`]'s units), cache rows into the caches.
 #[derive(Clone, Copy, Debug)]
 pub struct NormQkvRope {
     pub d: usize,
@@ -884,31 +889,26 @@ pub trait Kernels: KernelSink {
         b: (&GpuBuffer, usize),
         c: (&GpuBuffer, usize),
     ) -> Result<(), GpuError> {
-        self.matmul_with(dims, a, b, c, false)
+        self.matmul_weights(dims, a, b, c, WeightFormat::F32)
     }
 
-    /// [`Kernels::matmul`] with `b` holding f16 weights from [`GpuContext::upload_f16`];
-    /// `b`'s offset counts halves. Products and sums are still computed in f32.
-    fn matmul_f16(
+    /// [`Kernels::matmul`] with `b` holding weights in `format` (see [`WeightFormat`]):
+    /// its offset is in that format's units, and quantized weights must be a plain
+    /// row-major `[k, n]` matrix (no transpose, no batch). Arithmetic stays f32.
+    fn matmul_weights(
         &mut self,
         dims: &MatmulDims,
         a: (&GpuBuffer, usize),
         b: (&GpuBuffer, usize),
         c: (&GpuBuffer, usize),
+        format: WeightFormat,
     ) -> Result<(), GpuError> {
-        self.matmul_with(dims, a, b, c, true)
-    }
-
-    #[doc(hidden)]
-    fn matmul_with(
-        &mut self,
-        dims: &MatmulDims,
-        a: (&GpuBuffer, usize),
-        b: (&GpuBuffer, usize),
-        c: (&GpuBuffer, usize),
-        b_f16: bool,
-    ) -> Result<(), GpuError> {
-        let (gemv, tiled) = if b_f16 { (Kernel::GemvF16, Kernel::MatmulF16) } else { (Kernel::Gemv, Kernel::Matmul) };
+        if format.is_quantized() && (dims.b_trans || dims.batch != 1) {
+            return Err(GpuError::TooLarge(format!(
+                "{} weights must be a single non-transposed matrix",
+                format.name()
+            )));
+        }
         if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
             let params = params8([
                 dims.k as u32,
@@ -920,10 +920,12 @@ pub trait Kernels: KernelSink {
                 0,
                 0,
             ]);
-            let groups = checked_groups(self.context(), gemv, (dims.n.div_ceil(16), 1, 1))?;
+            let gemv = Kernel::Gemv(format);
+            let groups = checked_groups(self.context(), gemv, (dims.n.div_ceil(GEMV_COLS), 1, 1))?;
             self.emit(gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
+        let tiled = Kernel::Matmul(format);
         let groups = checked_groups(self.context(), tiled, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
         self.emit(tiled, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
         Ok(())
@@ -1042,15 +1044,32 @@ pub trait Kernels: KernelSink {
 
 impl<T: KernelSink + ?Sized> Kernels for T {}
 
-/// The fused decode kernels read projection columns in pairs, so every offset and width
-/// they touch must be even.
-fn check_even(what: &str, values: &[usize]) -> Result<(), GpuError> {
-    match values.iter().find(|v| *v % 2 != 0) {
-        None => Ok(()),
-        Some(v) => {
-            Err(GpuError::TooLarge(format!("{what}: fused decode kernel needs even sizes and offsets, got {v}")))
+/// Width every matrix read by the fused decode kernels must be a multiple of: each thread
+/// owns 8 adjacent output columns.
+pub const FUSED_DECODE_COLUMNS: usize = 8;
+
+/// Checks the shapes the fused decode kernels rely on: widths that are multiples of
+/// [`FUSED_DECODE_COLUMNS`], an even head size (RoPE rotates pairs) and, for f16, even
+/// matrix offsets (8 halves are read as 4 whole words).
+fn check_fused(
+    what: &str,
+    format: WeightFormat,
+    widths: &[usize],
+    d_head: usize,
+    offsets: &[usize],
+) -> Result<(), GpuError> {
+    if let Some(w) = widths.iter().find(|w| !w.is_multiple_of(FUSED_DECODE_COLUMNS)) {
+        return Err(GpuError::TooLarge(format!("{what}: width {w} is not a multiple of {FUSED_DECODE_COLUMNS}")));
+    }
+    if !d_head.is_multiple_of(2) {
+        return Err(GpuError::TooLarge(format!("{what}: odd head size {d_head}")));
+    }
+    if format == WeightFormat::F16 {
+        if let Some(o) = offsets.iter().find(|o| !o.is_multiple_of(2)) {
+            return Err(GpuError::TooLarge(format!("{what}: odd f16 matrix offset {o}")));
         }
     }
+    Ok(())
 }
 
 /// Fused single-token kernels for the decode step (`decode.wgsl`).
@@ -1063,16 +1082,13 @@ pub trait DecodeKernels: KernelSink {
         x: &GpuBuffer,
         weights: &GpuBuffer,
         proj: &GpuBuffer,
-        proj_f16: bool,
+        proj_format: WeightFormat,
         q: &GpuBuffer,
         k_cache: &GpuBuffer,
         v_cache: &GpuBuffer,
         s: &NormQkvRope,
     ) -> Result<(), GpuError> {
-        check_even(
-            "norm_qkv_rope",
-            &[s.q_dim, s.kv_dim, s.d_head, s.wq_off, s.wk_off, s.wv_off, s.k_row_off, s.v_row_off],
-        )?;
+        check_fused("norm_qkv_rope", proj_format, &[s.q_dim, s.kv_dim], s.d_head, &[s.wq_off, s.wk_off, s.wv_off])?;
         let params: KernelParams = [
             s.d as u32,
             s.q_dim as u32,
@@ -1091,9 +1107,9 @@ pub trait DecodeKernels: KernelSink {
             s.pos as u32,
             0,
         ];
-        let kernel = if proj_f16 { Kernel::NormQkvRopeF16 } else { Kernel::NormQkvRope };
-        let pairs = (s.q_dim + 2 * s.kv_dim) / 2;
-        let groups = checked_groups(self.context(), kernel, (pairs.div_ceil(16), 1, 1))?;
+        let kernel = Kernel::NormQkvRope(proj_format);
+        let columns = s.q_dim + 2 * s.kv_dim;
+        let groups = checked_groups(self.context(), kernel, (columns.div_ceil(FUSED_DECODE_GROUP_COLUMNS), 1, 1))?;
         self.emit(kernel, params, &[x, weights, proj, q, k_cache, v_cache], groups);
         Ok(())
     }
@@ -1105,11 +1121,11 @@ pub trait DecodeKernels: KernelSink {
         x: &GpuBuffer,
         weights: &GpuBuffer,
         proj: &GpuBuffer,
-        proj_f16: bool,
+        proj_format: WeightFormat,
         out: &GpuBuffer,
         s: &NormSwiglu,
     ) -> Result<(), GpuError> {
-        check_even("norm_swiglu", &[s.ffn, s.w_gate_off, s.w_up_off])?;
+        check_fused("norm_swiglu", proj_format, &[s.ffn], 2, &[s.w_gate_off, s.w_up_off])?;
         let mut params: KernelParams = [0; 16];
         params[..6].copy_from_slice(&[
             s.d as u32,
@@ -1119,8 +1135,8 @@ pub trait DecodeKernels: KernelSink {
             s.w_up_off as u32,
             s.eps.to_bits(),
         ]);
-        let kernel = if proj_f16 { Kernel::NormSwigluF16 } else { Kernel::NormSwiglu };
-        let groups = checked_groups(self.context(), kernel, ((s.ffn / 2).div_ceil(16), 1, 1))?;
+        let kernel = Kernel::NormSwiglu(proj_format);
+        let groups = checked_groups(self.context(), kernel, (s.ffn.div_ceil(FUSED_DECODE_GROUP_COLUMNS), 1, 1))?;
         self.emit(kernel, params, &[x, weights, proj, out], groups);
         Ok(())
     }
@@ -1351,6 +1367,44 @@ mod tests {
         }
     }
 
+    /// Every generated shader parses and validates, checked with naga on the CPU so that
+    /// machines without a GPU (CI) catch shader errors too.
+    #[test]
+    fn every_shader_variant_compiles() {
+        let mut sources = vec![
+            (
+                "transformer".to_string(),
+                format!("{}{}", reduce_prelude(false), include_str!("shaders/transformer.wgsl")),
+            ),
+            (
+                "transformer+subgroups".into(),
+                format!("{}{}", reduce_prelude(true), include_str!("shaders/transformer.wgsl")),
+            ),
+        ];
+        for format in WeightFormat::ALL {
+            for subgroups in [false, true] {
+                sources.extend(
+                    weight_shader_sources(format, subgroups).map(|(l, s)| (format!("{l} subgroups={subgroups}"), s)),
+                );
+            }
+        }
+        // The dispatch sizes assume each shader's column threads × 8 columns.
+        for (shader, cols) in [
+            (include_str!("shaders/gemv.wgsl"), GEMV_COLS),
+            (include_str!("shaders/decode.wgsl"), FUSED_DECODE_GROUP_COLUMNS),
+        ] {
+            assert!(shader.contains(&format!("const CT: u32 = {}u;", cols / 8)));
+            assert!(shader.contains(&format!("const KS: u32 = {}u; // 256 / CT", 256 / (cols / 8))));
+        }
+        for (label, source) in sources {
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&source)));
+        }
+    }
+
     #[test]
     fn linear_backward_matches_two_matmuls() {
         let Some(ctx) = gpu() else { return };
@@ -1375,33 +1429,60 @@ mod tests {
     }
 
     #[test]
-    fn f16_weight_matmuls_match_f32_math_on_rounded_weights() {
+    fn weight_format_matmuls_match_f32_math_on_decoded_weights() {
         let Some(ctx) = gpu() else { return };
-        let round = |v: &[f32]| v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect::<Vec<f32>>();
-        // m = 1 takes the GEMV kernel, m > 1 the tiled one; odd sizes and an odd offset
-        // exercise both halves of a packed word.
-        for &(m, k, n, b_off) in &[(1, 37, 51, 3), (1, 384, 1024, 0), (5, 33, 70, 1), (70, 129, 65, 2)] {
-            let a = pseudo(m * k, 1);
-            let b = pseudo(b_off + k * n, 2);
-            let b_rounded = round(&b);
-            let mut want = vec![0.0f32; m * n];
-            for i in 0..m {
-                for j in 0..n {
-                    want[i * n + j] = (0..k).map(|q| a[i * k + q] * b_rounded[b_off + q * n + j]).sum();
+        // m = 1 takes the GEMV kernel, m > 1 the tiled one. Ragged shapes cover partial
+        // quantization groups, padded rows and both halves of a packed f16 word; a matrix
+        // encoded after another exercises non-zero offsets.
+        for format in WeightFormat::ALL {
+            for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (70, 129, 65)] {
+                let a = pseudo(m * k, 1);
+                let b = pseudo(k * n, 2);
+                let mut words = Vec::new();
+                format.encode(&pseudo(3 * 5, 3), 3, 5, &mut words);
+                let b_off = format.encode(&b, k, n, &mut words);
+                let b_seen = format.decode(&words, b_off, k, n);
+                let mut want = vec![0.0f32; m * n];
+                for i in 0..m {
+                    for j in 0..n {
+                        want[i * n + j] = (0..k).map(|q| a[i * k + q] * b_seen[q * n + j]).sum();
+                    }
                 }
+                let (ab, bb, cb) = (
+                    ctx.upload(&a, "a").unwrap(),
+                    ctx.upload_u32(&words, "b").unwrap(),
+                    ctx.zeros(m * n, "c").unwrap(),
+                );
+                let mut batch = ctx.batch();
+                let dims = MatmulDims::single(m, k, n, false, false, false);
+                batch.matmul_weights(&dims, (&ab, 0), (&bb, b_off), (&cb, 0), format).unwrap();
+                batch.submit();
+                let mut got = vec![0.0f32; m * n];
+                ctx.read(&cb, 0, &mut got).unwrap();
+                let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
+                assert!(err < 1e-4 * (k as f32).sqrt(), "{format:?} m={m} k={k} n={n}: max error {err}");
             }
-            let (ab, bb, cb) =
-                (ctx.upload(&a, "a").unwrap(), ctx.upload_f16(&b, "b16").unwrap(), ctx.zeros(m * n, "c").unwrap());
-            assert_eq!(bb.len(), b.len().div_ceil(2));
-            let mut batch = ctx.batch();
-            batch
-                .matmul_f16(&MatmulDims::single(m, k, n, false, false, false), (&ab, 0), (&bb, b_off), (&cb, 0))
-                .unwrap();
-            batch.submit();
-            let mut got = vec![0.0f32; m * n];
-            ctx.read(&cb, 0, &mut got).unwrap();
-            let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
-            assert!(err < 1e-4 * (k as f32).sqrt(), "m={m} k={k} n={n}: max error {err}");
+        }
+        // upload_f16 matches the F16 encoding.
+        let b = pseudo(9, 4);
+        let mut words = Vec::new();
+        WeightFormat::F16.encode(&b, 3, 3, &mut words);
+        let mut got = vec![0.0f32; words.len()];
+        ctx.read(&ctx.upload_f16(&b, "b16").unwrap(), 0, &mut got).unwrap();
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), words);
+    }
+
+    #[test]
+    fn quantized_weights_reject_transposed_or_batched_products() {
+        let Some(ctx) = gpu() else { return };
+        let buf = ctx.zeros(64, "x").unwrap();
+        let mut batch = ctx.batch();
+        for dims in [
+            MatmulDims::single(2, 8, 8, false, true, false),
+            MatmulDims { batch: 2, ..MatmulDims::single(2, 8, 8, false, false, false) },
+        ] {
+            let err = batch.matmul_weights(&dims, (&buf, 0), (&buf, 0), (&buf, 0), WeightFormat::Q4).unwrap_err();
+            assert!(matches!(err, GpuError::TooLarge(_)), "{err}");
         }
     }
 
@@ -1534,7 +1615,7 @@ mod tests {
         assert!(matches!(batch.embed(&a, (&b, 0), &a, max + 1, 256), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.rms_norm((&a, 0), (&b, 0), (&a, 0), max + 1, 4, 1e-5), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.rope((&a, 0), &b, 0, 0, max + 1, 1, 512, 0), Err(GpuError::TooLarge(_))));
-        let gemv = MatmulDims::single(1, 1, (max + 1) * 16, false, false, false);
+        let gemv = MatmulDims::single(1, 1, (max + 1) * GEMV_COLS, false, false, false);
         assert!(matches!(batch.matmul(&gemv, (&a, 0), (&b, 0), (&a, 0)), Err(GpuError::TooLarge(_))));
         // The same kernels within the limit are accepted.
         batch.silu_mul(&a, &b, 4).unwrap();
