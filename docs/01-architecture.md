@@ -22,7 +22,7 @@ ferrum-cli
 | `ferrum-gpu`       | `wgpu`, `pollster`, `bytemuck`      | `GpuContext`, `GpuBuffer`, `Kernels` (`GpuBatch`, `GpuPlan`), `MatmulDims`  |
 | `ferrum-tensor`    | `gpu`, `matrixmultiply`, `rayon`    | `Tensor`, `no_grad()`, ops, `backward()`, `kernels::*`, `device::*`         |
 | `ferrum-model`     | `tensor`, `serde`                   | `ModelConfig`, `RmsNorm`, `Rope`, `GroupedQueryAttention`, `SwiGlu`, `TransformerBlock`, `FerrumForCausalLM`, `KvCacheStorage`, `InferenceScratch` |
-| `ferrum-train`     | `model`, `tokenizer`, `safetensors` | `TextDataset`, `cross_entropy_loss`, `AdamW`, `clip_grad_norm`, `CosineScheduler`, `save_checkpoint`, `load_checkpoint` |
+| `ferrum-train`     | `model`, `tokenizer`, `safetensors` | `TextDataset`, `cross_entropy_loss`, `AdamW`, `clip_grad_norm`, `CosineScheduler`, `save_checkpoint`, `load_checkpoint`, `hf::load_hf_model` |
 | `ferrum-infer`     | `model`, `gpu`, `tokenizer`, `rand` | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
 | `ferrum-cli`       | all of the above, `clap`            | `train-tok`, `pretrain`, `chat`, `bench`                                    |
 
