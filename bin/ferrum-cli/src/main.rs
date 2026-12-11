@@ -21,7 +21,7 @@ use ferrum_train::{
     evaluate, load_checkpoint, load_training_state, save_training_state, train_step_accumulated, AdamW, AdamWConfig,
     CosineScheduler, TextDataset,
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 #[derive(Parser)]
 #[command(name = "ferrum-cli", version, about = "FerrumLM: a decoder-only LLM engine in Rust")]
@@ -464,7 +464,7 @@ fn bench(a: BenchArgs) -> Result<()> {
     let model = FerrumForCausalLM::new(cfg.clone(), a.seed)?;
     let params = model.num_parameters();
     let mut rng = rand::rngs::StdRng::seed_from_u64(a.seed);
-    let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.gen_range(0..cfg.vocab_size as u32)).collect();
+    let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.random_range(0..cfg.vocab_size as u32)).collect();
     let mut engine = InferenceEngine::on_device_with(
         model,
         ByteLevelBpeTokenizer::new(),

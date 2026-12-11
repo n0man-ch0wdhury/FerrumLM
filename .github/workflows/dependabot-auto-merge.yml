@@ -1,8 +1,12 @@
 name: Dependabot auto-merge
 
-# Turns on GitHub auto-merge for Dependabot's patch and minor updates. GitHub then merges
-# such a pull request only after every required status check (the CI workflow) has passed,
-# and leaves it open if any check fails. Major updates are left for a human to review.
+# Turns on GitHub auto-merge for low-risk Dependabot updates. GitHub then merges such a pull
+# request only after every required status check (the CI workflow) has passed, and leaves
+# it open if any check fails. Everything else is left for a human to review.
+#
+# Low risk means: GitHub Actions patch and minor updates, and Cargo patch updates only.
+# Dependabot calls 0.8 -> 0.10 a "minor" update, but for a 0.x crate Cargo treats that as
+# breaking (rand 0.10 and safetensors 0.8 both broke the build this way).
 #
 # Requires, in the repository settings: "Allow auto-merge", and a branch protection rule or
 # ruleset on main that requires the CI checks. Without required checks, auto-merge would
@@ -30,8 +34,11 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enable auto-merge for patch and minor updates
-        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+      - name: Enable auto-merge for low-risk updates
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+          (steps.meta.outputs.package-ecosystem == 'github_actions' &&
+           steps.meta.outputs.update-type == 'version-update:semver-minor')
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
