@@ -16,7 +16,7 @@ use ferrum_gpu::{
     MAX_ATTENTION_CONTEXT,
 };
 use ferrum_tensor::device::{self, with_device, Device};
-use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
+use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -740,7 +740,7 @@ impl InferenceEngine {
         mut callback: impl FnMut(&str),
     ) -> GenerationStats {
         let mut tokens = self.tokenizer.encode(prompt, true, false);
-        truncate_prompt(&mut tokens, self.max_seq_len().saturating_sub(1).max(1));
+        truncate_prompt(&mut tokens, self.max_seq_len().saturating_sub(1).max(1), self.tokenizer.bos_id());
         let mut stream = Utf8Stream::with_capacity(self.longest_token + 4);
 
         let t0 = Instant::now();
@@ -752,7 +752,7 @@ impl InferenceEngine {
         let mut stopped_on_eos = false;
         while generated < max_tokens {
             let next = self.sample_current();
-            if next == EOS_ID {
+            if self.tokenizer.stop_ids().contains(&next) {
                 stopped_on_eos = true;
                 break;
             }
@@ -777,11 +777,11 @@ impl InferenceEngine {
 
 /// Shortens an encoded prompt to at most `max_len` tokens, keeping the leading `<BOS>` and
 /// the most recent context (the model was trained on documents that start with `<BOS>`).
-fn truncate_prompt(tokens: &mut Vec<u32>, max_len: usize) {
+fn truncate_prompt(tokens: &mut Vec<u32>, max_len: usize, bos: Option<u32>) {
     if tokens.len() <= max_len {
         return;
     }
-    let keep_bos = usize::from(tokens.first() == Some(&BOS_ID) && max_len > 1);
+    let keep_bos = usize::from(bos.is_some() && tokens.first() == bos.as_ref() && max_len > 1);
     tokens.drain(keep_bos..tokens.len() - (max_len - keep_bos));
 }
 
@@ -879,6 +879,7 @@ pub fn argmax(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_tokenizer::{BOS_ID, EOS_ID};
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -1229,16 +1230,16 @@ mod tests {
     #[test]
     fn prompt_truncation_keeps_bos_and_recent_context() {
         let mut t = vec![BOS_ID, 1, 2, 3, 4, 5];
-        truncate_prompt(&mut t, 4);
+        truncate_prompt(&mut t, 4, Some(BOS_ID));
         assert_eq!(t, vec![BOS_ID, 3, 4, 5]);
         let mut t = vec![BOS_ID, 1, 2];
-        truncate_prompt(&mut t, 1);
+        truncate_prompt(&mut t, 1, Some(BOS_ID));
         assert_eq!(t, vec![2]);
         let mut t = vec![7, 8, 9];
-        truncate_prompt(&mut t, 2);
+        truncate_prompt(&mut t, 2, Some(BOS_ID));
         assert_eq!(t, vec![8, 9]);
         let mut t = vec![BOS_ID, 1];
-        truncate_prompt(&mut t, 5);
+        truncate_prompt(&mut t, 5, Some(BOS_ID));
         assert_eq!(t, vec![BOS_ID, 1]);
     }
 
