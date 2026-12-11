@@ -179,3 +179,15 @@ ids and that `new_id` equals `259 + rank`.
 * Specials: BOS/EOS placement, specials skipped in decode.
 * Save/load round trip gives identical encodings.
 * Determinism: training twice gives identical merge tables.
+
+## 9. Imported tokenizers
+
+`ByteLevelBpeTokenizer::from_hf_dir` imports a Hugging Face `tokenizer.json` (byte-level
+BPE, as in SmolLM2 and GPT-2). Everything above about merges and rank-ordered encoding
+applies unchanged. What differs is kept in the tokenizer instead of fixed by convention:
+the file's id layout (bytes, specials and merges are not at `0..=255`, `256..=258` and
+`259..`), its added tokens (matched literally in the input), its pre-tokenizer pipeline
+(`Digits`, `Split`, GPT-2's look-ahead regex through `fancy-regex`), and its BOS and stop
+tokens, which callers read through `bos_id`, `eos_id` and `stop_ids`. Imported tokenizers
+cannot be trained further or saved in the native format. See
+[08 — Running Pretrained Models](08-pretrained-models.md).

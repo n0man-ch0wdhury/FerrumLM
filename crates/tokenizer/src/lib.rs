@@ -6,6 +6,10 @@
 //! * IDs `256..=258` are the special tokens `<BOS>`, `<EOS>` and `<PAD>`.
 //! * IDs `259..V` are learned merges, numbered by rank (`259 + rank`).
 //!
+//! A tokenizer can also be imported from a Hugging Face `tokenizer.json` (byte-level BPE,
+//! as used by SmolLM2, GPT-2 and Qwen2; see [`hf`]). Such a tokenizer keeps that file's id
+//! layout, special tokens and pre-tokenizer, and encodes and decodes exactly like it.
+//!
 //! See `docs/02-tokenizer.md` for the full design.
 
 use std::cmp::Reverse;
@@ -17,6 +21,8 @@ use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+pub mod hf;
 
 /// Number of raw byte tokens.
 pub const NUM_BYTE_TOKENS: u32 = 256;
@@ -55,6 +61,16 @@ pub struct ByteLevelBpeTokenizer {
     vocab: Vec<Vec<u8>>,
     /// Compiled pre-tokenizer.
     pattern: Regex,
+    /// Everything that differs between a native and an imported tokenizer.
+    layout: Layout,
+}
+
+/// Id layout, special tokens and pre-tokenization. [`Layout::Native`] is FerrumLM's own
+/// fixed layout (see the crate docs); [`Layout::Imported`] comes from a `tokenizer.json`.
+#[derive(Debug, Clone)]
+enum Layout {
+    Native,
+    Imported(Box<hf::Imported>),
 }
 
 impl Default for ByteLevelBpeTokenizer {
@@ -73,6 +89,55 @@ impl ByteLevelBpeTokenizer {
             merge_map: HashMap::new(),
             vocab,
             pattern: Regex::new(PRETOKENIZE_PATTERN).expect("pre-tokenizer regex is valid"),
+            layout: Layout::Native,
+        }
+    }
+
+    /// Whether this is a FerrumLM-trained tokenizer (fixed id layout; can be trained
+    /// further and saved) rather than one imported from a `tokenizer.json`.
+    pub fn is_native(&self) -> bool {
+        matches!(self.layout, Layout::Native)
+    }
+
+    /// The id prepended by `encode(.., add_bos = true, ..)`, if this tokenizer uses one.
+    /// Imported tokenizers prepend nothing, matching Hugging Face `tokenizers` for models
+    /// (such as SmolLM2) whose `tokenizer.json` has no post-processor.
+    pub fn bos_id(&self) -> Option<u32> {
+        match &self.layout {
+            Layout::Native => Some(BOS_ID),
+            Layout::Imported(i) => i.bos,
+        }
+    }
+
+    /// The id appended by `encode(.., add_eos = true)`, and the first of [`Self::stop_ids`].
+    pub fn eos_id(&self) -> u32 {
+        match &self.layout {
+            Layout::Native => EOS_ID,
+            Layout::Imported(i) => i.stop[0],
+        }
+    }
+
+    /// Ids that end generation.
+    pub fn stop_ids(&self) -> &[u32] {
+        match &self.layout {
+            Layout::Native => &[EOS_ID],
+            Layout::Imported(i) => &i.stop,
+        }
+    }
+
+    /// Id of a special token by its text (`<BOS>`, or `<|im_end|>` for an imported one).
+    pub fn special_id(&self, text: &str) -> Option<u32> {
+        match &self.layout {
+            Layout::Native => SPECIAL_TOKENS.iter().find(|(s, _)| *s == text).map(|&(_, id)| id),
+            Layout::Imported(i) => i.added.iter().find(|a| a.content == text).map(|a| a.id),
+        }
+    }
+
+    /// Whether `id` is a special token, which decodes to nothing.
+    pub fn is_special_id(&self, id: u32) -> bool {
+        match &self.layout {
+            Layout::Native => is_special(id),
+            Layout::Imported(i) => i.added.iter().any(|a| a.id == id && a.special),
         }
     }
 
@@ -95,6 +160,9 @@ impl ByteLevelBpeTokenizer {
 
     /// Splits `text` into pre-tokens. The pre-tokens concatenate back to `text` exactly.
     pub fn pre_tokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        if let Layout::Imported(i) = &self.layout {
+            return i.pre_tokenize(text);
+        }
         let mut out = Vec::new();
         let mut last = 0;
         for m in self.pattern.find_iter(text) {
@@ -132,6 +200,7 @@ impl ByteLevelBpeTokenizer {
     /// to the corpus size. Ties are broken by the smallest `(left, right)` pair, so training
     /// is deterministic regardless of thread count.
     pub fn train(corpus: &str, vocab_size: usize) -> Self {
+        // Always native: an imported tokenizer's layout cannot grow by training.
         let mut tok = Self::new();
         let num_merges = vocab_size.saturating_sub(FIRST_MERGE_ID as usize);
         if num_merges == 0 {
@@ -238,8 +307,10 @@ impl ByteLevelBpeTokenizer {
         Ok(tok)
     }
 
-    /// Saves the tokenizer as JSON (`version`, `special_tokens`, `merges`).
+    /// Saves the tokenizer as JSON (`version`, `special_tokens`, `merges`). Only native
+    /// tokenizers can be saved; an imported one is loaded from its `tokenizer.json`.
     pub fn save(&self, path: &Path) -> Result<()> {
+        ensure!(self.is_native(), "an imported tokenizer is not saved in FerrumLM's format; keep its tokenizer.json");
         let file = TokenizerFile {
             version: TOKENIZER_FILE_VERSION,
             special_tokens: SPECIAL_TOKENS.iter().map(|&(s, id)| (s.to_string(), id)).collect(),
@@ -282,11 +353,32 @@ impl ByteLevelBpeTokenizer {
     /// Inputs of at least [`PARALLEL_ENCODE_THRESHOLD`] bytes are encoded in parallel
     /// across pre-tokens; output order is always preserved.
     pub fn encode(&self, text: &str, add_bos: bool, add_eos: bool) -> Vec<u32> {
-        let chunks = self.pre_tokenize(text);
         let mut ids = Vec::with_capacity(text.len() / 3 + 2);
-        if add_bos {
-            ids.push(BOS_ID);
+        if let (true, Some(bos)) = (add_bos, self.bos_id()) {
+            ids.push(bos);
         }
+        match &self.layout {
+            Layout::Native => self.encode_text(text, &mut ids),
+            // Added tokens (`<|im_end|>`, ...) are matched literally first; the text between
+            // them is encoded normally.
+            Layout::Imported(i) => {
+                for piece in i.split_added(text) {
+                    match piece {
+                        hf::Piece::Added(id) => ids.push(id),
+                        hf::Piece::Text(t) => self.encode_text(t, &mut ids),
+                    }
+                }
+            }
+        }
+        if add_eos {
+            ids.push(self.eos_id());
+        }
+        ids
+    }
+
+    /// Pre-tokenizes `text` and appends the BPE encoding of every pre-token to `ids`.
+    fn encode_text(&self, text: &str, ids: &mut Vec<u32>) {
+        let chunks = self.pre_tokenize(text);
         if text.len() >= PARALLEL_ENCODE_THRESHOLD {
             let parts: Vec<Vec<u32>> = chunks.par_iter().map(|c| self.encode_chunk(c)).collect();
             for p in parts {
@@ -297,15 +389,19 @@ impl ByteLevelBpeTokenizer {
                 ids.extend(self.encode_chunk(c));
             }
         }
-        if add_eos {
-            ids.push(EOS_ID);
-        }
-        ids
     }
 
     /// Applies BPE merges to a single pre-token: repeatedly merge the lowest-rank pair.
     fn encode_chunk(&self, chunk: &str) -> Vec<u32> {
-        let mut ids: Vec<u32> = chunk.bytes().map(u32::from).collect();
+        let mut ids: Vec<u32> = match &self.layout {
+            Layout::Native => chunk.bytes().map(u32::from).collect(),
+            Layout::Imported(i) if !i.whole.is_empty() && i.whole.contains_key(chunk.as_bytes()) => {
+                return vec![i.whole[chunk.as_bytes()]];
+            }
+            Layout::Imported(i) => {
+                chunk.bytes().map(|b| i.byte_ids[b as usize]).filter(|&id| id != hf::NO_TOKEN).collect()
+            }
+        };
         while ids.len() >= 2 {
             // Find the adjacent pair with the minimum merge rank.
             let best = ids
