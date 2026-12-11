@@ -33,7 +33,7 @@ pollster = "1"
 memmap2 = "0.9"
 half = "2"
 matrixmultiply = { version = "0.3", features = ["threading"] }
-rand = "0.8"
+rand = "0.10"
 rayon = "1"
 regex = "1"
 safetensors = "0.8"
