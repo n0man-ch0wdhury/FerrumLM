@@ -14,6 +14,8 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
+
+pub mod hf;
 use ferrum_tensor::{kernels, Tensor};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID, EOS_ID};
 use rand::rngs::StdRng;
