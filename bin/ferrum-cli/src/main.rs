@@ -3,8 +3,11 @@
 //! * `train-tok`: train a byte-level BPE tokenizer on a text corpus.
 //! * `tokenize`: pre-tokenize a corpus into a memory-mappable token file.
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
-//! * `eval`: report the loss and perplexity of a checkpoint on a text file.
-//! * `chat`: stream a KV-cached completion from a checkpoint.
+//! * `eval`: report the loss and perplexity of a model on a text file.
+//! * `chat`: stream a KV-cached completion from a model.
+//!
+//! `eval` and `chat` take a FerrumLM checkpoint (with `--tokenizer`) or a Hugging Face
+//! Llama-family model directory (`config.json`, `tokenizer.json`, `*.safetensors`).
 //! * `bench`: measure prefill latency, decode throughput and KV-cache footprint.
 
 use std::io::Write;
@@ -95,19 +98,23 @@ struct BenchArgs {
 
 #[derive(Args)]
 struct ChatArgs {
-    /// Checkpoint directory (config.json + model.safetensors).
-    #[arg(long)]
-    checkpoint: PathBuf,
+    #[command(flatten)]
+    model: ModelArgs,
     /// Precision of the projection weights on the GPU: f16 (half the memory and weight
     /// traffic) or f32 (exact). Ignored on the CPU.
     #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
     gpu_weights: String,
-    /// Tokenizer JSON used for training.
-    #[arg(long)]
-    tokenizer: PathBuf,
     /// Prompt text.
     #[arg(long)]
     prompt: String,
+    /// How the prompt is presented: chatml wraps it as a user turn of a ChatML
+    /// conversation (SmolLM2-Instruct, Qwen); none continues the raw text; auto picks
+    /// chatml when the tokenizer has <|im_start|> and <|im_end|>.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "chatml", "none"])]
+    chat_template: String,
+    /// System message for the chatml template.
+    #[arg(long)]
+    system: Option<String>,
     /// Maximum number of new tokens.
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
@@ -170,6 +177,54 @@ fn tokenize(input: PathBuf, tokenizer: PathBuf, out: PathBuf, separator: String)
 }
 
 /// Loads `--data`: a token file from `tokenize` (memory-mapped) or UTF-8 text.
+/// Which model a command runs: a FerrumLM checkpoint or a Hugging Face model directory.
+#[derive(Args)]
+struct ModelArgs {
+    /// Model directory: a FerrumLM checkpoint (needs --tokenizer), or a Hugging Face
+    /// Llama-family model (config.json, tokenizer.json and *.safetensors, e.g. SmolLM2).
+    #[arg(long, alias = "checkpoint")]
+    model: PathBuf,
+    /// Tokenizer JSON the FerrumLM checkpoint was trained with. Hugging Face models use
+    /// their own tokenizer.json.
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+    /// Context length for a Hugging Face model, capped at the model's own. The KV-cache is
+    /// sized for it, and GPU attention supports at most 2048 tokens.
+    #[arg(long, default_value_t = ferrum_train::hf::DEFAULT_MAX_SEQ_LEN)]
+    max_seq_len: usize,
+}
+
+impl ModelArgs {
+    fn load(&self) -> Result<(FerrumForCausalLM, ByteLevelBpeTokenizer)> {
+        if ferrum_train::hf::is_hf_model_dir(&self.model) {
+            ensure!(
+                self.tokenizer.is_none(),
+                "--tokenizer is for FerrumLM checkpoints; this model uses its tokenizer.json"
+            );
+            let model = ferrum_train::hf::load_hf_model(&self.model, self.max_seq_len)?;
+            let tok = ByteLevelBpeTokenizer::from_hf_dir(&self.model)?;
+            // Embedding tables are often padded beyond the tokenizer's vocabulary.
+            ensure!(
+                tok.vocab_size() <= model.config.vocab_size,
+                "tokenizer vocab {} exceeds the model's {}",
+                tok.vocab_size(),
+                model.config.vocab_size
+            );
+            return Ok((model, tok));
+        }
+        let tokenizer = self.tokenizer.as_ref().context("--tokenizer is required for a FerrumLM checkpoint")?;
+        let model = load_checkpoint(&self.model)?;
+        let tok = ByteLevelBpeTokenizer::load(tokenizer)?;
+        ensure!(
+            tok.vocab_size() == model.config.vocab_size,
+            "tokenizer vocab {} does not match checkpoint vocab {}",
+            tok.vocab_size(),
+            model.config.vocab_size
+        );
+        Ok((model, tok))
+    }
+}
+
 fn load_dataset(
     path: &std::path::Path,
     tok: &ByteLevelBpeTokenizer,
@@ -359,12 +414,8 @@ fn pretrain(a: PretrainArgs) -> Result<()> {
 
 #[derive(Args)]
 struct EvalArgs {
-    /// Checkpoint directory.
-    #[arg(long)]
-    checkpoint: PathBuf,
-    /// Tokenizer JSON the checkpoint was trained with.
-    #[arg(long)]
-    tokenizer: PathBuf,
+    #[command(flatten)]
+    model: ModelArgs,
     /// Text to evaluate on, or a token file (ideally data the model did not train on).
     #[arg(long)]
     data: PathBuf,
@@ -383,14 +434,7 @@ struct EvalArgs {
 }
 
 fn eval(a: EvalArgs) -> Result<()> {
-    let model = load_checkpoint(&a.checkpoint)?;
-    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
-    ensure!(
-        tok.vocab_size() == model.config.vocab_size,
-        "tokenizer vocab {} does not match checkpoint vocab {}",
-        tok.vocab_size(),
-        model.config.vocab_size
-    );
+    let (model, tok) = a.model.load()?;
     ensure!(
         a.seq_len <= model.config.max_seq_len,
         "--seq-len {} exceeds the model's {} context",
@@ -411,24 +455,41 @@ fn eval(a: EvalArgs) -> Result<()> {
     Ok(())
 }
 
+/// A single-turn ChatML conversation ending where the assistant's answer begins.
+fn chatml_prompt(system: Option<&str>, user: &str) -> String {
+    let mut p = String::new();
+    if let Some(system) = system {
+        p.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+    }
+    p.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
+    p
+}
+
 fn chat(a: ChatArgs) -> Result<()> {
-    let model = load_checkpoint(&a.checkpoint)?;
-    let tok = ByteLevelBpeTokenizer::load(&a.tokenizer)?;
-    ensure!(
-        tok.vocab_size() == model.config.vocab_size,
-        "tokenizer vocab {} does not match checkpoint vocab {}",
-        tok.vocab_size(),
-        model.config.vocab_size
-    );
+    let (model, tok) = a.model.load()?;
+    let has_chatml = tok.special_id("<|im_start|>").is_some() && tok.special_id("<|im_end|>").is_some();
+    let chatml = match a.chat_template.as_str() {
+        "chatml" => {
+            ensure!(has_chatml, "--chat-template chatml needs <|im_start|> and <|im_end|> in the tokenizer");
+            true
+        }
+        "auto" => has_chatml,
+        _ => false,
+    };
+    ensure!(a.system.is_none() || chatml, "--system needs the chatml template");
+    let prompt = if chatml { chatml_prompt(a.system.as_deref(), &a.prompt) } else { a.prompt.clone() };
     let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
     let mut engine =
         InferenceEngine::on_device_with(model, tok, sampler, device::current(), gpu_weights(&a.gpu_weights));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write!(out, "{}", a.prompt)?;
-    out.flush()?;
+    // A raw completion is shown after its prompt; a chat answer on its own.
+    if !chatml {
+        write!(out, "{}", a.prompt)?;
+        out.flush()?;
+    }
     let mut io_error = None;
-    let stats = engine.generate_stream(&a.prompt, a.max_tokens, |text| {
+    let stats = engine.generate_stream(&prompt, a.max_tokens, |text| {
         if io_error.is_none() {
             if let Err(e) = out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
                 io_error = Some(e);
@@ -445,7 +506,7 @@ fn chat(a: ChatArgs) -> Result<()> {
         stats.prefill_ms,
         stats.generated_tokens,
         stats.decode_tokens_per_sec(),
-        if stats.stopped_on_eos { " | stopped on <EOS>" } else { "" }
+        if stats.stopped_on_eos { " | stopped on end-of-sequence" } else { "" }
     );
     Ok(())
 }
@@ -542,4 +603,18 @@ fn train_tok(input: PathBuf, vocab_size: usize, out: PathBuf) -> Result<()> {
         corpus.len() as f64 / ids.len().max(1) as f64
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chatml_prompt_matches_the_template() {
+        assert_eq!(chatml_prompt(None, "Hi?"), "<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(
+            chatml_prompt(Some("Be brief."), "Hi?"),
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
 }
