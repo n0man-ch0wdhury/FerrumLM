@@ -55,7 +55,8 @@ Three conventions differ from FerrumLM's and are converted once, at load:
   the forward pass and the GPU kernels unchanged.
 
 bf16 and f16 are widened to f32; `--gpu-weights f16` (the default for `chat`) then stores
-the projections on the GPU in f16 again.
+the projections on the GPU in f16 again. `--gpu-weights q8` or `q4` quantize them to 8 or
+4 bits as they are uploaded (see `docs/07` §4 for the format, speed and accuracy).
 
 ## 3. Tokenizer (`ByteLevelBpeTokenizer::from_hf_dir`)
 
@@ -133,6 +134,10 @@ On an RTX 2050 (4 GB) and a 12-thread CPU, `chat --temp 0`, 16-token prompt:
 | | CPU | 77 ms | 36 tok/s |
 | SmolLM2-360M-Instruct (32 layers, d 960, 15/5 heads) | GPU, f16 weights | 198 ms | 77 tok/s |
 | | GPU, f32 weights | 291 ms | 55 tok/s |
+
+With 8- and 4-bit weights (`--gpu-weights q8`/`q4`) and a 200-token answer, 360M decodes
+at 129 and 155 tok/s against 94 with f16. 135M decodes at 207 and 220 against 169.
+Perplexity and memory per format are in `docs/07` §6.
 
 The 360M decode rates come from short answers (7 tokens), so they include more start-up
 than the 135M ones. Loading the 135M model takes about 1.2 s. `eval` reports perplexity 53 on this repository's README and
