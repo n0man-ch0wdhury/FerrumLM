@@ -15,15 +15,15 @@
 //!   projection is the transposed embedding table.
 //!
 //! Weights may be bf16, f16 or f32 (converted to f32), in one file or sharded with a
-//! `model.safetensors.index.json`. Configurations FerrumLM cannot run exactly (biases, RoPE
-//! scaling, a head size other than `hidden_size / num_attention_heads`, other activations)
+//! `model.safetensors.index.json`. Llama 3's RoPE frequency scaling is supported.
+//! Configurations FerrumLM cannot run exactly (biases, other RoPE scaling, a head size other than `hidden_size / num_attention_heads`, other activations)
 //! are rejected instead of loaded approximately.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use ferrum_model::{FerrumForCausalLM, ModelConfig};
+use ferrum_model::{FerrumForCausalLM, ModelConfig, RopeScaling};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 
@@ -54,7 +54,7 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
     }
     let act = config["hidden_act"].as_str().unwrap_or("silu");
     ensure!(act == "silu", "hidden_act {act:?} is not supported (only silu)");
-    ensure!(config["rope_scaling"].is_null(), "rope_scaling is not supported");
+    let rope_scaling = rope_scaling(&config["rope_scaling"])?;
 
     let d_model = usize_of("hidden_size")?;
     let n_q_heads = usize_of("num_attention_heads")?;
@@ -76,10 +76,30 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
         max_seq_len: context.min(max_seq_len),
         rope_theta: config["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
         norm_eps: config["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+        rope_scaling,
     };
     cfg.validate()?;
     let tied = config["tie_word_embeddings"].as_bool().unwrap_or(false);
     Ok((cfg, tied))
+}
+
+/// Reads `rope_scaling`: absent (or null), or Llama 3's (`rope_type: "llama3"`).
+fn rope_scaling(v: &Value) -> Result<Option<RopeScaling>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let kind = v["rope_type"].as_str().or(v["type"].as_str()).unwrap_or("");
+    ensure!(kind == "llama3", "rope_scaling type {kind:?} is not supported (only llama3)");
+    let f = |key: &str| v[key].as_f64().map(|x| x as f32).with_context(|| format!("rope_scaling: missing {key}"));
+    Ok(Some(RopeScaling {
+        factor: f("factor")?,
+        low_freq_factor: f("low_freq_factor")?,
+        high_freq_factor: f("high_freq_factor")?,
+        original_max_position_embeddings: v["original_max_position_embeddings"]
+            .as_u64()
+            .context("rope_scaling: missing original_max_position_embeddings")?
+            as usize,
+    }))
 }
 
 /// The safetensors files of a model directory: the shards named by
@@ -289,7 +309,8 @@ mod tests {
                 let rotated: Vec<f64> = (0..dh)
                     .map(|j| {
                         let i = j % half;
-                        let angle = pos as f64 * (cfg.rope_theta as f64).powf(-2.0 * i as f64 / dh as f64);
+                        let omega = (cfg.rope_theta as f64).powf(-2.0 * i as f64 / dh as f64);
+                        let angle = pos as f64 * cfg.rope_scaling.map_or(omega, |s| s.apply(omega));
                         let rot = if j < half { -head[j + half] } else { head[j - half] };
                         head[j] * angle.cos() + rot * angle.sin()
                     })
@@ -356,13 +377,21 @@ mod tests {
     /// Writes a random tiny Llama checkpoint (bf16, tied embeddings) in Hugging Face's
     /// format and returns its tensors as stored (rounded to bf16).
     fn write_tiny_hf_model(dir: &Path) -> (ModelConfig, Stored) {
-        let config = serde_json::json!({
+        write_tiny_hf_model_with(dir, serde_json::json!({}))
+    }
+
+    /// [`write_tiny_hf_model`] with `extra` merged into `config.json`.
+    fn write_tiny_hf_model_with(dir: &Path, extra: Value) -> (ModelConfig, Stored) {
+        let mut config = serde_json::json!({
             "architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 32,
             "intermediate_size": 48, "num_attention_heads": 4, "num_key_value_heads": 2,
             "num_hidden_layers": 2, "vocab_size": 40, "max_position_embeddings": 64,
             "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "tie_word_embeddings": true,
             "hidden_act": "silu", "rope_scaling": null, "torch_dtype": "bfloat16",
         });
+        for (k, v) in extra.as_object().unwrap() {
+            config[k] = v.clone();
+        }
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let (cfg, _) = hf_config(&config, 64).unwrap();
         let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
@@ -419,6 +448,22 @@ mod tests {
         let err = ours.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
         let scale = reference.iter().map(|x| x.abs()).fold(0.0, f64::max);
         assert!(err < 1e-4 * scale.max(1.0), "max |error| {err} (logit scale {scale})");
+    }
+
+    #[test]
+    fn llama3_rope_scaling_loads_and_matches_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        // A small original context, so the scaling changes this head size's frequencies.
+        let scaling = serde_json::json!({"rope_scaling": {"rope_type": "llama3", "factor": 8.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 16}});
+        let (cfg, stored) = write_tiny_hf_model_with(dir.path(), scaling);
+        assert_eq!(cfg.rope_scaling.unwrap().factor, 8.0);
+        let model = load_hf_model(dir.path(), 64).unwrap();
+        let ids: Vec<u32> = (0..20).map(|i| (i * 7 + 2) % 40).collect();
+        let ours = model.forward(&ids, 1, ids.len()).to_vec();
+        let reference = reference_logits(&cfg, &stored, &ids);
+        let err = ours.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-4 * reference.iter().map(|x| x.abs()).fold(1.0, f64::max), "max |error| {err}");
     }
 
     #[test]

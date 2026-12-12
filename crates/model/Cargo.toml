@@ -12,3 +12,6 @@ ferrum-tensor.workspace = true
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
