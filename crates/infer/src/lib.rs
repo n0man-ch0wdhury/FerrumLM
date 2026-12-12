@@ -220,15 +220,17 @@ impl Sampler {
 /// * `Q8`: 8-bit integers with a scale per 32 inputs (8.5 bits per weight).
 /// * `Q4`: 4-bit integers with a scale per 32 inputs (4.5 bits per weight); the smallest and
 ///   fastest, at a measurable cost in accuracy.
+/// * `Q4G16`: 4-bit integers with a scale per 16 inputs (5 bits per weight); about as fast
+///   as `Q4`, with part of its accuracy loss recovered.
 ///
 /// See `docs/07-gpu-backend.md` for measurements.
 pub use ferrum_gpu::WeightFormat as GpuWeights;
 
-/// Format of the output head for projections in `format`. With 4-bit projections the head
-/// stays 8-bit: it is one large matrix whose errors land directly on every logit, and
+/// Format of the output head for projections in `format`. With 4-bit projections (`Q4`,
+/// `Q4G16`) the head stays 8-bit: it is one large matrix whose errors land directly on every logit, and
 /// keeping it at 8 bits recovers much of the accuracy 4 bits lose (see `docs/07`).
 fn head_format(format: GpuWeights) -> GpuWeights {
-    if format == GpuWeights::Q4 {
+    if matches!(format, GpuWeights::Q4 | GpuWeights::Q4G16) {
         GpuWeights::Q8
     } else {
         format
@@ -608,11 +610,16 @@ impl InferenceEngine {
     pub fn device_description(&self) -> String {
         match &self.backend {
             Backend::Cpu { .. } => "CPU".to_string(),
-            Backend::Gpu(r) => match r.precision {
-                GpuWeights::F32 => format!("GPU: {}", r.ctx.description()),
-                GpuWeights::Q4 => format!("GPU: {}, q4 weights (q8 output head)", r.ctx.description()),
-                other => format!("GPU: {}, {} weights", r.ctx.description(), other.name()),
-            },
+            Backend::Gpu(r) => {
+                let (format, head) = (r.precision, head_format(r.precision));
+                match format {
+                    GpuWeights::F32 => format!("GPU: {}", r.ctx.description()),
+                    _ if head != format => {
+                        format!("GPU: {}, {} weights ({} output head)", r.ctx.description(), format.name(), head.name())
+                    }
+                    _ => format!("GPU: {}, {} weights", r.ctx.description(), format.name()),
+                }
+            }
         }
     }
 
