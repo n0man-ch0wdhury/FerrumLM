@@ -153,3 +153,17 @@ fn add_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     ew_a[p.p1 + i] = ew_a[p.p1 + i] + ew_b[p.p2 + i];
 }
+
+// ----------------------------------------------------------------------------------------
+// add_bias: A[a_off + i] += B[b_off + i % width] for i < len    (a bias on every row)
+// p0 = len, p1 = a_off, p2 = b_off, p3 = width
+// ----------------------------------------------------------------------------------------
+
+@compute @workgroup_size(256, 1, 1)
+fn add_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.p0) {
+        return;
+    }
+    ew_a[p.p1 + i] = ew_a[p.p1 + i] + ew_b[p.p2 + i % p.p3];
+}

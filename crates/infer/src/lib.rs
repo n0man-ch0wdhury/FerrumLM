@@ -243,6 +243,8 @@ fn head_format(format: GpuWeights) -> GpuWeights {
 /// the projection buffer (in its [`GpuWeights`] format's units).
 struct LayerOffsets {
     attn_norm: usize,
+    /// Concatenated Q, K and V biases (`[q_dim + 2 · kv_dim]`) in the f32 buffer, if any.
+    qkv_bias: Option<usize>,
     wq: usize,
     wk: usize,
     wv: usize,
@@ -335,9 +337,6 @@ impl GpuRunner {
     /// The upload is a snapshot: later changes to the host model are not seen.
     fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM, precision: GpuWeights) -> Result<Self, GpuError> {
         let cfg = model.config.clone();
-        if cfg.qkv_bias {
-            return Err(GpuError::Unavailable("the GPU backend does not support Q/K/V biases yet".into()));
-        }
         if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
             return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)));
         }
@@ -365,6 +364,11 @@ impl GpuRunner {
             .iter()
             .map(|l| LayerOffsets {
                 attn_norm: push(&mut packed, &l.attn_norm.weight),
+                qkv_bias: l.attn.qkv_bias.as_ref().map(|biases| {
+                    let off = packed.len();
+                    biases.iter().for_each(|b| packed.extend_from_slice(&b.data()));
+                    off
+                }),
                 wq: push_proj(&mut proj, &l.attn.wq),
                 wk: push_proj(&mut proj, &l.attn.wk),
                 wv: push_proj(&mut proj, &l.attn.wv),
@@ -463,6 +467,7 @@ impl GpuRunner {
                     cos_off: self.cos,
                     sin_off: self.sin,
                     pos: start_pos,
+                    bias_off: o.qkv_bias,
                 };
                 sink.norm_qkv_rope(&a.x, w, &self.proj, format, &a.q, &self.k_cache, &self.v_cache, &shape)?;
             } else {
@@ -470,6 +475,11 @@ impl GpuRunner {
                 project(sink, d, qd, &a.xn, o.wq, (&a.q, 0))?;
                 project(sink, d, kvd, &a.xn, o.wk, (&self.k_cache, row_off))?;
                 project(sink, d, kvd, &a.xn, o.wv, (&self.v_cache, row_off))?;
+                if let Some(b) = o.qkv_bias {
+                    sink.add_bias((&a.q, 0), (w, b), n, qd)?;
+                    sink.add_bias((&self.k_cache, row_off), (w, b + qd), n, kvd)?;
+                    sink.add_bias((&self.v_cache, row_off), (w, b + qd + kvd), n, kvd)?;
+                }
                 sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
                 sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
             }
@@ -1244,9 +1254,12 @@ mod tests {
         if !device::gpu_for_test("the GPU weight formats check") {
             return;
         }
-        let cfg = ModelConfig::tiny_test();
-        let ids: Vec<u32> = (0..24).map(|i| ((i * 31 + 7) % cfg.vocab_size) as u32).collect();
-        for format in GpuWeights::ALL {
+        // Without and with Q/K/V biases (added inside the fused kernel).
+        for (cfg, format) in [false, true]
+            .into_iter()
+            .flat_map(|qkv_bias| GpuWeights::ALL.map(|f| (ModelConfig { qkv_bias, ..ModelConfig::tiny_test() }, f)))
+        {
+            let ids: Vec<u32> = (0..24).map(|i| ((i * 31 + 7) % cfg.vocab_size) as u32).collect();
             let model = FerrumForCausalLM::new(cfg.clone(), 92).unwrap();
             let seen = as_gpu_sees(&model, format);
             if format != GpuWeights::F32 {
@@ -1286,6 +1299,7 @@ mod tests {
         }
         let mut cfg = ModelConfig::tiny_test();
         cfg.ffn_dim = 127; // odd: the fused kernels cannot read column pairs
+        cfg.qkv_bias = true; // added by their own kernel on this path
         for precision in GpuWeights::ALL {
             let model = FerrumForCausalLM::new(cfg.clone(), 93).unwrap();
             let ids: Vec<u32> = (0..12).map(|i| ((i * 37 + 1) % cfg.vocab_size) as u32).collect();
