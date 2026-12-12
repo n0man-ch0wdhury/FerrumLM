@@ -551,7 +551,10 @@ enum Backend {
 
 /// Owns the model, the backend state (KV-cache and buffers), a logits buffer and a sampler.
 pub struct InferenceEngine {
-    model: FerrumForCausalLM,
+    /// The host model, which the CPU backend runs and the GPU backend falls back to. `None`
+    /// for an engine built with [`Self::on_gpu_from`], which keeps the weights only on the GPU.
+    model: Option<FerrumForCausalLM>,
+    config: ModelConfig,
     tokenizer: ByteLevelBpeTokenizer,
     sampler: Sampler,
     backend: Backend,
@@ -615,13 +618,48 @@ impl InferenceEngine {
             Some(r) => Backend::Gpu(r),
             None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
         };
+        Self::assemble(Some(model), cfg, tokenizer, sampler, backend)
+    }
+
+    /// Builds a GPU engine straight from `source`, reading and encoding one parameter at a
+    /// time, so the host never holds the model in f32: the way to run a model whose f32
+    /// weights would not fit in host memory (a 1B-parameter model takes 4 GB in f32, 0.6 GB
+    /// on the GPU in `q4`).
+    ///
+    /// Fails if no GPU can be used or the model does not fit on it. There is no CPU fallback
+    /// later either: a GPU failure mid-sequence (device lost) panics, as no host copy of the
+    /// weights exists to continue on.
+    pub fn on_gpu_from(
+        source: &dyn WeightSource,
+        tokenizer: ByteLevelBpeTokenizer,
+        mut sampler: Sampler,
+        gpu_weights: GpuWeights,
+    ) -> anyhow::Result<Self> {
+        let cfg = source.config().clone();
+        sampler.reserve(cfg.vocab_size);
+        let ctx = device::gpu().ok_or_else(|| {
+            let reason = device::gpu_unavailable_reason().unwrap_or_else(|| "no GPU".into());
+            anyhow::anyhow!("GPU unavailable: {reason}")
+        })?;
+        let runner = GpuRunner::new(ctx, source, gpu_weights)?;
+        Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::Gpu(Box::new(runner))))
+    }
+
+    fn assemble(
+        model: Option<FerrumForCausalLM>,
+        config: ModelConfig,
+        tokenizer: ByteLevelBpeTokenizer,
+        sampler: Sampler,
+        backend: Backend,
+    ) -> Self {
         let longest_token =
             (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
         Self {
-            logits: vec![0.0; cfg.vocab_size],
-            history: Vec::with_capacity(cfg.max_seq_len),
+            logits: vec![0.0; config.vocab_size],
+            history: Vec::with_capacity(config.max_seq_len),
             longest_token,
             model,
+            config,
             tokenizer,
             sampler,
             backend,
@@ -654,9 +692,14 @@ impl InferenceEngine {
         }
     }
 
-    /// The wrapped model.
-    pub fn model(&self) -> &FerrumForCausalLM {
-        &self.model
+    /// The host model, if the engine has one (not for [`Self::on_gpu_from`]).
+    pub fn model(&self) -> Option<&FerrumForCausalLM> {
+        self.model.as_ref()
+    }
+
+    /// The model's architecture.
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
     }
 
     /// The tokenizer.
@@ -676,7 +719,7 @@ impl InferenceEngine {
 
     /// Context window (KV-cache capacity in positions).
     pub fn max_seq_len(&self) -> usize {
-        self.model.config.max_seq_len
+        self.config.max_seq_len
     }
 
     /// Bytes allocated for the KV-cache: `2 · L · H_kv · d_head · T_max · 4`.
@@ -689,7 +732,7 @@ impl InferenceEngine {
 
     /// Bytes of the KV-cache holding valid positions.
     pub fn kv_used_bytes(&self) -> usize {
-        let c = &self.model.config;
+        let c = &self.config;
         2 * c.n_layers * self.pos * c.kv_dim() * std::mem::size_of::<f32>()
     }
 
@@ -699,7 +742,7 @@ impl InferenceEngine {
     /// to the CPU for good and rebuilds the KV-cache there from the token history, so the
     /// call still returns the right logits.
     fn run(&mut self, tokens: &[u32], start_pos: usize) {
-        let vocab = self.model.config.vocab_size;
+        let vocab = self.config.vocab_size;
         if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= vocab) {
             // The GPU embed kernel does not range-check ids, so reject them on the host.
             panic!("token id {bad} out of range for vocabulary of {vocab}");
@@ -713,12 +756,16 @@ impl InferenceEngine {
         let Self { model, logits, backend, history, .. } = self;
         let gpu_error = match backend {
             Backend::Cpu { cache, scratch } => {
+                let model = model.as_ref().expect("a CPU engine has a host model");
                 Self::run_cpu(model, cache, scratch, logits, tokens, start_pos);
                 None
             }
             Backend::Gpu(runner) => runner.forward(tokens, start_pos, logits).err(),
         };
         if let Some(e) = gpu_error {
+            let Some(model) = model.as_ref() else {
+                panic!("GPU forward pass failed ({e}), and this engine has no host copy of the weights to continue on");
+            };
             eprintln!("ferrum: GPU forward pass failed ({e}); continuing inference on the CPU");
             let cfg = &model.config;
             let mut cache = KvCache::new(cfg);
@@ -1204,6 +1251,33 @@ mod tests {
         let off = head.encode(&transpose(&seen.embed_tokens.to_vec(), vocab, d), d, vocab, &mut words);
         seen.embed_tokens.copy_from_slice(&transpose(&head.decode(&words, off, d, vocab), d, vocab));
         seen
+    }
+
+    #[test]
+    fn gpu_only_engine_matches_the_engine_with_a_host_model() {
+        if !device::gpu_for_test("the GPU-only engine check") {
+            return;
+        }
+        let cfg = ModelConfig { qkv_bias: true, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg.clone(), 95).unwrap();
+        let ids: Vec<u32> = (0..10).map(|i| ((i * 13 + 5) % cfg.vocab_size) as u32).collect();
+        let mut gpu_only =
+            InferenceEngine::on_gpu_from(&model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), GpuWeights::Q8)
+                .unwrap();
+        assert!(gpu_only.model().is_none());
+        assert_eq!(gpu_only.config(), &cfg);
+        let mut hosted = InferenceEngine::on_device_with(
+            model,
+            ByteLevelBpeTokenizer::new(),
+            Sampler::greedy(),
+            Device::Gpu,
+            GpuWeights::Q8,
+        );
+        assert_eq!(gpu_only.device_description(), hosted.device_description());
+        assert_eq!(gpu_only.prefill(&ids[..6]), hosted.prefill(&ids[..6]));
+        for (pos, &t) in ids.iter().enumerate().skip(6) {
+            assert_eq!(gpu_only.decode_step(t, pos), hosted.decode_step(t, pos));
+        }
     }
 
     #[test]
