@@ -335,6 +335,9 @@ impl GpuRunner {
     /// The upload is a snapshot: later changes to the host model are not seen.
     fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM, precision: GpuWeights) -> Result<Self, GpuError> {
         let cfg = model.config.clone();
+        if cfg.qkv_bias {
+            return Err(GpuError::Unavailable("the GPU backend does not support Q/K/V biases yet".into()));
+        }
         if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
             return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)));
         }

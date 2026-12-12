@@ -1,7 +1,8 @@
 //! # ferrum-model
 //!
 //! A Llama-3 / Qwen-style decoder-only transformer built on `ferrum-tensor`:
-//! RMSNorm, rotary position embeddings, grouped-query attention, SwiGLU, untied `lm_head`.
+//! RMSNorm, rotary position embeddings, grouped-query attention (with optional Q/K/V
+//! biases, as in Qwen2), SwiGLU, untied `lm_head`.
 //!
 //! Every module has two forward paths over the same weights:
 //! * a **graph path** (`forward`) that records autograd nodes for training, and
@@ -44,6 +45,13 @@ pub struct ModelConfig {
     /// Rescaling of the RoPE frequencies for long contexts (Llama 3.1+), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_scaling: Option<RopeScaling>,
+    /// Whether the Q, K and V projections add a bias (Qwen2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qkv_bias: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Llama 3's RoPE frequency rescaling (`rope_type: "llama3"` in Hugging Face configs).
@@ -95,6 +103,7 @@ impl ModelConfig {
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
             rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -111,6 +120,7 @@ impl ModelConfig {
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
             rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -127,6 +137,7 @@ impl ModelConfig {
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
             rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -192,7 +203,9 @@ impl ModelConfig {
     /// Exact parameter count implied by the configuration.
     pub fn num_parameters(&self) -> usize {
         let d = self.d_model;
-        let per_layer = d * self.q_dim() + 2 * d * self.kv_dim() + self.q_dim() * d + 3 * d * self.ffn_dim + 2 * d;
+        let biases = if self.qkv_bias { self.q_dim() + 2 * self.kv_dim() } else { 0 };
+        let per_layer =
+            d * self.q_dim() + 2 * d * self.kv_dim() + self.q_dim() * d + 3 * d * self.ffn_dim + 2 * d + biases;
         2 * self.vocab_size * d + self.n_layers * per_layer + d
     }
 
@@ -506,6 +519,9 @@ pub struct GroupedQueryAttention {
     pub wv: Tensor,
     /// `[H_q·d_head, d_model]`
     pub wo: Tensor,
+    /// Q, K and V biases (`[H_q·d_head]`, `[H_kv·d_head]`, `[H_kv·d_head]`) when the
+    /// configuration has `qkv_bias`.
+    pub qkv_bias: Option<[Tensor; 3]>,
     d_model: usize,
     n_q_heads: usize,
     n_kv_heads: usize,
@@ -526,6 +542,11 @@ impl GroupedQueryAttention {
             wk: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
             wv: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
             wo: init.normal(&[cfg.q_dim(), cfg.d_model], resid_std),
+            // Sampled like the weights rather than zero, so that tests of random models
+            // exercise them; loaded models overwrite them.
+            qkv_bias: cfg
+                .qkv_bias
+                .then(|| [cfg.q_dim(), cfg.kv_dim(), cfg.kv_dim()].map(|n| init.normal(&[n], INIT_STD))),
             d_model: cfg.d_model,
             n_q_heads: cfg.n_q_heads,
             n_kv_heads: cfg.n_kv_heads,
@@ -540,9 +561,16 @@ impl GroupedQueryAttention {
         let (b, t) = (shape[0], shape[1]);
         let (hq, hkv, dh) = (self.n_q_heads, self.n_kv_heads, self.d_head);
 
-        let q = rope.apply(&x.matmul(&self.wq).reshape(&[b, t, hq, dh]), 0);
-        let k = rope.apply(&x.matmul(&self.wk).reshape(&[b, t, hkv, dh]), 0);
-        let v = x.matmul(&self.wv).reshape(&[b, t, hkv, dh]);
+        let project = |w: &Tensor, i: usize| {
+            let y = x.matmul(w);
+            match &self.qkv_bias {
+                Some(b) => y.add(&b[i]),
+                None => y,
+            }
+        };
+        let q = rope.apply(&project(&self.wq, 0).reshape(&[b, t, hq, dh]), 0);
+        let k = rope.apply(&project(&self.wk, 1).reshape(&[b, t, hkv, dh]), 0);
+        let v = project(&self.wv, 2).reshape(&[b, t, hkv, dh]);
         causal_attention(&q, &k, &v).matmul(&self.wo)
     }
 }
@@ -758,6 +786,11 @@ impl TransformerBlock {
         out.push((p("self_attn.k_proj.weight"), self.attn.wk.clone()));
         out.push((p("self_attn.v_proj.weight"), self.attn.wv.clone()));
         out.push((p("self_attn.o_proj.weight"), self.attn.wo.clone()));
+        if let Some([bq, bk, bv]) = &self.attn.qkv_bias {
+            out.push((p("self_attn.q_proj.bias"), bq.clone()));
+            out.push((p("self_attn.k_proj.bias"), bk.clone()));
+            out.push((p("self_attn.v_proj.bias"), bv.clone()));
+        }
         out.push((p("post_attention_layernorm.weight"), self.ffn_norm.weight.clone()));
         out.push((p("mlp.gate_proj.weight"), self.ffn.w_gate.clone()));
         out.push((p("mlp.up_proj.weight"), self.ffn.w_up.clone()));
@@ -945,6 +978,14 @@ impl GroupedQueryAttention {
         kernels::gemm(n, d, qd, x, false, &self.wq.data(), false, q, false);
         kernels::gemm(n, d, kvd, x, false, &self.wk.data(), false, k, false);
         kernels::gemm(n, d, kvd, x, false, &self.wv.data(), false, v, false);
+        if let Some(biases) = &self.qkv_bias {
+            for (out, b) in [&mut *q, &mut *k, &mut *v].into_iter().zip(biases) {
+                let b = b.data();
+                for row in out.chunks_mut(b.len()) {
+                    row.iter_mut().zip(b.iter()).for_each(|(o, &bi)| *o += bi);
+                }
+            }
+        }
         rope.apply_rows(q, n, hq, start_pos);
         rope.apply_rows(k, n, hkv, start_pos);
 
@@ -1444,13 +1485,20 @@ mod tests {
 
     #[test]
     fn kernel_path_matches_graph_path_token_by_token() {
-        let cfg = ModelConfig::tiny_test();
+        for qkv_bias in [false, true] {
+            let cfg = ModelConfig { qkv_bias, ..ModelConfig::tiny_test() };
+            kernel_path_matches_graph_path(&cfg);
+        }
+    }
+
+    fn kernel_path_matches_graph_path(cfg: &ModelConfig) {
         let model = FerrumForCausalLM::new(cfg.clone(), 9).unwrap();
+        assert_eq!(model.num_parameters(), cfg.num_parameters());
         let ids = [3u32, 141, 59, 26, 53, 58, 97];
         let full = model.forward(&ids, 1, ids.len()).to_vec();
         let size = cfg.max_seq_len * cfg.kv_dim();
         let mut cache = VecCache { k: vec![vec![0.0; size]; 2], v: vec![vec![0.0; size]; 2], cap: cfg.max_seq_len };
-        let mut scratch = InferenceScratch::new(&cfg, 1);
+        let mut scratch = InferenceScratch::new(cfg, 1);
         let mut logits = vec![0.0; cfg.vocab_size];
         // Prefill 4 tokens at once, then one token at a time.
         model.forward_cached(&ids[..4], 0, &mut cache, &mut scratch, &mut logits);

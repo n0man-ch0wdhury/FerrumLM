@@ -77,6 +77,7 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
         rope_theta: config["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
         norm_eps: config["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
         rope_scaling,
+        qkv_bias: false,
     };
     cfg.validate()?;
     let tied = config["tie_word_embeddings"].as_bool().unwrap_or(false);
