@@ -1,18 +1,19 @@
 //! Storage formats for weight matrices read by the inference kernels.
 //!
 //! A weight matrix is row-major `[k, n]` (`k` inputs, `n` outputs) and is stored in a buffer
-//! of 32-bit words in one of four [`WeightFormat`]s. [`WeightFormat::encode`] appends a
+//! of 32-bit words in one of the [`WeightFormat`]s. [`WeightFormat::encode`] appends a
 //! matrix to such a buffer and returns its offset; every kernel that reads weights has one
 //! variant per format, generated from the same WGSL source with [`loaders`].
 //!
-//! ## Quantized layouts (`Q8`, `Q4`)
+//! ## Quantized layouts (`Q8`, `Q4`, `Q4G16`)
 //!
 //! Rows are padded to `n_pad = ⌈n / 8⌉ · 8` columns and packed `EPW` values per word (4 for
 //! `Q8`, 8 for `Q4`), lowest bits first, so column `c` of row `r` is field `c % EPW` of word
 //! `r · n_pad / EPW + c / EPW`. The `k · n_pad / EPW` data words are followed by the scales:
-//! one f16 per group of [`QUANT_GROUP`] consecutive rows and per column, `[⌈k / G⌉, n_pad]`,
-//! packed two per word. Element `(r, c)` is `scale[r / G, c] · q`, with `q` a signed integer
-//! in `-127..=127` (`Q8`) or `-8..=7` (`Q4`).
+//! one f16 per group of `G` consecutive rows and per column, `[⌈k / G⌉, n_pad]`, packed two
+//! per word. Element `(r, c)` is `scale[r / G, c] · q`, with `q` a signed integer in
+//! `-127..=127` (`Q8`) or `-8..=7` (`Q4`, `Q4G16`). `G` is [`WeightFormat::group`]:
+//! [`QUANT_GROUP`] (32), or 16 for `Q4G16`.
 //!
 //! Groups run along `k`, the dimension the kernels reduce over, so a column's scale changes
 //! only every `G` rows. A matrix's offset is the word index where it starts, and the scales
@@ -21,8 +22,12 @@
 use half::f16;
 use rayon::prelude::*;
 
-/// Rows (inputs) that share one quantization scale per column.
+/// Rows (inputs) that share one quantization scale per column, in every quantized format but
+/// [`WeightFormat::Q4G16`].
 pub const QUANT_GROUP: usize = 32;
+
+/// The largest group of any format (sizes the encoder's scratch arrays).
+const MAX_GROUP: usize = QUANT_GROUP;
 
 /// How a weight matrix is stored on the device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -38,37 +43,51 @@ pub enum WeightFormat {
     /// 4-bit integers with an f16 scale per [`QUANT_GROUP`] rows and column (4.5 bits per
     /// weight).
     Q4,
+    /// 4-bit integers with an f16 scale per 16 rows and column (5 bits per weight): twice
+    /// the scales of `Q4`, for 11% more memory and a smaller error.
+    Q4G16,
 }
 
 impl WeightFormat {
     /// Every format, in [`WeightFormat::index`] order.
-    pub const ALL: [WeightFormat; 4] = [WeightFormat::F32, WeightFormat::F16, WeightFormat::Q8, WeightFormat::Q4];
+    pub const ALL: [WeightFormat; 5] =
+        [WeightFormat::F32, WeightFormat::F16, WeightFormat::Q8, WeightFormat::Q4, WeightFormat::Q4G16];
 
     /// Position in [`WeightFormat::ALL`].
     pub fn index(self) -> usize {
         self as usize
     }
 
-    /// Short lower-case name (`f32`, `f16`, `q8`, `q4`).
+    /// Short lower-case name (`f32`, `f16`, `q8`, `q4`, `q4g16`).
     pub fn name(self) -> &'static str {
         match self {
             WeightFormat::F32 => "f32",
             WeightFormat::F16 => "f16",
             WeightFormat::Q8 => "q8",
             WeightFormat::Q4 => "q4",
+            WeightFormat::Q4G16 => "q4g16",
         }
     }
 
     /// Whether the format stores integers and scales.
     pub fn is_quantized(self) -> bool {
-        matches!(self, WeightFormat::Q8 | WeightFormat::Q4)
+        !matches!(self, WeightFormat::F32 | WeightFormat::F16)
+    }
+
+    /// Rows (inputs) that share one scale per column in a quantized format.
+    pub fn group(self) -> usize {
+        match self {
+            WeightFormat::Q8 | WeightFormat::Q4 => QUANT_GROUP,
+            WeightFormat::Q4G16 => 16,
+            _ => unreachable!("only quantized formats have scale groups"),
+        }
     }
 
     /// Values per word in a quantized format.
     fn per_word(self) -> usize {
         match self {
             WeightFormat::Q8 => 4,
-            WeightFormat::Q4 => 8,
+            WeightFormat::Q4 | WeightFormat::Q4G16 => 8,
             _ => unreachable!("only quantized formats pack integers"),
         }
     }
@@ -78,16 +97,16 @@ impl WeightFormat {
         match self {
             WeightFormat::F32 => k * n,
             WeightFormat::F16 => (k * n).div_ceil(2),
-            WeightFormat::Q8 | WeightFormat::Q4 => {
+            _ => {
                 let n_pad = n.next_multiple_of(8);
-                k * n_pad / self.per_word() + k.div_ceil(QUANT_GROUP) * n_pad / 2
+                k * n_pad / self.per_word() + k.div_ceil(self.group()) * n_pad / 2
             }
         }
     }
 
     /// Appends the row-major `[k, n]` matrix `data` to `out` and returns its offset as the
-    /// kernels expect it: in elements for `F32` and `F16` (halves), in words for `Q8` and
-    /// `Q4`. `F16` matrices start on a word boundary, so their offsets are even.
+    /// kernels expect it: in elements for `F32` and `F16` (halves), in words for the
+    /// quantized formats. `F16` matrices start on a word boundary, so their offsets are even.
     pub fn encode(self, data: &[f32], k: usize, n: usize, out: &mut Vec<u32>) -> usize {
         assert_eq!(data.len(), k * n, "matrix data does not match its shape");
         let start = out.len();
@@ -98,7 +117,7 @@ impl WeightFormat {
                 let hi = pair.get(1).map_or(0, |&v| f16::from_f32(v).to_bits() as u32);
                 lo | (hi << 16)
             })),
-            WeightFormat::Q8 | WeightFormat::Q4 => encode_quantized(self, data, k, n, out),
+            _ => encode_quantized(self, data, k, n, out),
         }
         debug_assert_eq!(out.len() - start, self.words(k, n));
         if self == WeightFormat::F16 {
@@ -116,8 +135,8 @@ impl WeightFormat {
             WeightFormat::F16 => (offset..offset + k * n)
                 .map(|i| f16::from_bits((words[i / 2] >> (16 * (i % 2))) as u16).to_f32())
                 .collect(),
-            WeightFormat::Q8 | WeightFormat::Q4 => {
-                let (epw, bits) = (self.per_word(), 32 / self.per_word());
+            _ => {
+                let (epw, bits, group) = (self.per_word(), 32 / self.per_word(), self.group());
                 let n_pad = n.next_multiple_of(8);
                 let scales = offset + k * n_pad / epw;
                 let mut v = Vec::with_capacity(k * n);
@@ -127,7 +146,7 @@ impl WeightFormat {
                         let shift = (c % epw) * bits;
                         // Sign-extend the field, as WGSL's extractBits does on i32.
                         let q = ((word << (32 - bits - shift)) as i32) >> (32 - bits);
-                        let s = words[scales + (r / QUANT_GROUP) * n_pad / 2 + c / 2] >> (16 * (c % 2));
+                        let s = words[scales + (r / group) * n_pad / 2 + c / 2] >> (16 * (c % 2));
                         v.push(f16::from_bits(s as u16).to_f32() * q as f32);
                     }
                 }
@@ -139,22 +158,22 @@ impl WeightFormat {
 
 /// Quantizes one matrix (see the module docs for the layout).
 fn encode_quantized(format: WeightFormat, data: &[f32], k: usize, n: usize, out: &mut Vec<u32>) {
-    let (epw, bits) = (format.per_word(), 32 / format.per_word());
+    let (epw, bits, group) = (format.per_word(), 32 / format.per_word(), format.group());
     let mask = (1u32 << bits) - 1;
     let n_pad = n.next_multiple_of(8);
     let row_words = n_pad / epw;
-    let groups = k.div_ceil(QUANT_GROUP);
+    let groups = k.div_ceil(group);
     let data_start = out.len();
     out.resize(data_start + k * row_words, 0);
     let mut scales = vec![0u16; groups * n_pad];
     // Groups of rows are independent: each owns its rows' words and its row of scales.
-    let blocks = out[data_start..].par_chunks_mut(QUANT_GROUP * row_words.max(1));
+    let blocks = out[data_start..].par_chunks_mut(group * row_words.max(1));
     blocks.zip(scales.par_chunks_mut(n_pad.max(1))).enumerate().for_each(|(g, (words, scales))| {
-        let rows = g * QUANT_GROUP..((g + 1) * QUANT_GROUP).min(k);
+        let rows = g * group..((g + 1) * group).min(k);
         // Columns are gathered a block at a time, reading the rows contiguously.
         const BLOCK: usize = 64;
-        let mut block = [[0.0f32; QUANT_GROUP]; BLOCK];
-        let mut q = [0i32; QUANT_GROUP];
+        let mut block = [[0.0f32; MAX_GROUP]; BLOCK];
+        let mut q = [0i32; MAX_GROUP];
         for c in 0..n {
             if c % BLOCK == 0 {
                 for (i, r) in rows.clone().enumerate() {
@@ -212,7 +231,7 @@ fn quantize_q4(x: &[f32], q: &mut [i32]) -> f16 {
         }
     };
     let mut best = (f32::INFINITY, f16::ZERO);
-    let mut trial = [0i32; QUANT_GROUP];
+    let mut trial = [0i32; MAX_GROUP];
     for step in -4..=4 {
         // Scales around max / -8 (step 0 is the plain rounding scheme).
         let inv = (-8.0 + 0.25 * step as f32) / max;
@@ -261,15 +280,15 @@ pub(crate) fn loaders(format: WeightFormat, array: &str, index: &str) -> String 
              fn load_w2(base: u32, r: u32, c: u32, n: u32, k: u32) -> vec2<f32> {{\n\
              \x20   let i = {index};\n    return unpack2x16float({array}[i >> 1u]);\n}}\n"
         ),
-        WeightFormat::Q8 | WeightFormat::Q4 => {
-            let (epw, bits) = (format.per_word(), 32 / format.per_word());
+        _ => {
+            let (epw, bits, group) = (format.per_word(), 32 / format.per_word(), format.group());
             format!(
                 "fn q_word(base: u32, r: u32, c: u32, n: u32) -> i32 {{\n\
                  \x20   let n_pad = (n + 7u) & ~7u;\n\
                  \x20   return bitcast<i32>({array}[base + r * (n_pad / {epw}u) + c / {epw}u]);\n}}\n\
                  fn q_scales(base: u32, r: u32, c: u32, n: u32, k: u32) -> vec2<f32> {{\n\
                  \x20   let n_pad = (n + 7u) & ~7u;\n\
-                 \x20   let s = base + k * (n_pad / {epw}u) + (r / {QUANT_GROUP}u) * (n_pad / 2u) + c / 2u;\n\
+                 \x20   let s = base + k * (n_pad / {epw}u) + (r / {group}u) * (n_pad / 2u) + c / 2u;\n\
                  \x20   return unpack2x16float({array}[s]);\n}}\n\
                  fn load_w(base: u32, r: u32, c: u32, n: u32, k: u32) -> f32 {{\n\
                  \x20   let q = extractBits(q_word(base, r, c, n), (c % {epw}u) * {bits}u, {bits}u);\n\
@@ -292,7 +311,9 @@ pub(crate) fn loaders(format: WeightFormat, array: &str, index: &str) -> String 
 /// read is valid at `c0`; otherwise the kernel falls back to `load_w` per column. Quantized
 /// rows are padded to a multiple of 8, so their reads are always valid.
 fn loaders8(format: WeightFormat, array: &str) -> String {
-    let common = format!("struct W8 {{ lo: vec4<f32>, hi: vec4<f32> }}\nconst W_GROUP: u32 = {QUANT_GROUP}u;\n");
+    // Float formats have no groups; any constant works, as their scales are all ones.
+    let group = if format.is_quantized() { format.group() } else { QUANT_GROUP };
+    let common = format!("struct W8 {{ lo: vec4<f32>, hi: vec4<f32> }}\nconst W_GROUP: u32 = {group}u;\n");
     let ones = "fn w8_scale(base: u32, g: u32, c0: u32, n: u32, k: u32) -> W8 { return W8(vec4<f32>(1.0), vec4<f32>(1.0)); }\n";
     let specific = match format {
         WeightFormat::F32 => format!(
@@ -309,7 +330,7 @@ fn loaders8(format: WeightFormat, array: &str) -> String {
              \x20   return W8(vec4<f32>(unpack2x16float({array}[w]), unpack2x16float({array}[w + 1u])),\n\
              \x20             vec4<f32>(unpack2x16float({array}[w + 2u]), unpack2x16float({array}[w + 3u])));\n}}\n{ones}"
         ),
-        WeightFormat::Q8 | WeightFormat::Q4 => {
+        _ => {
             let raw = if format == WeightFormat::Q8 {
                 "    let w0 = vec4<i32>(bitcast<i32>(ARR[i]));\n\
                  \x20   let w1 = vec4<i32>(bitcast<i32>(ARR[i + 1u]));\n\
@@ -385,6 +406,7 @@ mod tests {
                 (WeightFormat::F16, 1e-3),
                 (WeightFormat::Q8, 0.01),
                 (WeightFormat::Q4, 0.15),
+                (WeightFormat::Q4G16, 0.14),
             ] {
                 let mut words = vec![7u32; 3]; // a non-zero prefix: offsets must be honoured
                 let off = format.encode(&data, k, n, &mut words);
@@ -410,6 +432,28 @@ mod tests {
         // All-zero groups stay exactly zero.
         assert_eq!(quantize_q4(&[0.0; 5], &mut q), f16::ZERO);
         assert_eq!(quantize_q8(&[0.0; 5], &mut q), f16::ZERO);
+    }
+
+    /// Relative RMS error of `format` on `data` as a `[k, n]` matrix.
+    fn round_trip_error(format: WeightFormat, data: &[f32], k: usize, n: usize) -> f32 {
+        let mut words = Vec::new();
+        let off = format.encode(data, k, n, &mut words);
+        let diff: Vec<f32> = format.decode(&words, off, k, n).iter().zip(data).map(|(a, b)| a - b).collect();
+        rms(&diff) / rms(data)
+    }
+
+    #[test]
+    fn smaller_groups_cost_memory_and_lower_the_error() {
+        let (k, n) = (256, 64);
+        // Rows of very different magnitudes, as in real weights: a scale shared by fewer rows
+        // fits them better.
+        let data: Vec<f32> =
+            pseudo(k * n, 5).iter().enumerate().map(|(i, v)| v * (1.0 + ((i / n) % 7) as f32 * 0.5)).collect();
+        let (q4, q4g16) =
+            (round_trip_error(WeightFormat::Q4, &data, k, n), round_trip_error(WeightFormat::Q4G16, &data, k, n));
+        assert!(q4g16 < q4 * 0.95, "q4g16 {q4g16} vs q4 {q4}");
+        // 4 + 1 bits per weight against 4 + 0.5.
+        assert_eq!(WeightFormat::Q4G16.words(k, n) * 9, WeightFormat::Q4.words(k, n) * 10);
     }
 
     #[test]

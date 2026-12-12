@@ -123,8 +123,9 @@ little. The CPU-side work bounds the rest: even free matmuls would give at most 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:
 
 ```text
-weights (f32):                 embed | norms of each layer | final norm | RoPE cos | RoPE sin
-projections (f32/f16/q8/q4):   per layer Wq Wk Wv Wo W_gate W_up W_down | lm_head
+weights (f32):                 norms of each layer | final norm | RoPE cos | RoPE sin
+projections (weight format):   embed^T | per layer Wq Wk Wv Wo W_gate W_up W_down | lm_head
+                               (embed^T and lm_head in the head format; one copy when tied)
 k_cache, v_cache:              [L, T_max, H_kv, d_head]
 activations (cap tokens):      x, xn, q, att, proj, gate, up, ids
 logits:                        [V]
@@ -135,7 +136,7 @@ Per forward pass, only token ids go up (`n × 4` bytes) and one logits row comes
 
 | Kernel (`transformer.wgsl`) | Work split |
 | --- | --- |
-| `embed` | one invocation per output element |
+| `embed` (`embed.wgsl`) | one invocation per output element, reading a column of the `[d, V]` table |
 | `rms_norm` | one 256-wide workgroup per row, `wg_sum` reduction |
 | `gemv` (decode, `m = 1`; `gemv.wgsl`) | 4 column threads × 8 columns each, 64 contiguous k-runs per workgroup, shared-memory reduction |
 | SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
@@ -172,30 +173,33 @@ partial per subgroup. Otherwise it is `reduce.wgsl`, an 8-level shared-memory tr
 
 **Weight formats.** `InferenceEngine::on_device_with(.., GpuWeights::X)` (`chat` and
 `bench --gpu-weights x`) chooses how the projection buffer stores its matrices
-(`ferrum_gpu::WeightFormat`, `crates/gpu/src/weights.rs`):
+(`ferrum_gpu::WeightFormat`, `crates/gpu/src/weights.rs`). The output head and the
+embedding table use the same format, except with 4-bit projections, where they stay `q8`:
 
 | Format | Bits per weight | Stored as |
 | --- | --- | --- |
 | `f32` (library default) | 32 | the model's weights: exact parity with the CPU |
 | `f16` (`chat`/`bench` default) | 16 | IEEE halves, two per word |
 | `q8` | 8.5 | signed bytes, four per word, plus an f16 scale per 32 rows and column |
-| `q4` | 4.5 | signed nibbles (−8…7), eight per word, plus an f16 scale per 32 rows and column; the output head stays `q8` |
+| `q4` | 4.5 | signed nibbles (−8…7), eight per word, plus an f16 scale per 32 rows and column |
+| `q4g16` | 5 | as `q4`, with an f16 scale per 16 rows and column |
 
 Quantization groups run along `k`, the dimension the kernels sum over, so a column's
-scale changes only every 32 rows. `q8` uses `max|x| / 127`. `q4` maps the value of
+scale changes only every 32 rows (16 for `q4g16`; the group size is a property of the
+format, `WeightFormat::group`). `q8` uses `max|x| / 127`. `q4` maps the value of
 largest magnitude to −8, then tries nine nearby scales, refits each by least squares and
 keeps the one with the smallest squared error (as llama.cpp's `make_qx_quants` does).
 Encoding runs on the host in parallel, as the model is uploaded, and adds about 0.1 s
-(`q8`) or 1–2 s (`q4`) for SmolLM2-360M. Rows are padded to a multiple of 8 columns, and
+(`q8`) or 1–2 s (`q4`, `q4g16`) for SmolLM2-360M. Rows are padded to a multiple of 8 columns, and
 the scales follow each matrix's integers, so a matrix is addressed by one word offset and
 its shape.
 
-Every kernel that reads weights (`gemv`, the SGEMM, both fused decode kernels) is compiled
+Every kernel that reads weights (`gemv`, the SGEMM, both fused decode kernels, `embed`) is compiled
 once per format, on first use, from the same WGSL: the weight binding becomes
 `array<u32>`, and generated loaders replace a marker. These are `load_w` per element for
 the SGEMM and odd shapes, and `w8_raw`/`w8_scale` for 8 adjacent columns. Unpacking uses
 only core WGSL (`unpack2x16float`, shifts), so no optional device feature is needed. All
-arithmetic stays f32. Embeddings, norms and RoPE tables stay f32 in every format.
+arithmetic stays f32. Norms and RoPE tables stay f32 in every format.
 
 Each decode thread owns 8 columns (one `q4` word, two `q8` words) and walks a contiguous
 run of rows, reloading its scales only when it enters the next group. The first version
@@ -203,11 +207,22 @@ gave each thread one or two columns, so a warp used only a few bytes of every wo
 scale it loaded. Decode was then limited by those loads rather than by memory bandwidth,
 and SmolLM2-360M ran at 103 (`q8`) and 113 (`q4`) tok/s against 129 and 155 now.
 
-The `q4` output head stays 8-bit. It is one large matrix (tied to the embeddings in
-SmolLM2) whose errors land on every logit, and keeping it at 8 bits cut `q4`'s
-perplexity increase by more than half (see the table in §6). A test checks every format
-against a CPU forward pass of the same model with its projections replaced by what the
-GPU decodes, to `1e-4`, on the fused and the unfused path.
+The `q4` and `q4g16` output head stays 8-bit. It is one large matrix whose errors land
+on every logit, and keeping it at 8 bits cut `q4`'s perplexity increase by more than half
+(see the table in §6).
+
+**Embedding table.** The table is stored transposed, `[d, V]`, in the head's format, and
+`embed` gathers token `t`'s embedding as column `t` (`load_w(off, i, t, V, d)` for each
+`i < d`). In that layout each token's embedding is quantized in groups along `d`, its own
+scales, and the table has the output head's shape. A model with tied embeddings
+(SmolLM2, most small pretrained models) has an output head equal to the transposed table:
+the engine detects that (`lm_head == embed^T`, exactly) and encodes the matrix once, so the
+gather and the head read the same words. Column reads are strided, but the gather touches
+only `n · d` values per step, so decode speed did not change measurably.
+
+A test checks every format against a CPU forward pass of the same model with its
+projections, head and embeddings replaced by what the GPU decodes, to `1e-4`, on the fused
+and the unfused path; another checks that a tied model gets one copy and the same logits.
 
 The K and V projections write straight into their cache rows (`c_off = layer·T_max·kvd + pos·kvd`),
 and RoPE then rotates the new K rows in place. No copy kernels are needed.
@@ -236,9 +251,9 @@ counts.
 
 | Test | Checks |
 | --- | --- |
-| `ferrum-gpu` unit tests | SGEMM against an f64 reference: ragged shapes, every transpose, accumulate, batches, shared RHS. GEMV and SGEMM in every weight format against the host decoding of the same words; encode/decode round trips; the `q4` scale search. RMSNorm, RoPE, attention, SwiGLU, add and embed against CPU references. Plan replay with updated parameters. Every generated shader variant parsed and validated with naga, which needs no GPU |
+| `ferrum-gpu` unit tests | SGEMM against an f64 reference: ragged shapes, every transpose, accumulate, batches, shared RHS. GEMV, SGEMM and the embedding gather in every weight format against the host decoding of the same words; encode/decode round trips; the `q4` scale search; `q4g16`'s lower error and 10/9 size. RMSNorm, RoPE, attention, SwiGLU and add against CPU references. Plan replay with updated parameters. Every generated shader variant parsed and validated with naga, which needs no GPU |
 | `ferrum-tensor` | `gemm`/`batched_gemm` agree on both devices. Matmul gradients pass finite differences on both devices |
-| `ferrum-infer` | prefill + decode on the GPU reproduces the CPU graph-path logits within `1e-4` |
+| `ferrum-infer` | prefill + decode on the GPU reproduces the CPU graph-path logits within `1e-4`, in every weight format (on the weights the GPU decodes) and with tied embeddings |
 
 More engine tests cover a mid-sequence GPU failure falling back to the CPU with correct
 logits, decode → longer prefill (which rebuilds the plan) → decode, and `generate_stream`
@@ -292,29 +307,41 @@ f32 loads per thread coalesce less well than adjacent threads reading adjacent c
 Prefill does not change. On real models, where weights dominate, the formats matter more.
 Decode of 200 tokens with `chat --temp 0` on SmolLM2 (see `docs/08`):
 
-| Model | f32 | f16 | q8 | q4 |
-| --- | --- | --- | --- | --- |
-| SmolLM2-135M-Instruct | 110 tok/s | 169 | 207 | 220 |
-| SmolLM2-360M-Instruct | 54 tok/s | 94 | 129 | 155 |
-| 360M projections + head on the GPU | 1380 MiB | 690 | 367 | 217 |
+| Model | f32 | f16 | q8 | q4 | q4g16 |
+| --- | --- | --- | --- | --- | --- |
+| SmolLM2-135M-Instruct | 110 tok/s | 169 | 207 | 220 | 216 |
+| SmolLM2-360M-Instruct | 54 tok/s | 94 | 129 | 155 | 151 |
 
-The embedding table stays f32 (180 MiB for 360M), so with `q4` it is now nearly half of
-the weight memory; quantizing it is the obvious next step. Accuracy, as perplexity on
-4,088 tokens of this repository's docs (decode path, 512-token windows) and how often the
-top token matches `f32`:
+`q4g16` decodes 3–4% slower than `q4` (median of three alternating runs), as it reads
+twice the scales. Rates vary by about ±4% from run to run. Weight memory on the GPU, all
+matrices (the projections, and the tied embedding table and output head stored once):
 
-| Model | f32 | f16 | q8 | q4 |
-| --- | --- | --- | --- | --- |
-| 135M perplexity | 24.11 | 24.11 | 24.17 | 28.99 |
-| 135M top-1 = f32 | – | 100% | 97.4% | 76.1% |
-| 360M perplexity | 17.45 | 17.45 | 17.51 | 19.79 |
-| 360M top-1 = f32 | – | 100% | 98.1% | 82.0% |
+| Model | f32 | f16 | q8 | q4 | q4g16 |
+| --- | --- | --- | --- | --- | --- |
+| 135M | 513 MiB | 256 | 137 | 86 | 92 |
+| 360M | 1380 MiB | 690 | 367 | 217 | 236 |
 
-`q8` is close to lossless. `q4` is not, at this model size: small models are known to be
-the most sensitive to 4-bit weights, and the larger model loses less. With its head also
-at 4 bits, `q4` measured 36.0 (135M) and 21.3 (360M). Groups of 16 instead of 32 rows
-would bring it to 27.7 and 18.7 for 11% more memory. Prefer `q8` unless memory or speed
-matters most.
+Before the table moved into the weight format, every format also held an f32 table
+(108 MiB for 135M, 180 MiB for 360M) beside the head: with `q4`, 360M took 397 MiB (1.8× as
+much) and 135M 194 MiB (2.3×). For an untied model, the table is a second matrix in the
+head's format. Accuracy, as perplexity on 4,088 tokens of this repository's docs (decode
+path, 512-token windows) and how often the top token matches `f32`:
+
+| Model | f32 | f16 | q8 | q4 | q4g16 |
+| --- | --- | --- | --- | --- | --- |
+| 135M perplexity | 24.11 | 24.11 | 24.18 | 28.99 | 27.70 |
+| 135M top-1 = f32 | – | 100% | 97.4% | 76.1% | 79.7% |
+| 360M perplexity | 17.45 | 17.45 | 17.50 | 19.78 | 18.75 |
+| 360M top-1 = f32 | – | 100% | 98.2% | 82.0% | 84.8% |
+
+Quantizing the embedding table to 8 bits moved no perplexity by more than 0.01 (with an
+f32 table, `q8` measured 24.17 and 17.51). `q8` is close to lossless. `q4` is not, at
+this model size: small models are known to be the most sensitive to 4-bit weights, and
+the larger model loses less. With its head also at 4 bits, `q4` measured 36.0 (135M) and
+21.3 (360M). `q4g16` recovers about a quarter (135M) to nearly half (360M) of `q4`'s
+perplexity increase for 7–9% more weight memory and 3–4% of the speed. Prefer `q8`
+unless memory or speed matters most; among the 4-bit formats, `q4g16` unless every
+megabyte counts.
 
 Subgroup reductions change little on this GPU: within run-to-run noise at a 128-token
 prompt, and about +2% for `small` decoding at 256–1016 tokens of context, where attention's

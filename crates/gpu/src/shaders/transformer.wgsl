@@ -153,23 +153,3 @@ fn add_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     ew_a[p.p1 + i] = ew_a[p.p1 + i] + ew_b[p.p2 + i];
 }
-
-// ----------------------------------------------------------------------------------------
-// embed: OUT[out_off + t·d + i] = T[table_off + IDS[t]·d + i]
-// p0 = n·d, p1 = d, p2 = table_off, p3 = out_off
-// ----------------------------------------------------------------------------------------
-
-@group(0) @binding(1) var<storage, read> em_ids: array<u32>;
-@group(0) @binding(2) var<storage, read> em_table: array<f32>;
-@group(0) @binding(3) var<storage, read_write> em_out: array<f32>;
-
-@compute @workgroup_size(256, 1, 1)
-fn embed(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= p.p0) {
-        return;
-    }
-    let t = idx / p.p1;
-    let i = idx % p.p1;
-    em_out[p.p3 + idx] = em_table[p.p2 + em_ids[t] * p.p1 + i];
-}

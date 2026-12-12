@@ -90,10 +90,11 @@ struct BenchArgs {
     /// Seed for weights and the synthetic prompt.
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Format of the projection weights on the GPU: f32 (exact), f16 (half the memory and
-    /// weight traffic), q8 (8-bit, about a quarter) or q4 (4-bit, about an eighth; fastest,
-    /// least accurate). Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4"])]
+    /// Format of the weights on the GPU: f32 (exact), f16 (half the memory and weight
+    /// traffic), q8 (8-bit, about a quarter), q4 (4-bit, about an eighth; fastest, least
+    /// accurate) or q4g16 (4-bit with twice the scales: a little larger, more accurate).
+    /// Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4", "q4g16"])]
     gpu_weights: String,
 }
 
@@ -101,10 +102,11 @@ struct BenchArgs {
 struct ChatArgs {
     #[command(flatten)]
     model: ModelArgs,
-    /// Format of the projection weights on the GPU: f32 (exact), f16 (half the memory and
-    /// weight traffic), q8 (8-bit, about a quarter) or q4 (4-bit, about an eighth; fastest,
-    /// least accurate). Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4"])]
+    /// Format of the weights on the GPU: f32 (exact), f16 (half the memory and weight
+    /// traffic), q8 (8-bit, about a quarter), q4 (4-bit, about an eighth; fastest, least
+    /// accurate) or q4g16 (4-bit with twice the scales: a little larger, more accurate).
+    /// Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4", "q4g16"])]
     gpu_weights: String,
     /// Prompt text.
     #[arg(long)]

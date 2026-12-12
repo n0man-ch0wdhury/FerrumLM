@@ -50,13 +50,16 @@ Three conventions differ from FerrumLM's and are converted once, at load:
   reordering each head's rows of `q_proj` and `k_proj` to `[0, d/2, 1, d/2+1, …]` makes
   them identical. Q and K get the same permutation, which leaves every attention score
   `q·k` unchanged; V and the output projection are untouched.
-* **Tied embeddings.** The output projection is the transposed embedding table. It is
-  stored as a second copy (for SmolLM2-135M, 28M of its 163M loaded parameters), which keeps
-  the forward pass and the GPU kernels unchanged.
+* **Tied embeddings.** The output projection is the transposed embedding table. In host
+  memory it is stored as a second copy (for SmolLM2-135M, 28M of its 163M loaded
+  parameters), which keeps the forward pass unchanged. The GPU engine notices the two are
+  equal and keeps a single copy (`docs/07` §4).
 
 bf16 and f16 are widened to f32; `--gpu-weights f16` (the default for `chat`) then stores
-the projections on the GPU in f16 again. `--gpu-weights q8` or `q4` quantize them to 8 or
-4 bits as they are uploaded (see `docs/07` §4 for the format, speed and accuracy).
+the weight matrices on the GPU in f16 again. `--gpu-weights q8`, `q4` or `q4g16` quantize
+them to 8 or 4 bits as they are uploaded, keeping the embedding table and output head at
+8 bits with 4-bit projections (see `docs/07` §4 for the formats and §6 for speed, memory
+and accuracy).
 
 ## 3. Tokenizer (`ByteLevelBpeTokenizer::from_hf_dir`)
 
@@ -135,9 +138,10 @@ On an RTX 2050 (4 GB) and a 12-thread CPU, `chat --temp 0`, 16-token prompt:
 | SmolLM2-360M-Instruct (32 layers, d 960, 15/5 heads) | GPU, f16 weights | 198 ms | 77 tok/s |
 | | GPU, f32 weights | 291 ms | 55 tok/s |
 
-With 8- and 4-bit weights (`--gpu-weights q8`/`q4`) and a 200-token answer, 360M decodes
-at 129 and 155 tok/s against 94 with f16. 135M decodes at 207 and 220 against 169.
-Perplexity and memory per format are in `docs/07` §6.
+With 8- and 4-bit weights (`--gpu-weights q8`/`q4`/`q4g16`) and a 200-token answer, 360M
+decodes at 129, 155 and 151 tok/s against 94 with f16. 135M decodes at 207, 220 and 216
+against 169. In `q4`, all of 360M's weight matrices take 217 MiB of GPU memory. Perplexity
+and memory per format are in `docs/07` §6.
 
 The 360M decode rates come from short answers (7 tokens), so they include more start-up
 than the 135M ones. Loading the 135M model takes about 1.2 s. `eval` reports perplexity 53 on this repository's README and
