@@ -365,6 +365,10 @@ impl ByteLevelBpeTokenizer {
                 for piece in i.split_added(text) {
                     match piece {
                         hf::Piece::Added(id) => ids.push(id),
+                        hf::Piece::Text(t) if i.nfc && !unicode_normalization::is_nfc(t) => {
+                            let normalized: String = unicode_normalization::UnicodeNormalization::nfc(t).collect();
+                            self.encode_text(&normalized, &mut ids)
+                        }
                         hf::Piece::Text(t) => self.encode_text(t, &mut ids),
                     }
                 }
