@@ -213,8 +213,9 @@ impl Sampler {
 // ---------------------------------------------------------------------------------------------
 
 /// Format of the weight matrices the GPU backend keeps in device memory: the projections,
-/// and the output head and embedding table in [`head_format`] (norms and RoPE tables stay
-/// f32, and arithmetic is f32 throughout):
+/// the output head and the embedding table, except that with 4-bit projections (`Q4`,
+/// `Q4G16`) the head and table stay `Q8` (norms and RoPE tables stay f32, and arithmetic is
+/// f32 throughout):
 ///
 /// * `F32`: exact copies of the model's weights; logits match the CPU to ~1e-5.
 /// * `F16`: half the memory and half the weight traffic per token, which bounds decode speed.
