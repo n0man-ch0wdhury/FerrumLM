@@ -8,7 +8,7 @@
 //!
 //! See `docs/06-inference-kv-cache.md`.
 
-use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig};
+use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource};
 use std::time::Instant;
 
 use ferrum_gpu::{
@@ -283,24 +283,6 @@ impl GpuActivations {
     }
 }
 
-/// The row-major `[rows, cols]` matrix `data`, transposed to `[cols, rows]`.
-fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    assert_eq!(data.len(), rows * cols);
-    let mut out = vec![0.0; data.len()];
-    // In square tiles, so both sides are walked in cache-sized pieces.
-    const TILE: usize = 32;
-    for r0 in (0..rows).step_by(TILE) {
-        for c0 in (0..cols).step_by(TILE) {
-            for r in r0..rows.min(r0 + TILE) {
-                for c in c0..cols.min(c0 + TILE) {
-                    out[c * rows + r] = data[r * cols + c];
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
 /// stay in device memory; only token ids go up and the last position's logits come back.
 struct GpuRunner {
@@ -333,59 +315,67 @@ struct GpuRunner {
 }
 
 impl GpuRunner {
-    /// Packs every weight (and the RoPE tables) into one buffer and allocates the cache.
-    /// The upload is a snapshot: later changes to the host model are not seen.
-    fn new(ctx: &'static GpuContext, model: &FerrumForCausalLM, precision: GpuWeights) -> Result<Self, GpuError> {
-        let cfg = model.config.clone();
+    /// Packs every weight (and the RoPE tables) into one buffer and allocates the cache,
+    /// reading `source` one parameter at a time, so no f32 copy of the model is ever
+    /// held on the host. The upload is a snapshot: later changes to the source are not seen.
+    fn new(ctx: &'static GpuContext, source: &dyn WeightSource, precision: GpuWeights) -> anyhow::Result<Self> {
+        let cfg = source.config().clone();
         if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
-            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)));
+            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)).into());
         }
+        let (vocab, d) = (cfg.vocab_size, cfg.d_model);
         let mut packed: Vec<f32> = Vec::new();
         let mut proj: Vec<u32> = Vec::new();
-        let push = |buf: &mut Vec<f32>, t: &ferrum_tensor::Tensor| {
+        let push = |buf: &mut Vec<f32>, name: &str| -> anyhow::Result<usize> {
             let off = buf.len();
-            buf.extend_from_slice(&t.data());
-            off
+            buf.extend_from_slice(&source.read(name)?);
+            Ok(off)
         };
         // Projections are `[in, out]` matrices, encoded straight into the device format.
-        let push_proj = |buf: &mut Vec<u32>, t: &ferrum_tensor::Tensor| {
-            let shape = t.shape();
-            assert_eq!(shape.len(), 2, "projection weights are matrices");
-            precision.encode(&t.data(), shape[0], shape[1], buf)
+        let push_proj = |buf: &mut Vec<u32>, name: &str, k: usize, n: usize| -> anyhow::Result<usize> {
+            Ok(precision.encode(&source.read(name)?, k, n, buf))
         };
         let head_format = head_format(precision);
         // The embedding table is stored transposed, `[d, V]` like the output head, so each
         // token's embedding is a column whose quantization groups run along d.
-        let (vocab, d) = (cfg.vocab_size, cfg.d_model);
-        let embed_t = transpose(&model.embed_tokens.data(), vocab, d);
-        let embed = head_format.encode(&embed_t, d, vocab, &mut proj);
-        let layers = model
-            .layers
-            .iter()
-            .map(|l| LayerOffsets {
-                attn_norm: push(&mut packed, &l.attn_norm.weight),
-                qkv_bias: l.attn.qkv_bias.as_ref().map(|biases| {
-                    let off = packed.len();
-                    biases.iter().for_each(|b| packed.extend_from_slice(&b.data()));
-                    off
-                }),
-                wq: push_proj(&mut proj, &l.attn.wq),
-                wk: push_proj(&mut proj, &l.attn.wk),
-                wv: push_proj(&mut proj, &l.attn.wv),
-                wo: push_proj(&mut proj, &l.attn.wo),
-                ffn_norm: push(&mut packed, &l.ffn_norm.weight),
-                w_gate: push_proj(&mut proj, &l.ffn.w_gate),
-                w_up: push_proj(&mut proj, &l.ffn.w_up),
-                w_down: push_proj(&mut proj, &l.ffn.w_down),
-            })
-            .collect();
-        let norm = push(&mut packed, &model.norm.weight);
+        let embed = head_format.encode(&source.read_embedding_transposed()?, d, vocab, &mut proj);
+        let (qd, kvd, f) = (cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for l in 0..cfg.n_layers {
+            let p = |n: &str| format!("model.layers.{l}.{n}");
+            let attn_norm = push(&mut packed, &p("input_layernorm.weight"))?;
+            let qkv_bias = if cfg.qkv_bias {
+                let off = packed.len();
+                for b in ["q_proj", "k_proj", "v_proj"] {
+                    push(&mut packed, &p(&format!("self_attn.{b}.bias")))?;
+                }
+                Some(off)
+            } else {
+                None
+            };
+            layers.push(LayerOffsets {
+                attn_norm,
+                qkv_bias,
+                wq: push_proj(&mut proj, &p("self_attn.q_proj.weight"), d, qd)?,
+                wk: push_proj(&mut proj, &p("self_attn.k_proj.weight"), d, kvd)?,
+                wv: push_proj(&mut proj, &p("self_attn.v_proj.weight"), d, kvd)?,
+                wo: push_proj(&mut proj, &p("self_attn.o_proj.weight"), qd, d)?,
+                ffn_norm: push(&mut packed, &p("post_attention_layernorm.weight"))?,
+                w_gate: push_proj(&mut proj, &p("mlp.gate_proj.weight"), d, f)?,
+                w_up: push_proj(&mut proj, &p("mlp.up_proj.weight"), d, f)?,
+                w_down: push_proj(&mut proj, &p("mlp.down_proj.weight"), f, d)?,
+            });
+        }
+        let norm = push(&mut packed, "model.norm.weight")?;
         // A model with tied embeddings (most small pretrained ones) has an output head equal
         // to the transposed table: both then read the one copy already encoded.
-        let tied = *model.lm_head.data() == *embed_t;
-        drop(embed_t);
-        let lm_head = if tied { embed } else { head_format.encode(&model.lm_head.data(), d, vocab, &mut proj) };
-        let (cos_table, sin_table) = model.rope.tables();
+        let lm_head = if source.tied_embeddings()? {
+            embed
+        } else {
+            head_format.encode(&source.read(ferrum_model::LM_HEAD)?, d, vocab, &mut proj)
+        };
+        let rope = ferrum_model::Rope::for_config(&cfg);
+        let (cos_table, sin_table) = rope.tables();
         let cos = packed.len();
         packed.extend_from_slice(cos_table);
         let sin = packed.len();
@@ -612,7 +602,7 @@ impl InferenceEngine {
                     eprintln!("ferrum: GPU requested but unavailable ({reason}); running inference on the CPU");
                     None
                 }
-                Some(ctx) => match GpuRunner::new(ctx, &model, gpu_weights) {
+                Some(ctx) => match GpuRunner::new(ctx, &model as &dyn WeightSource, gpu_weights) {
                     Ok(r) => Some(Box::new(r)),
                     Err(e) => {
                         eprintln!("ferrum: {e}; running inference on the CPU");
@@ -946,6 +936,7 @@ pub fn argmax(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_model::transpose;
     use ferrum_tokenizer::{BOS_ID, EOS_ID};
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;

@@ -850,12 +850,12 @@ impl FerrumForCausalLM {
 
     /// Every parameter with its Llama-style name, in a stable order.
     pub fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        let mut out = vec![("model.embed_tokens.weight".to_string(), self.embed_tokens.clone())];
+        let mut out = vec![(EMBED_TOKENS.to_string(), self.embed_tokens.clone())];
         for (i, layer) in self.layers.iter().enumerate() {
             layer.named_parameters(&format!("model.layers.{i}"), &mut out);
         }
         out.push(("model.norm.weight".to_string(), self.norm.weight.clone()));
-        out.push(("lm_head.weight".to_string(), self.lm_head.clone()));
+        out.push((LM_HEAD.to_string(), self.lm_head.clone()));
         out
     }
 
@@ -875,6 +875,76 @@ impl FerrumForCausalLM {
             p.zero_grad();
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weight sources
+// ---------------------------------------------------------------------------------------------
+
+/// The weights of a model, read one parameter at a time, so that a consumer (the GPU
+/// backend) can convert each and drop it without ever holding the whole model in f32.
+///
+/// Names are those of [`FerrumForCausalLM::named_parameters`], and values are in FerrumLM's
+/// layout (`[in, out]` projections, interleaved RoPE pairs). Implemented by the model itself
+/// and by `ferrum_train::hf::HfCheckpoint`, which reads a checkpoint lazily.
+pub trait WeightSource {
+    /// The architecture.
+    fn config(&self) -> &ModelConfig;
+
+    /// Parameter `name`, row-major.
+    fn read(&self, name: &str) -> Result<Vec<f32>>;
+
+    /// The embedding table transposed to `[d_model, V]`.
+    fn read_embedding_transposed(&self) -> Result<Vec<f32>> {
+        let c = self.config();
+        Ok(transpose(&self.read(EMBED_TOKENS)?, c.vocab_size, c.d_model))
+    }
+
+    /// Whether `lm_head.weight` is exactly the transposed embedding table (tied
+    /// embeddings), so that one copy can serve both.
+    fn tied_embeddings(&self) -> Result<bool>;
+}
+
+/// Name of the embedding table.
+pub const EMBED_TOKENS: &str = "model.embed_tokens.weight";
+/// Name of the output projection.
+pub const LM_HEAD: &str = "lm_head.weight";
+
+impl WeightSource for FerrumForCausalLM {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<f32>> {
+        match self.named_parameters().into_iter().find(|(n, _)| n == name) {
+            Some((_, t)) => Ok(t.to_vec()),
+            None => anyhow::bail!("no parameter {name}"),
+        }
+    }
+
+    fn tied_embeddings(&self) -> Result<bool> {
+        let (d, v) = (self.config.d_model, self.config.vocab_size);
+        let (embed, head) = (self.embed_tokens.data(), self.lm_head.data());
+        Ok((0..d).all(|i| (0..v).all(|t| head[i * v + t].to_bits() == embed[t * d + i].to_bits())))
+    }
+}
+
+/// The row-major `[rows, cols]` matrix `data`, transposed to `[cols, rows]`.
+pub fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(data.len(), rows * cols, "matrix data does not match its shape");
+    let mut out = vec![0.0; data.len()];
+    // In square tiles, so both sides are walked in cache-sized pieces.
+    const TILE: usize = 32;
+    for r0 in (0..rows).step_by(TILE) {
+        for c0 in (0..cols).step_by(TILE) {
+            for r in r0..rows.min(r0 + TILE) {
+                for c in c0..cols.min(c0 + TILE) {
+                    out[c * rows + r] = data[r * cols + c];
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -12,6 +12,7 @@ ferrum-model.workspace = true
 ferrum-tensor.workspace = true
 ferrum-tokenizer.workspace = true
 rand.workspace = true
+anyhow.workspace = true
 
 [dev-dependencies]
 half.workspace = true
