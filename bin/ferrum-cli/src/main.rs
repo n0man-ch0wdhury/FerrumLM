@@ -90,9 +90,10 @@ struct BenchArgs {
     /// Seed for weights and the synthetic prompt.
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
-    /// traffic) or f32 (exact). Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    /// Format of the projection weights on the GPU: f32 (exact), f16 (half the memory and
+    /// weight traffic), q8 (8-bit, about a quarter) or q4 (4-bit, about an eighth; fastest,
+    /// least accurate). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4"])]
     gpu_weights: String,
 }
 
@@ -100,9 +101,10 @@ struct BenchArgs {
 struct ChatArgs {
     #[command(flatten)]
     model: ModelArgs,
-    /// Precision of the projection weights on the GPU: f16 (half the memory and weight
-    /// traffic) or f32 (exact). Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f16", "f32"])]
+    /// Format of the projection weights on the GPU: f32 (exact), f16 (half the memory and
+    /// weight traffic), q8 (8-bit, about a quarter) or q4 (4-bit, about an eighth; fastest,
+    /// least accurate). Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4"])]
     gpu_weights: String,
     /// Prompt text.
     #[arg(long)]
@@ -154,11 +156,7 @@ fn main() -> Result<()> {
 }
 
 fn gpu_weights(name: &str) -> GpuWeights {
-    if name == "f32" {
-        GpuWeights::F32
-    } else {
-        GpuWeights::F16
-    }
+    GpuWeights::ALL.into_iter().find(|f| f.name() == name).expect("clap restricts --gpu-weights to known formats")
 }
 
 fn preset_config(name: &str) -> Result<ModelConfig> {
@@ -481,6 +479,8 @@ fn chat(a: ChatArgs) -> Result<()> {
     let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
     let mut engine =
         InferenceEngine::on_device_with(model, tok, sampler, device::current(), gpu_weights(&a.gpu_weights));
+    // Where the engine actually runs, with the weight format (or the CPU after a fallback).
+    eprintln!("inference: {}", engine.device_description());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     // A raw completion is shown after its prompt; a chat answer on its own.

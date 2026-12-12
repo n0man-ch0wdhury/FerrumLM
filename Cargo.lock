@@ -399,7 +399,9 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "half",
+ "naga",
  "pollster",
+ "rayon",
  "wgpu",
 ]
 

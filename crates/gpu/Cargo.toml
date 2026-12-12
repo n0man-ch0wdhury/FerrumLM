@@ -9,5 +9,9 @@ rust-version.workspace = true
 [dependencies]
 bytemuck.workspace = true
 half.workspace = true
+rayon.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }

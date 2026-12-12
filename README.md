@@ -68,8 +68,9 @@ cargo run --release -p ferrum-cli -- chat \
     --model checkpoints/ --tokenizer tokenizer.json \
     --prompt "Once upon a time" --max-tokens 100 --temp 0.8 --top-k 40 --top-p 0.95
 
-#    chat and bench keep GPU projection weights in f16 by default (--gpu-weights f32 for
-#    exact parity with the CPU).
+#    chat and bench keep GPU projection weights in f16 by default: --gpu-weights f32 for
+#    exact parity with the CPU, q8 for 8-bit weights (nearly lossless, faster) or q4 for
+#    4-bit (smallest and fastest, less accurate). See docs/07 §6.
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
@@ -153,7 +154,7 @@ through host memory. These figures depend on the machine, so run `bench` to meas
 
 ## Testing
 
-`cargo test --workspace` runs 141 unit tests, including:
+`cargo test --workspace` runs 146 unit tests, including:
 
 * finite-difference gradient checks for every autograd op and fused kernel (RMSNorm, RoPE,
   cross-entropy, causal attention), and the fused attention matching the unfused graph,
