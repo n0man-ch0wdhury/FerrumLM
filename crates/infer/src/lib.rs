@@ -311,7 +311,8 @@ struct GpuRunner {
     precision: GpuWeights,
     /// Whether single-token steps use the fused decode kernels (all widths even).
     fused_decode: bool,
-    /// Offset of the `[d_model, V]` (transposed) embedding table in `proj`.
+    /// Offset of the `[d_model, V]` (transposed) embedding table in `proj`; the same as
+    /// `lm_head` when the model's head is tied to its embeddings.
     embed: usize,
     norm: usize,
     lm_head: usize,
@@ -352,10 +353,9 @@ impl GpuRunner {
         let head_format = head_format(precision);
         // The embedding table is stored transposed, `[d, V]` like the output head, so each
         // token's embedding is a column whose quantization groups run along d.
-        let embed = {
-            let (vocab, d) = (cfg.vocab_size, cfg.d_model);
-            head_format.encode(&transpose(&model.embed_tokens.data(), vocab, d), d, vocab, &mut proj)
-        };
+        let (vocab, d) = (cfg.vocab_size, cfg.d_model);
+        let embed_t = transpose(&model.embed_tokens.data(), vocab, d);
+        let embed = head_format.encode(&embed_t, d, vocab, &mut proj);
         let layers = model
             .layers
             .iter()
@@ -372,10 +372,11 @@ impl GpuRunner {
             })
             .collect();
         let norm = push(&mut packed, &model.norm.weight);
-        let lm_head = {
-            let shape = model.lm_head.shape();
-            head_format.encode(&model.lm_head.data(), shape[0], shape[1], &mut proj)
-        };
+        // A model with tied embeddings (most small pretrained ones) has an output head equal
+        // to the transposed table: both then read the one copy already encoded.
+        let tied = *model.lm_head.data() == *embed_t;
+        drop(embed_t);
+        let lm_head = if tied { embed } else { head_format.encode(&model.lm_head.data(), d, vocab, &mut proj) };
         let (cos_table, sin_table) = model.rope.tables();
         let cos = packed.len();
         packed.extend_from_slice(cos_table);
@@ -1198,6 +1199,40 @@ mod tests {
         let off = head.encode(&transpose(&seen.embed_tokens.to_vec(), vocab, d), d, vocab, &mut words);
         seen.embed_tokens.copy_from_slice(&transpose(&head.decode(&words, off, d, vocab), d, vocab));
         seen
+    }
+
+    #[test]
+    fn tied_embeddings_share_one_copy_on_the_gpu() {
+        if !device::gpu_for_test("the tied embeddings check") {
+            return;
+        }
+        let cfg = ModelConfig::tiny_test();
+        let (vocab, d) = (cfg.vocab_size, cfg.d_model);
+        let ids: Vec<u32> = (0..12).map(|i| ((i * 29 + 3) % vocab) as u32).collect();
+        for format in [GpuWeights::F32, GpuWeights::Q8, GpuWeights::Q4] {
+            let untied = FerrumForCausalLM::new(cfg.clone(), 94).unwrap();
+            let tied = FerrumForCausalLM::new(cfg.clone(), 94).unwrap();
+            tied.lm_head.copy_from_slice(&transpose(&tied.embed_tokens.to_vec(), vocab, d));
+            let reference = with_device(Device::Cpu, || {
+                let _g = ferrum_tensor::no_grad();
+                as_gpu_sees(&tied, format).forward(&ids, 1, ids.len()).to_vec()
+            });
+            let engine = |m| {
+                InferenceEngine::on_device_with(m, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Gpu, format)
+            };
+            let (untied, mut tied) = (engine(untied), engine(tied));
+            let (Backend::Gpu(u), Backend::Gpu(t)) = (&untied.backend, &tied.backend) else {
+                panic!("expected GPU engines")
+            };
+            assert_ne!(u.embed, u.lm_head);
+            assert_eq!(t.embed, t.lm_head, "{format:?}");
+            let head_bytes = 4 * head_format(format).words(d, vocab) as u64;
+            assert_eq!(u.proj.bytes() - t.proj.bytes(), head_bytes, "{format:?}");
+            let got = tied.prefill(&ids);
+            let want = &reference[(ids.len() - 1) * vocab..];
+            let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "{format:?}: max |Δ| = {max_err}");
+        }
     }
 
     #[test]
