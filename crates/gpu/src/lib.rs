@@ -660,7 +660,17 @@ impl GpuContext {
     /// Uploads raw 32-bit words, e.g. matrices encoded with [`WeightFormat::encode`].
     pub fn upload_u32(&self, data: &[u32], label: &str) -> Result<GpuBuffer, GpuError> {
         let b = self.zeros(data.len(), label)?;
-        self.write_u32(&b, 0, data);
+        // `write_buffer` stages its whole argument until the next submission completes. For
+        // a model's weights (gigabytes) that doubles their footprint while they load, and can
+        // exhaust device memory, so large uploads go in pieces, each finished before the next.
+        const PIECE_WORDS: usize = 16 << 20; // 64 MiB
+        for (i, piece) in data.chunks(PIECE_WORDS).enumerate() {
+            self.write_u32(&b, i * PIECE_WORDS, piece);
+            if data.len() > PIECE_WORDS {
+                self.queue.submit([]);
+                self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(e.to_string()))?;
+            }
+        }
         Ok(b)
     }
 
