@@ -166,7 +166,7 @@ pub struct GpuContext {
     limits: wgpu::Limits,
     kernels: Pipelines,
     /// Weight-reading kernels per [`WeightFormat`], compiled on first use.
-    weight_kernels: [OnceLock<WeightPipelines>; 4],
+    weight_kernels: [OnceLock<WeightPipelines>; WeightFormat::ALL.len()],
     pool: Mutex<HostPool>,
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
     /// Once set, the device is treated as unusable and every operation returns it.
