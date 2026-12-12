@@ -3,8 +3,8 @@
 **FerrumLM** (`ferrum-lm`) is a decoder-only Large Language Model engine written from
 scratch in Rust. It does not call into PyTorch, candle, ndarray or BLAS. It runs on the **GPU** (Vulkan, Metal
 or DX12 through `wgpu`) whenever one can be used, and on the CPU only when it cannot. It covers the whole lifecycle
-of a small Llama-3 / Qwen-style model, and runs pretrained Llama-family models such as
-SmolLM2 from their Hugging Face files:
+of a small Llama-3 / Qwen-style model, and runs pretrained models such as SmolLM2,
+Qwen2.5 and Llama 3.2 from their Hugging Face files:
 
 | Stage          | Crate               | What it does                                                                 |
 | -------------- | ------------------- | ---------------------------------------------------------------------------- |
@@ -12,8 +12,8 @@ SmolLM2 from their Hugging Face files:
 | GPU            | `ferrum-gpu`        | wgpu device selection, WGSL SGEMM/GEMV, attention and norm kernels          |
 | Math           | `ferrum-tensor`     | Strided `f32` tensors, broadcasting, GPU/CPU matmul, reverse-mode autograd   |
 | Architecture   | `ferrum-model`      | RMSNorm, RoPE, Grouped-Query Attention, SwiGLU, `FerrumForCausalLM`          |
-| Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O, Hugging Face Llama import |
-| Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, temperature/top-k/top-p  |
+| Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O, Hugging Face Llama/Qwen2 import |
+| Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, sampling, chat templates |
 | Interface      | `ferrum-cli`        | `train-tok`, `tokenize`, `pretrain`, `eval`, `chat`, `bench`                 |
 
 ## Run a pretrained model
@@ -26,10 +26,13 @@ done
 cargo run --release -p ferrum-cli -- chat --model $M --prompt "What is the capital of France?"
 ```
 
-`chat` and `eval` take a Hugging Face Llama-family model directory (weights in bf16, f16 or
-f32, and its own `tokenizer.json`) as well as FerrumLM checkpoints. Chat models get a ChatML
-prompt automatically (`--chat-template`, `--system`). Supported models, the conversions
-and how they were verified: [docs/08](docs/08-pretrained-models.md).
+`chat` and `eval` take a Hugging Face Llama or Qwen2 model directory (weights in bf16, f16
+or f32, and its own `tokenizer.json`) as well as FerrumLM checkpoints. On the GPU, `chat`
+streams the weights from disk into the chosen format (`--gpu-weights f16|q8|q4|q4g16`)
+without an f32 copy in memory, so SmolLM2-1.7B runs on a 4 GB GPU in `q8` or `q4`. Chat
+models get their ChatML or Llama 3 prompt automatically (`--chat-template`, `--system`).
+Supported models, the conversions and how they were verified:
+[docs/08](docs/08-pretrained-models.md).
 
 ## Train your own
 
