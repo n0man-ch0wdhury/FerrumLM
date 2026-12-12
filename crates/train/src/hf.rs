@@ -1,16 +1,18 @@
 //! Loading Hugging Face Llama-family checkpoints (`config.json` + `*.safetensors`).
 //!
-//! FerrumLM's architecture is Llama's (RMSNorm, RoPE, GQA, SwiGLU, no biases), so a
-//! `LlamaForCausalLM` checkpoint such as SmolLM2 or TinyLlama maps onto it exactly. Three
-//! conventions differ and are converted on load:
+//! FerrumLM's architecture is Llama's (RMSNorm, RoPE, GQA, SwiGLU), so a `LlamaForCausalLM`
+//! checkpoint such as SmolLM2, TinyLlama or Llama 3.2 maps onto it exactly, and so does a
+//! `Qwen2ForCausalLM` one (Qwen2, Qwen2.5), which adds biases to the Q, K and V
+//! projections. Three conventions differ and are converted on load:
 //!
 //! * **Layout.** `nn.Linear` stores `[out, in]`; FerrumLM computes `x · W` with `W` as
 //!   `[in, out]`. Every projection is transposed.
 //! * **RoPE pairs.** Hugging Face's Llama rotates `(x_i, x_{i + d/2})` ("rotate half");
 //!   FerrumLM rotates `(x_{2i}, x_{2i+1})`, with the same frequency `θ^{−2i/d}` for pair `i`.
 //!   Reordering each head's rows of `q_proj` and `k_proj` from `[0, d/2, 1, d/2 + 1, …]`
-//!   makes the two identical. Q and K get the same permutation, so attention scores (dot
-//!   products of Q and K) are unchanged; V and the output projection are not touched.
+//!   makes the two identical. Q and K get the same permutation (their biases too), so
+//!   attention scores (dot products of Q and K) are unchanged; V and the output projection
+//!   are not touched.
 //! * **Tied embeddings.** With `tie_word_embeddings` (or no `lm_head.weight`), the output
 //!   projection is the transposed embedding table.
 //!
@@ -45,7 +47,13 @@ pub fn is_hf_model_dir(dir: &Path) -> bool {
 /// `max_seq_len` (the model's own `max_position_embeddings` if that is smaller).
 pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, bool)> {
     let model_type = config["model_type"].as_str().unwrap_or("");
-    ensure!(model_type == "llama", "model_type {model_type:?} is not supported (only llama)");
+    // Qwen2 is Llama with Q, K and V biases (always present, not configurable).
+    let qkv_bias = match model_type {
+        "llama" => false,
+        "qwen2" => true,
+        _ => bail!("model_type {model_type:?} is not supported (llama, qwen2)"),
+    };
+    ensure!(!config["use_sliding_window"].as_bool().unwrap_or(false), "sliding-window attention is not supported");
     let usize_of = |key: &str| -> Result<usize> {
         config[key].as_u64().map(|v| v as usize).with_context(|| format!("config.json: missing integer {key}"))
     };
@@ -77,7 +85,7 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
         rope_theta: config["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
         norm_eps: config["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
         rope_scaling,
-        qkv_bias: false,
+        qkv_bias,
     };
     cfg.validate()?;
     let tied = config["tie_word_embeddings"].as_bool().unwrap_or(false);
@@ -217,6 +225,15 @@ pub fn load_hf_model(dir: &Path, max_seq_len: usize) -> Result<FerrumForCausalLM
         );
         loaded.insert(p("self_attn.q_proj.weight"), transpose(&wq, q, d));
         loaded.insert(p("self_attn.k_proj.weight"), transpose(&wk, kv, d));
+        if cfg.qkv_bias {
+            // A bias is a column of the `[out, in]` matrix: permuted like its rows.
+            let bias = |tensors: &mut HashMap<String, Loaded>, n: &str, len: usize| take_vector(tensors, &p(n), len);
+            let bq = rope_rows_to_interleaved(&bias(&mut tensors, "self_attn.q_proj.bias", q)?, cfg.n_q_heads, dh, 1);
+            let bk = rope_rows_to_interleaved(&bias(&mut tensors, "self_attn.k_proj.bias", kv)?, cfg.n_kv_heads, dh, 1);
+            loaded.insert(p("self_attn.q_proj.bias"), bq);
+            loaded.insert(p("self_attn.k_proj.bias"), bk);
+            loaded.insert(p("self_attn.v_proj.bias"), bias(&mut tensors, "self_attn.v_proj.bias", kv)?);
+        }
         loaded.insert(
             p("self_attn.v_proj.weight"),
             transpose(&take_matrix(&mut tensors, &p("self_attn.v_proj.weight"), [kv, d])?, kv, d),
@@ -334,13 +351,20 @@ mod tests {
             let mut vs = Vec::new();
             for (pos, x) in xs.iter().enumerate() {
                 let xn = rms(x, &g(&p("input_layernorm.weight")));
-                let mut q = linear(&wq, &xn, hq * dh, d);
-                let mut k = linear(&wk, &xn, hkv * dh, d);
+                // Qwen2's biases, if the checkpoint has them.
+                let biased = |mut y: Vec<f64>, n: &str| {
+                    if w.contains_key(&p(n)) {
+                        y.iter_mut().zip(g(&p(n))).for_each(|(a, b)| *a += b);
+                    }
+                    y
+                };
+                let mut q = biased(linear(&wq, &xn, hq * dh, d), "self_attn.q_proj.bias");
+                let mut k = biased(linear(&wk, &xn, hkv * dh, d), "self_attn.k_proj.bias");
                 rope(&mut q, pos);
                 rope(&mut k, pos);
                 qs.push(q);
                 ks.push(k);
-                vs.push(linear(&wv, &xn, hkv * dh, d));
+                vs.push(biased(linear(&wv, &xn, hkv * dh, d), "self_attn.v_proj.bias"));
             }
             for t in 0..t_len {
                 let mut att = vec![0.0; hq * dh];
@@ -411,13 +435,25 @@ mod tests {
                 (p("mlp.down_proj.weight"), vec![d, f]),
             ]);
         }
+        if cfg.qkv_bias {
+            for l in 0..cfg.n_layers {
+                let p = |n: &str| format!("model.layers.{l}.self_attn.{n}");
+                shapes.extend([
+                    (p("q_proj.bias"), vec![q]),
+                    (p("k_proj.bias"), vec![kv]),
+                    (p("v_proj.bias"), vec![kv]),
+                ]);
+            }
+        }
         shapes.push(("model.norm.weight".into(), vec![d]));
         let mut init = ferrum_model::Initializer::new(5);
         let mut stored = HashMap::new();
         let mut bytes = Vec::new();
         for (name, shape) in &shapes {
             let n: usize = shape.iter().product();
-            let vals: Vec<f32> = if shape.len() == 1 {
+            let vals: Vec<f32> = if name.ends_with(".bias") {
+                (0..n).map(|_| 0.5 * init.standard_normal()).collect()
+            } else if shape.len() == 1 {
                 (0..n).map(|_| 1.0 + 0.2 * init.standard_normal()).collect()
             } else {
                 (0..n).map(|_| 0.3 * init.standard_normal()).collect()
@@ -468,6 +504,19 @@ mod tests {
     }
 
     #[test]
+    fn qwen2_biases_load_and_match_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, stored) = write_tiny_hf_model_with(dir.path(), serde_json::json!({"model_type": "qwen2"}));
+        assert!(cfg.qkv_bias);
+        let model = load_hf_model(dir.path(), 64).unwrap();
+        let ids: Vec<u32> = vec![3, 17, 5, 39, 0, 22, 8, 8, 31];
+        let ours = model.forward(&ids, 1, ids.len()).to_vec();
+        let reference = reference_logits(&cfg, &stored, &ids);
+        let err = ours.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-4 * reference.iter().map(|x| x.abs()).fold(1.0, f64::max), "max |error| {err}");
+    }
+
+    #[test]
     fn context_is_capped_and_unsupported_configs_are_rejected() {
         let base = serde_json::json!({
             "model_type": "llama", "hidden_size": 32, "intermediate_size": 48,
@@ -477,7 +526,8 @@ mod tests {
         assert_eq!(hf_config(&base, 2048).unwrap().0.max_seq_len, 2048);
         assert_eq!(hf_config(&base, 100_000).unwrap().0.max_seq_len, 8192);
         for (key, value) in [
-            ("model_type", serde_json::json!("qwen2")),
+            ("model_type", serde_json::json!("mistral")),
+            ("use_sliding_window", serde_json::json!(true)),
             ("attention_bias", serde_json::json!(true)),
             ("hidden_act", serde_json::json!("gelu")),
             ("rope_scaling", serde_json::json!({"type": "linear", "factor": 2.0})),
