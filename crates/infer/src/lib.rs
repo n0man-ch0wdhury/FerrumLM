@@ -5,8 +5,11 @@
 //! * [`Sampler`]: temperature → top-k → top-p → multinomial, allocation-free per call.
 //! * [`InferenceEngine`]: prefill / decode split, on the GPU when one can be used
 //!   (device-resident weights and KV-cache) and on the CPU otherwise.
+//! * [`chat`]: chat templates (ChatML, Llama 3) for instruction-tuned models.
 //!
 //! See `docs/06-inference-kv-cache.md`.
+
+pub mod chat;
 
 use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource};
 use std::time::Instant;
