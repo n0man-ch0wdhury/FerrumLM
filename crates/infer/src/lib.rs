@@ -245,6 +245,8 @@ fn head_format(format: GpuWeights) -> GpuWeights {
 /// Element offsets of one layer's weights: norms in the f32 weight buffer, projections in
 /// the projection buffer (in its [`GpuWeights`] format's units).
 struct LayerOffsets {
+    /// Which projection buffer holds this layer's matrices.
+    proj: usize,
     attn_norm: usize,
     /// Concatenated Q, K and V biases (`[q_dim + 2 · kv_dim]`) in the f32 buffer, if any.
     qkv_bias: Option<usize>,
@@ -286,6 +288,40 @@ impl GpuActivations {
     }
 }
 
+/// The projection buffer's words, split into chunks of at most `max_words` (the largest
+/// buffer the device can bind) at group boundaries: a group (one layer's matrices, the
+/// embedding table, the output head) never straddles two chunks.
+struct ProjChunks {
+    done: Vec<Vec<u32>>,
+    current: Vec<u32>,
+    max_words: usize,
+}
+
+impl ProjChunks {
+    fn new(max_words: usize) -> Self {
+        Self { done: Vec::new(), current: Vec::new(), max_words }
+    }
+
+    /// Starts a group of `words` words, in a new chunk if the current one cannot take it,
+    /// and returns the chunk's index. Offsets from encoding into [`Self::current`] are then
+    /// relative to that chunk.
+    fn start_group(&mut self, words: usize) -> usize {
+        if !self.current.is_empty() && self.current.len() + words > self.max_words {
+            self.done.push(std::mem::take(&mut self.current));
+        }
+        self.done.len()
+    }
+
+    fn current(&mut self) -> &mut Vec<u32> {
+        &mut self.current
+    }
+
+    fn finish(mut self) -> Vec<Vec<u32>> {
+        self.done.push(self.current);
+        self.done
+    }
+}
+
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
 /// stay in device memory; only token ids go up and the last position's logits come back.
 struct GpuRunner {
@@ -294,16 +330,18 @@ struct GpuRunner {
     /// Norm weights and RoPE tables (always f32).
     weights: GpuBuffer,
     /// Projection matrices in `precision`; the output head and the transposed embedding
-    /// table in [`head_format`]`(precision)`.
-    proj: GpuBuffer,
+    /// table in [`head_format`]`(precision)`. Split at layer boundaries into buffers no
+    /// larger than the device can bind (2 GiB on many GPUs), so a layer's matrices always
+    /// share a buffer, as the fused decode kernels need.
+    proj: Vec<GpuBuffer>,
     precision: GpuWeights,
     /// Whether single-token steps use the fused decode kernels (all widths even).
     fused_decode: bool,
-    /// Offset of the `[d_model, V]` (transposed) embedding table in `proj`; the same as
-    /// `lm_head` when the model's head is tied to its embeddings.
-    embed: usize,
+    /// Buffer and offset of the `[d_model, V]` (transposed) embedding table in `proj`; the
+    /// same as `lm_head` when the model's head is tied to its embeddings.
+    embed: (usize, usize),
     norm: usize,
-    lm_head: usize,
+    lm_head: (usize, usize),
     cos: usize,
     sin: usize,
     layers: Vec<LayerOffsets>,
@@ -322,13 +360,23 @@ impl GpuRunner {
     /// reading `source` one parameter at a time, so no f32 copy of the model is ever
     /// held on the host. The upload is a snapshot: later changes to the source are not seen.
     fn new(ctx: &'static GpuContext, source: &dyn WeightSource, precision: GpuWeights) -> anyhow::Result<Self> {
+        Self::with_buffer_limit(ctx, source, precision, ctx.max_buffer_bytes() as usize)
+    }
+
+    /// [`Self::new`] with projection buffers of at most `max_bytes` (tests force splits).
+    fn with_buffer_limit(
+        ctx: &'static GpuContext,
+        source: &dyn WeightSource,
+        precision: GpuWeights,
+        max_bytes: usize,
+    ) -> anyhow::Result<Self> {
         let cfg = source.config().clone();
         if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
             return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)).into());
         }
         let (vocab, d) = (cfg.vocab_size, cfg.d_model);
         let mut packed: Vec<f32> = Vec::new();
-        let mut proj: Vec<u32> = Vec::new();
+        let mut proj = ProjChunks::new(max_bytes / 4);
         let push = |buf: &mut Vec<f32>, name: &str| -> anyhow::Result<usize> {
             let off = buf.len();
             buf.extend_from_slice(&source.read(name)?);
@@ -341,7 +389,10 @@ impl GpuRunner {
         let head_format = head_format(precision);
         // The embedding table is stored transposed, `[d, V]` like the output head, so each
         // token's embedding is a column whose quantization groups run along d.
-        let embed = head_format.encode(&source.read_embedding_transposed()?, d, vocab, &mut proj);
+        let embed = {
+            let buf = proj.start_group(head_format.words(d, vocab));
+            (buf, head_format.encode(&source.read_embedding_transposed()?, d, vocab, proj.current()))
+        };
         let (qd, kvd, f) = (cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
@@ -356,17 +407,24 @@ impl GpuRunner {
             } else {
                 None
             };
+            let layer_words = [(d, qd), (d, kvd), (d, kvd), (qd, d), (d, f), (d, f), (f, d)]
+                .iter()
+                .map(|&(k, n)| precision.words(k, n))
+                .sum();
+            let buf = proj.start_group(layer_words);
+            let proj = proj.current();
             layers.push(LayerOffsets {
+                proj: buf,
                 attn_norm,
                 qkv_bias,
-                wq: push_proj(&mut proj, &p("self_attn.q_proj.weight"), d, qd)?,
-                wk: push_proj(&mut proj, &p("self_attn.k_proj.weight"), d, kvd)?,
-                wv: push_proj(&mut proj, &p("self_attn.v_proj.weight"), d, kvd)?,
-                wo: push_proj(&mut proj, &p("self_attn.o_proj.weight"), qd, d)?,
+                wq: push_proj(proj, &p("self_attn.q_proj.weight"), d, qd)?,
+                wk: push_proj(proj, &p("self_attn.k_proj.weight"), d, kvd)?,
+                wv: push_proj(proj, &p("self_attn.v_proj.weight"), d, kvd)?,
+                wo: push_proj(proj, &p("self_attn.o_proj.weight"), qd, d)?,
                 ffn_norm: push(&mut packed, &p("post_attention_layernorm.weight"))?,
-                w_gate: push_proj(&mut proj, &p("mlp.gate_proj.weight"), d, f)?,
-                w_up: push_proj(&mut proj, &p("mlp.up_proj.weight"), d, f)?,
-                w_down: push_proj(&mut proj, &p("mlp.down_proj.weight"), f, d)?,
+                w_gate: push_proj(proj, &p("mlp.gate_proj.weight"), d, f)?,
+                w_up: push_proj(proj, &p("mlp.up_proj.weight"), d, f)?,
+                w_down: push_proj(proj, &p("mlp.down_proj.weight"), f, d)?,
             });
         }
         let norm = push(&mut packed, "model.norm.weight")?;
@@ -375,7 +433,8 @@ impl GpuRunner {
         let lm_head = if source.tied_embeddings()? {
             embed
         } else {
-            head_format.encode(&source.read(ferrum_model::LM_HEAD)?, d, vocab, &mut proj)
+            let buf = proj.start_group(head_format.words(d, vocab));
+            (buf, head_format.encode(&source.read(ferrum_model::LM_HEAD)?, d, vocab, proj.current()))
         };
         let rope = ferrum_model::Rope::for_config(&cfg);
         let (cos_table, sin_table) = rope.tables();
@@ -385,7 +444,12 @@ impl GpuRunner {
         packed.extend_from_slice(sin_table);
 
         let cache_len = cfg.n_layers * cfg.max_seq_len * cfg.kv_dim();
-        let proj = ctx.upload_u32(&proj, &format!("projections_{}", precision.name()))?;
+        let proj = proj
+            .finish()
+            .iter()
+            .enumerate()
+            .map(|(i, words)| ctx.upload_u32(words, &format!("projections_{}_{i}", precision.name())))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             weights: ctx.upload(&packed, "weights")?,
             proj,
@@ -432,16 +496,19 @@ impl GpuRunner {
         // They need even widths and offsets, which every preset has; see `GpuRunner::new`.
         let fused = n == 1 && self.fused_decode;
         // `out (+)= x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
-        let matmul = |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w_off: usize, out: (&GpuBuffer, usize), acc| {
-            let dims = MatmulDims::single(n, k, m, false, false, acc);
-            sink.matmul_weights(&dims, (x, 0), (&self.proj, w_off), out, format)
-        };
-        let project = |sink: &mut S, k, m, x, w_off, out| matmul(sink, k, m, x, w_off, out, false);
+        let matmul =
+            |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), acc| {
+                let dims = MatmulDims::single(n, k, m, false, false, acc);
+                sink.matmul_weights(&dims, (x, 0), w, out, format)
+            };
+        let project = |sink: &mut S, k, m, x, w, out| matmul(sink, k, m, x, w, out, false);
         // Output projections add straight into the residual stream `x`.
-        let residual = |sink: &mut S, k, m, x, w_off| matmul(sink, k, m, x, w_off, (&a.x, 0), true);
+        let residual = |sink: &mut S, k, m, x, w| matmul(sink, k, m, x, w, (&a.x, 0), true);
 
-        sink.embed(&a.ids, (&self.proj, self.embed), &a.x, n, d, c.vocab_size, head_format(format))?;
+        let (eb, eo) = self.embed;
+        sink.embed(&a.ids, (&self.proj[eb], eo), &a.x, n, d, c.vocab_size, head_format(format))?;
         for (l, o) in self.layers.iter().enumerate() {
+            let pb = &self.proj[o.proj];
             let cache_off = l * t_max * kvd;
             let row_off = cache_off + start_pos * kvd;
             if fused {
@@ -462,12 +529,12 @@ impl GpuRunner {
                     pos: start_pos,
                     bias_off: o.qkv_bias,
                 };
-                sink.norm_qkv_rope(&a.x, w, &self.proj, format, &a.q, &self.k_cache, &self.v_cache, &shape)?;
+                sink.norm_qkv_rope(&a.x, w, pb, format, &a.q, &self.k_cache, &self.v_cache, &shape)?;
             } else {
                 sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
-                project(sink, d, qd, &a.xn, o.wq, (&a.q, 0))?;
-                project(sink, d, kvd, &a.xn, o.wk, (&self.k_cache, row_off))?;
-                project(sink, d, kvd, &a.xn, o.wv, (&self.v_cache, row_off))?;
+                project(sink, d, qd, &a.xn, (pb, o.wq), (&a.q, 0))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wk), (&self.k_cache, row_off))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wv), (&self.v_cache, row_off))?;
                 if let Some(b) = o.qkv_bias {
                     sink.add_bias((&a.q, 0), (w, b), n, qd)?;
                     sink.add_bias((&self.k_cache, row_off), (w, b + qd), n, kvd)?;
@@ -487,23 +554,23 @@ impl GpuRunner {
                 hkv,
                 dh,
             )?;
-            residual(sink, qd, d, &a.att, o.wo)?;
+            residual(sink, qd, d, &a.att, (pb, o.wo))?;
             if fused {
                 let shape = NormSwiglu { d, ffn: f, norm_off: o.ffn_norm, w_gate_off: o.w_gate, w_up_off: o.w_up, eps };
-                sink.norm_swiglu(&a.x, w, &self.proj, format, &a.gate, &shape)?;
+                sink.norm_swiglu(&a.x, w, pb, format, &a.gate, &shape)?;
             } else {
                 sink.rms_norm((&a.x, 0), (w, o.ffn_norm), (&a.xn, 0), n, d, eps)?;
-                project(sink, d, f, &a.xn, o.w_gate, (&a.gate, 0))?;
-                project(sink, d, f, &a.xn, o.w_up, (&a.up, 0))?;
+                project(sink, d, f, &a.xn, (pb, o.w_gate), (&a.gate, 0))?;
+                project(sink, d, f, &a.xn, (pb, o.w_up), (&a.up, 0))?;
                 sink.silu_mul(&a.gate, &a.up, n * f)?;
             }
-            residual(sink, f, d, &a.gate, o.w_down)?;
+            residual(sink, f, d, &a.gate, (pb, o.w_down))?;
         }
         sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
         sink.matmul_weights(
             &mm(1, d, c.vocab_size),
             (&a.xn, 0),
-            (&self.proj, self.lm_head),
+            (&self.proj[self.lm_head.0], self.lm_head.1),
             (&self.logits, 0),
             head_format(format),
         )
@@ -1284,6 +1351,34 @@ mod tests {
     }
 
     #[test]
+    fn weights_split_across_buffers_give_the_same_logits() {
+        if !device::gpu_for_test("the split projection buffers check") {
+            return;
+        }
+        let Some(ctx) = device::gpu() else { return };
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 96).unwrap();
+        let ids: Vec<u32> = (0..9).map(|i| ((i * 17 + 1) % cfg.vocab_size) as u32).collect();
+        for format in [GpuWeights::F16, GpuWeights::Q4] {
+            let mut logits = Vec::new();
+            // One buffer for everything, then one per group (embeddings, each layer, head).
+            for max_bytes in [ctx.max_buffer_bytes() as usize, 1] {
+                let mut r = GpuRunner::with_buffer_limit(ctx, &model, format, max_bytes).unwrap();
+                assert_eq!(r.proj.len(), if max_bytes == 1 { cfg.n_layers + 2 } else { 1 });
+                let mut out = vec![0.0; cfg.vocab_size];
+                r.forward(&ids[..5], 0, &mut out).unwrap();
+                let mut rows = vec![out.clone()];
+                for (pos, &t) in ids.iter().enumerate().skip(5) {
+                    r.forward(&[t], pos, &mut out).unwrap();
+                    rows.push(out.clone());
+                }
+                logits.push(rows);
+            }
+            assert_eq!(logits[0], logits[1], "{format:?}");
+        }
+    }
+
+    #[test]
     fn tied_embeddings_share_one_copy_on_the_gpu() {
         if !device::gpu_for_test("the tied embeddings check") {
             return;
@@ -1309,7 +1404,8 @@ mod tests {
             assert_ne!(u.embed, u.lm_head);
             assert_eq!(t.embed, t.lm_head, "{format:?}");
             let head_bytes = 4 * head_format(format).words(d, vocab) as u64;
-            assert_eq!(u.proj.bytes() - t.proj.bytes(), head_bytes, "{format:?}");
+            let bytes = |r: &GpuRunner| r.proj.iter().map(GpuBuffer::bytes).sum::<u64>();
+            assert_eq!(bytes(u) - bytes(t), head_bytes, "{format:?}");
             let got = tied.prefill(&ids);
             let want = &reference[(ids.len() - 1) * vocab..];
             let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
