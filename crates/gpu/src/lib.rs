@@ -141,7 +141,6 @@ struct Pipelines {
     attention: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
-    embed: wgpu::ComputePipeline,
 }
 
 /// The kernels that read weight matrices, compiled for one [`WeightFormat`].
@@ -153,6 +152,8 @@ struct WeightPipelines {
     /// Fused decode kernels (`decode.wgsl`).
     norm_qkv_rope: wgpu::ComputePipeline,
     norm_swiglu: wgpu::ComputePipeline,
+    /// Embedding gather from a `[d, V]` matrix (`embed.wgsl`).
+    embed: wgpu::ComputePipeline,
 }
 
 /// Longest context the attention kernel supports (its score row lives in workgroup memory).
@@ -252,7 +253,7 @@ fn reduce_prelude(subgroups: bool) -> &'static str {
 
 /// WGSL sources (label, code) of the weight-reading modules for `format`: the tiled matmul,
 /// the GEMV and the fused decode kernels.
-fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 3] {
+fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 4] {
     let name = format.name();
     // The tiled matmul also serves training with transposed and batched operands, so its
     // f32/f16 loads go through the strides.
@@ -261,7 +262,13 @@ fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, Str
     let gemv = weights::specialize(include_str!("shaders/gemv.wgsl"), format, "wp", "base + r * n + c");
     let decode_src = format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/decode.wgsl"));
     let decode = weights::specialize(&decode_src, format, "wp", "base + r * n + c");
-    [(format!("matmul_{name}"), matmul), (format!("gemv_{name}"), gemv), (format!("decode_{name}"), decode)]
+    let embed = weights::specialize(include_str!("shaders/embed.wgsl"), format, "wp", "base + r * n + c");
+    [
+        (format!("matmul_{name}"), matmul),
+        (format!("gemv_{name}"), gemv),
+        (format!("decode_{name}"), decode),
+        (format!("embed_{name}"), embed),
+    ]
 }
 
 fn compute_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> wgpu::ComputePipeline {
@@ -325,7 +332,6 @@ impl GpuContext {
             attention: pipeline("attention"),
             silu_mul: pipeline("silu_mul"),
             add_assign: pipeline("add_assign"),
-            embed: pipeline("embed"),
         };
         Ok(Self {
             device,
@@ -369,13 +375,14 @@ impl GpuContext {
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 })
             };
-            let [matmul, gemv, decode] =
+            let [matmul, gemv, decode, embed] =
                 weight_shader_sources(format, self.subgroups).map(|(label, source)| module(&label, source));
             WeightPipelines {
                 matmul: compute_pipeline(&self.device, &matmul, "main"),
                 gemv: compute_pipeline(&self.device, &gemv, "gemv"),
                 norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
                 norm_swiglu: compute_pipeline(&self.device, &decode, "norm_swiglu"),
+                embed: compute_pipeline(&self.device, &embed, "embed"),
             }
         })
     }
@@ -751,8 +758,8 @@ pub enum Kernel {
     SiluMul,
     /// Residual add `a += b`.
     AddAssign,
-    /// Embedding gather.
-    Embed,
+    /// Embedding gather from a `[d, V]` matrix in the given format.
+    Embed(WeightFormat),
     /// Fused decode: RMSNorm, Q/K/V projections, RoPE, K/V into the cache.
     NormQkvRope(WeightFormat),
     /// Fused decode: RMSNorm, gate and up projections, SwiGLU.
@@ -784,7 +791,7 @@ impl GpuContext {
             Kernel::Attention => &k.attention,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
-            Kernel::Embed => &k.embed,
+            Kernel::Embed(f) => &self.weight_pipelines(f).embed,
         }
     }
 
@@ -1025,8 +1032,11 @@ pub trait Kernels: KernelSink {
         Ok(())
     }
 
-    /// Gathers rows `ids[0..n]` of the `[V, d]` table at `table_off` into `out`.
+    /// Writes the embeddings of `ids[0..n]` to `out` (`[n, d]`): columns `ids[t]` of the
+    /// `[d, vocab]` matrix at `table.1` (encoded with [`WeightFormat::encode`], offset in its
+    /// units), i.e. the transposed embedding table, as the output head stores it.
     /// Ids are not range-checked on the device; callers must validate them first.
+    #[allow(clippy::too_many_arguments)]
     fn embed(
         &mut self,
         ids: &GpuBuffer,
@@ -1034,10 +1044,13 @@ pub trait Kernels: KernelSink {
         out: &GpuBuffer,
         n: usize,
         d: usize,
+        vocab: usize,
+        format: WeightFormat,
     ) -> Result<(), GpuError> {
-        let params = params8([(n * d) as u32, d as u32, table.1 as u32, 0, 0, 0, 0, 0]);
-        let groups = checked_groups(self.context(), Kernel::Embed, (groups_256(n * d), 1, 1))?;
-        self.emit(Kernel::Embed, params, &[ids, table.0, out], groups);
+        let kernel = Kernel::Embed(format);
+        let params = params8([(n * d) as u32, d as u32, table.1 as u32, vocab as u32, 0, 0, 0, 0]);
+        let groups = checked_groups(self.context(), kernel, (groups_256(n * d), 1, 1))?;
+        self.emit(kernel, params, &[ids, table.0, out], groups);
         Ok(())
     }
 }
@@ -1612,7 +1625,7 @@ mod tests {
         let mut batch = ctx.batch();
         assert!(matches!(batch.silu_mul(&a, &b, too_long), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.add_assign(&a, &b, too_long), Err(GpuError::TooLarge(_))));
-        assert!(matches!(batch.embed(&a, (&b, 0), &a, max + 1, 256), Err(GpuError::TooLarge(_))));
+        assert!(matches!(batch.embed(&a, (&b, 0), &a, max + 1, 256, 1, WeightFormat::F32), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.rms_norm((&a, 0), (&b, 0), (&a, 0), max + 1, 4, 1e-5), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.rope((&a, 0), &b, 0, 0, max + 1, 1, 512, 0), Err(GpuError::TooLarge(_))));
         let gemv = MatmulDims::single(1, 1, (max + 1) * GEMV_COLS, false, false, false);
@@ -1725,16 +1738,24 @@ mod tests {
         let added: Vec<f32> = u.iter().zip(&sm).map(|(a, b)| a + b).collect();
         assert_close(&read_all(ctx, &ub), &added, 1e-5, "add_assign");
 
-        let table = pseudo(2 + 10 * 6, 25);
-        let tbl = ctx.upload(&table, "table").unwrap();
-        let ids = ctx.zeros(3, "ids").unwrap();
-        ctx.write_u32(&ids, 0, &[7, 0, 7]);
-        let eb = ctx.zeros(18, "e").unwrap();
-        let mut batch = ctx.batch();
-        batch.embed(&ids, (&tbl, 2), &eb, 3, 6).unwrap();
-        batch.submit();
-        let want: Vec<f32> = [7usize, 0, 7].iter().flat_map(|&id| table[2 + id * 6..2 + id * 6 + 6].to_vec()).collect();
-        assert_eq!(read_all(ctx, &eb), want);
+        // Embeddings: columns of a [d, V] matrix, in every format, at a non-zero offset.
+        let (d, vocab, ids) = (40, 13, [7u32, 0, 12, 7]);
+        let table = pseudo(d * vocab, 25);
+        let idb = ctx.zeros(ids.len(), "ids").unwrap();
+        ctx.write_u32(&idb, 0, &ids);
+        let eb = ctx.zeros(ids.len() * d, "e").unwrap();
+        for format in WeightFormat::ALL {
+            let mut words = vec![0u32; 3];
+            let off = format.encode(&table, d, vocab, &mut words);
+            let seen = format.decode(&words, off, d, vocab);
+            let tbl = ctx.upload_u32(&words, "table").unwrap();
+            let mut batch = ctx.batch();
+            batch.embed(&idb, (&tbl, off), &eb, ids.len(), d, vocab, format).unwrap();
+            batch.submit();
+            let want: Vec<f32> =
+                ids.iter().flat_map(|&id| (0..d).map(move |i| i * vocab + id as usize)).map(|j| seen[j]).collect();
+            assert_eq!(read_all(ctx, &eb), want, "embed {format:?}");
+        }
     }
 
     #[test]

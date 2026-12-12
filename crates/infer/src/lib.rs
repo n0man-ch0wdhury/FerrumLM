@@ -212,8 +212,9 @@ impl Sampler {
 // GPU backend
 // ---------------------------------------------------------------------------------------------
 
-/// Format of the projection and output-head weights the GPU backend keeps in device memory
-/// (embeddings, norms and RoPE tables stay f32, and arithmetic is f32 throughout):
+/// Format of the weight matrices the GPU backend keeps in device memory: the projections,
+/// and the output head and embedding table in [`head_format`] (norms and RoPE tables stay
+/// f32, and arithmetic is f32 throughout):
 ///
 /// * `F32`: exact copies of the model's weights; logits match the CPU to ~1e-5.
 /// * `F16`: half the memory and half the weight traffic per token, which bounds decode speed.
@@ -226,8 +227,8 @@ impl Sampler {
 /// See `docs/07-gpu-backend.md` for measurements.
 pub use ferrum_gpu::WeightFormat as GpuWeights;
 
-/// Format of the output head for projections in `format`. With 4-bit projections (`Q4`,
-/// `Q4G16`) the head stays 8-bit: it is one large matrix whose errors land directly on every logit, and
+/// Format of the output head and the embedding table for projections in `format`. With
+/// 4-bit projections (`Q4`, `Q4G16`) they stay 8-bit: it is one large matrix whose errors land directly on every logit, and
 /// keeping it at 8 bits recovers much of the accuracy 4 bits lose (see `docs/07`).
 fn head_format(format: GpuWeights) -> GpuWeights {
     if matches!(format, GpuWeights::Q4 | GpuWeights::Q4G16) {
@@ -279,18 +280,38 @@ impl GpuActivations {
     }
 }
 
+/// The row-major `[rows, cols]` matrix `data`, transposed to `[cols, rows]`.
+fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(data.len(), rows * cols);
+    let mut out = vec![0.0; data.len()];
+    // In square tiles, so both sides are walked in cache-sized pieces.
+    const TILE: usize = 32;
+    for r0 in (0..rows).step_by(TILE) {
+        for c0 in (0..cols).step_by(TILE) {
+            for r in r0..rows.min(r0 + TILE) {
+                for c in c0..cols.min(c0 + TILE) {
+                    out[c * rows + r] = data[r * cols + c];
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
 /// stay in device memory; only token ids go up and the last position's logits come back.
 struct GpuRunner {
     ctx: &'static GpuContext,
     cfg: ModelConfig,
-    /// Embedding table, norm weights and RoPE tables (always f32).
+    /// Norm weights and RoPE tables (always f32).
     weights: GpuBuffer,
-    /// Projection matrices and the output head, in `precision`.
+    /// Projection matrices in `precision`; the output head and the transposed embedding
+    /// table in [`head_format`]`(precision)`.
     proj: GpuBuffer,
     precision: GpuWeights,
     /// Whether single-token steps use the fused decode kernels (all widths even).
     fused_decode: bool,
+    /// Offset of the `[d_model, V]` (transposed) embedding table in `proj`.
     embed: usize,
     norm: usize,
     lm_head: usize,
@@ -328,7 +349,13 @@ impl GpuRunner {
             assert_eq!(shape.len(), 2, "projection weights are matrices");
             precision.encode(&t.data(), shape[0], shape[1], buf)
         };
-        let embed = push(&mut packed, &model.embed_tokens);
+        let head_format = head_format(precision);
+        // The embedding table is stored transposed, `[d, V]` like the output head, so each
+        // token's embedding is a column whose quantization groups run along d.
+        let embed = {
+            let (vocab, d) = (cfg.vocab_size, cfg.d_model);
+            head_format.encode(&transpose(&model.embed_tokens.data(), vocab, d), d, vocab, &mut proj)
+        };
         let layers = model
             .layers
             .iter()
@@ -345,7 +372,6 @@ impl GpuRunner {
             })
             .collect();
         let norm = push(&mut packed, &model.norm.weight);
-        let head_format = head_format(precision);
         let lm_head = {
             let shape = model.lm_head.shape();
             head_format.encode(&model.lm_head.data(), shape[0], shape[1], &mut proj)
@@ -412,7 +438,7 @@ impl GpuRunner {
         // Output projections add straight into the residual stream `x`.
         let residual = |sink: &mut S, k, m, x, w_off| matmul(sink, k, m, x, w_off, (&a.x, 0), true);
 
-        sink.embed(&a.ids, (w, self.embed), &a.x, n, d)?;
+        sink.embed(&a.ids, (&self.proj, self.embed), &a.x, n, d, c.vocab_size, head_format(format))?;
         for (l, o) in self.layers.iter().enumerate() {
             let cache_off = l * t_max * kvd;
             let row_off = cache_off + start_pos * kvd;
@@ -1145,9 +1171,9 @@ mod tests {
         assert_eq!(engine.device(), Device::Gpu, "no fallback should have happened");
     }
 
-    /// `model` with its projection and output-head weights replaced by what the GPU sees
-    /// in `format` (the head in [`head_format`]); embeddings and norms are unchanged, as on
-    /// the GPU.
+    /// `model` with its projection, output-head and embedding weights replaced by what the
+    /// GPU sees in `format` (the head and embeddings in [`head_format`], the embeddings
+    /// transposed); norms are unchanged, as on the GPU.
     fn as_gpu_sees(model: &FerrumForCausalLM, format: GpuWeights) -> FerrumForCausalLM {
         // A deep copy: `clone` shares the tensors' storage.
         let seen = FerrumForCausalLM::zeros(model.config.clone()).unwrap();
@@ -1166,6 +1192,11 @@ mod tests {
             }
         }
         round(&seen.lm_head, head_format(format));
+        let (vocab, d) = (seen.config.vocab_size, seen.config.d_model);
+        let head = head_format(format);
+        let mut words = Vec::new();
+        let off = head.encode(&transpose(&seen.embed_tokens.to_vec(), vocab, d), d, vocab, &mut words);
+        seen.embed_tokens.copy_from_slice(&transpose(&head.decode(&words, off, d, vocab), d, vocab));
         seen
     }
 
@@ -1181,6 +1212,7 @@ mod tests {
             let seen = as_gpu_sees(&model, format);
             if format != GpuWeights::F32 {
                 assert_ne!(seen.lm_head.to_vec(), model.lm_head.to_vec(), "{format:?} should round");
+                assert_ne!(seen.embed_tokens.to_vec(), model.embed_tokens.to_vec(), "{format:?} embeddings");
             }
             let reference = with_device(Device::Cpu, || {
                 let _g = ferrum_tensor::no_grad();
