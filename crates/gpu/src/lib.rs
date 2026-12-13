@@ -141,6 +141,7 @@ struct Pipelines {
     attention: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
+    add_bias: wgpu::ComputePipeline,
 }
 
 /// The kernels that read weight matrices, compiled for one [`WeightFormat`].
@@ -332,6 +333,7 @@ impl GpuContext {
             attention: pipeline("attention"),
             silu_mul: pipeline("silu_mul"),
             add_assign: pipeline("add_assign"),
+            add_bias: pipeline("add_bias"),
         };
         Ok(Self {
             device,
@@ -658,7 +660,17 @@ impl GpuContext {
     /// Uploads raw 32-bit words, e.g. matrices encoded with [`WeightFormat::encode`].
     pub fn upload_u32(&self, data: &[u32], label: &str) -> Result<GpuBuffer, GpuError> {
         let b = self.zeros(data.len(), label)?;
-        self.write_u32(&b, 0, data);
+        // `write_buffer` stages its whole argument until the next submission completes. For
+        // a model's weights (gigabytes) that doubles their footprint while they load, and can
+        // exhaust device memory, so large uploads go in pieces, each finished before the next.
+        const PIECE_WORDS: usize = 16 << 20; // 64 MiB
+        for (i, piece) in data.chunks(PIECE_WORDS).enumerate() {
+            self.write_u32(&b, i * PIECE_WORDS, piece);
+            if data.len() > PIECE_WORDS {
+                self.queue.submit([]);
+                self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| GpuError::Device(e.to_string()))?;
+            }
+        }
         Ok(b)
     }
 
@@ -758,6 +770,8 @@ pub enum Kernel {
     SiluMul,
     /// Residual add `a += b`.
     AddAssign,
+    /// Bias add on every row, `a[r, j] += b[j]`.
+    AddBias,
     /// Embedding gather from a `[d, V]` matrix in the given format.
     Embed(WeightFormat),
     /// Fused decode: RMSNorm, Q/K/V projections, RoPE, K/V into the cache.
@@ -791,6 +805,7 @@ impl GpuContext {
             Kernel::Attention => &k.attention,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
+            Kernel::AddBias => &k.add_bias,
             Kernel::Embed(f) => &self.weight_pipelines(f).embed,
         }
     }
@@ -873,6 +888,9 @@ pub struct NormQkvRope {
     pub cos_off: usize,
     pub sin_off: usize,
     pub pos: usize,
+    /// Offset of the concatenated Q, K and V biases (`[q_dim + 2 · kv_dim]`) in the f32
+    /// weight buffer, if the model has them.
+    pub bias_off: Option<usize>,
 }
 
 /// Shapes and offsets for [`DecodeKernels::norm_swiglu`] (offsets as in [`NormQkvRope`]).
@@ -1025,6 +1043,21 @@ pub trait Kernels: KernelSink {
         Ok(())
     }
 
+    /// `a[a_off + r · width + j] += b[b_off + j]` for `rows` rows of `width`.
+    fn add_bias(
+        &mut self,
+        a: (&GpuBuffer, usize),
+        b: (&GpuBuffer, usize),
+        rows: usize,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        let len = rows * width;
+        let groups = checked_groups(self.context(), Kernel::AddBias, (groups_256(len), 1, 1))?;
+        let params = params8([len as u32, a.1 as u32, b.1 as u32, width as u32, 0, 0, 0, 0]);
+        self.emit(Kernel::AddBias, params, &[a.0, b.0], groups);
+        Ok(())
+    }
+
     /// `a[i] += b[i]` for `len` elements.
     fn add_assign(&mut self, a: &GpuBuffer, b: &GpuBuffer, len: usize) -> Result<(), GpuError> {
         let groups = checked_groups(self.context(), Kernel::AddAssign, (groups_256(len), 1, 1))?;
@@ -1107,7 +1140,7 @@ pub trait DecodeKernels: KernelSink {
             s.q_dim as u32,
             s.kv_dim as u32,
             s.d_head as u32,
-            0,
+            s.bias_off.unwrap_or(0) as u32,
             s.norm_off as u32,
             s.wq_off as u32,
             s.wk_off as u32,
@@ -1118,7 +1151,7 @@ pub trait DecodeKernels: KernelSink {
             s.cos_off as u32,
             s.sin_off as u32,
             s.pos as u32,
-            0,
+            s.bias_off.is_some() as u32,
         ];
         let kernel = Kernel::NormQkvRope(proj_format);
         let columns = s.q_dim + 2 * s.kv_dim;
@@ -1737,6 +1770,18 @@ mod tests {
         assert_close(&read_all(ctx, &gb), &sm, 1e-5, "silu_mul");
         let added: Vec<f32> = u.iter().zip(&sm).map(|(a, b)| a + b).collect();
         assert_close(&read_all(ctx, &ub), &added, 1e-5, "add_assign");
+
+        // Bias on 3 rows of width 7, starting at element 5 of `a` and 2 of `b`.
+        let (av, bv) = (pseudo(5 + 21, 26), pseudo(2 + 7, 27));
+        let (ab, bb) = (ctx.upload(&av, "a").unwrap(), ctx.upload(&bv, "b").unwrap());
+        let mut batch = ctx.batch();
+        batch.add_bias((&ab, 5), (&bb, 2), 3, 7).unwrap();
+        batch.submit();
+        let mut want = av.clone();
+        for i in 0..21 {
+            want[5 + i] += bv[2 + i % 7];
+        }
+        assert_close(&read_all(ctx, &ab), &want, 1e-6, "add_bias");
 
         // Embeddings: columns of a [d, V] matrix, in every format, at a non-zero offset.
         let (d, vocab, ids) = (40, 13, [7u32, 0, 12, 7]);

@@ -1,7 +1,8 @@
 //! # ferrum-model
 //!
 //! A Llama-3 / Qwen-style decoder-only transformer built on `ferrum-tensor`:
-//! RMSNorm, rotary position embeddings, grouped-query attention, SwiGLU, untied `lm_head`.
+//! RMSNorm, rotary position embeddings, grouped-query attention (with optional Q/K/V
+//! biases, as in Qwen2), SwiGLU, untied `lm_head`.
 //!
 //! Every module has two forward paths over the same weights:
 //! * a **graph path** (`forward`) that records autograd nodes for training, and
@@ -41,6 +42,51 @@ pub struct ModelConfig {
     pub rope_theta: f32,
     /// RMSNorm `ε`.
     pub norm_eps: f32,
+    /// Rescaling of the RoPE frequencies for long contexts (Llama 3.1+), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_scaling: Option<RopeScaling>,
+    /// Whether the Q, K and V projections add a bias (Qwen2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qkv_bias: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Llama 3's RoPE frequency rescaling (`rope_type: "llama3"` in Hugging Face configs).
+///
+/// Frequencies whose wavelength is shorter than `original_max_position_embeddings /
+/// high_freq_factor` are kept, those longer than `original_max_position_embeddings /
+/// low_freq_factor` are divided by `factor`, and those in between are interpolated
+/// smoothly between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RopeScaling {
+    /// Divisor of the low frequencies.
+    pub factor: f32,
+    /// Wavelengths above `original / low_freq_factor` are fully scaled.
+    pub low_freq_factor: f32,
+    /// Wavelengths below `original / high_freq_factor` are kept.
+    pub high_freq_factor: f32,
+    /// Context the model was pretrained with before the extension.
+    pub original_max_position_embeddings: usize,
+}
+
+impl RopeScaling {
+    /// The rescaled angular frequency `ω`.
+    pub fn apply(&self, omega: f64) -> f64 {
+        let original = self.original_max_position_embeddings as f64;
+        let (low, high) = (self.low_freq_factor as f64, self.high_freq_factor as f64);
+        let wavelen = 2.0 * std::f64::consts::PI / omega;
+        if wavelen < original / high {
+            omega
+        } else if wavelen > original / low {
+            omega / self.factor as f64
+        } else {
+            let smooth = (original / wavelen - low) / (high - low);
+            (1.0 - smooth) * omega / self.factor as f64 + smooth * omega
+        }
+    }
 }
 
 impl ModelConfig {
@@ -56,6 +102,8 @@ impl ModelConfig {
             max_seq_len: 128,
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
+            rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -71,6 +119,8 @@ impl ModelConfig {
             max_seq_len: 512,
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
+            rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -86,6 +136,8 @@ impl ModelConfig {
             max_seq_len: 1024,
             rope_theta: 10_000.0,
             norm_eps: 1e-5,
+            rope_scaling: None,
+            qkv_bias: false,
         }
     }
 
@@ -138,13 +190,22 @@ impl ModelConfig {
         ensure!(self.d_head().is_multiple_of(2), "d_head {} must be even for RoPE", self.d_head());
         ensure!(self.ffn_dim > 0 && self.max_seq_len > 0, "ffn_dim and max_seq_len must be positive");
         ensure!(self.rope_theta > 0.0 && self.norm_eps > 0.0, "rope_theta and norm_eps must be positive");
+        if let Some(r) = &self.rope_scaling {
+            ensure!(
+                r.factor > 0.0 && r.low_freq_factor > 0.0 && r.high_freq_factor > r.low_freq_factor,
+                "rope_scaling needs factor > 0 and high_freq_factor > low_freq_factor > 0"
+            );
+            ensure!(r.original_max_position_embeddings > 0, "rope_scaling needs original_max_position_embeddings > 0");
+        }
         Ok(())
     }
 
     /// Exact parameter count implied by the configuration.
     pub fn num_parameters(&self) -> usize {
         let d = self.d_model;
-        let per_layer = d * self.q_dim() + 2 * d * self.kv_dim() + self.q_dim() * d + 3 * d * self.ffn_dim + 2 * d;
+        let biases = if self.qkv_bias { self.q_dim() + 2 * self.kv_dim() } else { 0 };
+        let per_layer =
+            d * self.q_dim() + 2 * d * self.kv_dim() + self.q_dim() * d + 3 * d * self.ffn_dim + 2 * d + biases;
         2 * self.vocab_size * d + self.n_layers * per_layer + d
     }
 
@@ -299,13 +360,28 @@ pub struct Rope {
 impl Rope {
     /// Builds tables with `ω_i = θ^{−2i/d_head}` and angle `p·ω_i`.
     pub fn new(d_head: usize, max_seq_len: usize, theta: f32) -> Self {
+        Self::with_scaling(d_head, max_seq_len, theta, None)
+    }
+
+    /// The tables a model with configuration `cfg` uses (including any frequency scaling).
+    pub fn for_config(cfg: &ModelConfig) -> Self {
+        Self::with_scaling(cfg.d_head(), cfg.max_seq_len, cfg.rope_theta, cfg.rope_scaling)
+    }
+
+    /// [`Self::new`] with the frequencies rescaled by `scaling`.
+    pub fn with_scaling(d_head: usize, max_seq_len: usize, theta: f32, scaling: Option<RopeScaling>) -> Self {
         assert!(d_head.is_multiple_of(2), "RoPE needs an even head dimension");
         let half = d_head / 2;
         let mut cos = Vec::with_capacity(max_seq_len * half);
         let mut sin = Vec::with_capacity(max_seq_len * half);
-        for p in 0..max_seq_len {
-            for i in 0..half {
+        let omegas: Vec<f64> = (0..half)
+            .map(|i| {
                 let omega = (theta as f64).powf(-2.0 * i as f64 / d_head as f64);
+                scaling.map_or(omega, |s| s.apply(omega))
+            })
+            .collect();
+        for p in 0..max_seq_len {
+            for &omega in &omegas {
                 let angle = p as f64 * omega;
                 cos.push(angle.cos() as f32);
                 sin.push(angle.sin() as f32);
@@ -443,6 +519,9 @@ pub struct GroupedQueryAttention {
     pub wv: Tensor,
     /// `[H_q·d_head, d_model]`
     pub wo: Tensor,
+    /// Q, K and V biases (`[H_q·d_head]`, `[H_kv·d_head]`, `[H_kv·d_head]`) when the
+    /// configuration has `qkv_bias`.
+    pub qkv_bias: Option<[Tensor; 3]>,
     d_model: usize,
     n_q_heads: usize,
     n_kv_heads: usize,
@@ -463,6 +542,11 @@ impl GroupedQueryAttention {
             wk: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
             wv: init.normal(&[cfg.d_model, cfg.kv_dim()], INIT_STD),
             wo: init.normal(&[cfg.q_dim(), cfg.d_model], resid_std),
+            // Sampled like the weights rather than zero, so that tests of random models
+            // exercise them; loaded models overwrite them.
+            qkv_bias: cfg
+                .qkv_bias
+                .then(|| [cfg.q_dim(), cfg.kv_dim(), cfg.kv_dim()].map(|n| init.normal(&[n], INIT_STD))),
             d_model: cfg.d_model,
             n_q_heads: cfg.n_q_heads,
             n_kv_heads: cfg.n_kv_heads,
@@ -477,9 +561,16 @@ impl GroupedQueryAttention {
         let (b, t) = (shape[0], shape[1]);
         let (hq, hkv, dh) = (self.n_q_heads, self.n_kv_heads, self.d_head);
 
-        let q = rope.apply(&x.matmul(&self.wq).reshape(&[b, t, hq, dh]), 0);
-        let k = rope.apply(&x.matmul(&self.wk).reshape(&[b, t, hkv, dh]), 0);
-        let v = x.matmul(&self.wv).reshape(&[b, t, hkv, dh]);
+        let project = |w: &Tensor, i: usize| {
+            let y = x.matmul(w);
+            match &self.qkv_bias {
+                Some(b) => y.add(&b[i]),
+                None => y,
+            }
+        };
+        let q = rope.apply(&project(&self.wq, 0).reshape(&[b, t, hq, dh]), 0);
+        let k = rope.apply(&project(&self.wk, 1).reshape(&[b, t, hkv, dh]), 0);
+        let v = project(&self.wv, 2).reshape(&[b, t, hkv, dh]);
         causal_attention(&q, &k, &v).matmul(&self.wo)
     }
 }
@@ -695,6 +786,11 @@ impl TransformerBlock {
         out.push((p("self_attn.k_proj.weight"), self.attn.wk.clone()));
         out.push((p("self_attn.v_proj.weight"), self.attn.wv.clone()));
         out.push((p("self_attn.o_proj.weight"), self.attn.wo.clone()));
+        if let Some([bq, bk, bv]) = &self.attn.qkv_bias {
+            out.push((p("self_attn.q_proj.bias"), bq.clone()));
+            out.push((p("self_attn.k_proj.bias"), bk.clone()));
+            out.push((p("self_attn.v_proj.bias"), bv.clone()));
+        }
         out.push((p("post_attention_layernorm.weight"), self.ffn_norm.weight.clone()));
         out.push((p("mlp.gate_proj.weight"), self.ffn.w_gate.clone()));
         out.push((p("mlp.up_proj.weight"), self.ffn.w_up.clone()));
@@ -737,7 +833,7 @@ impl FerrumForCausalLM {
         let layers = (0..config.n_layers).map(|_| TransformerBlock::new(&config, &mut init)).collect();
         let norm = RmsNorm::new(config.d_model, config.norm_eps);
         let lm_head = init.normal(&[config.d_model, config.vocab_size], INIT_STD);
-        let rope = Rope::new(config.d_head(), config.max_seq_len, config.rope_theta);
+        let rope = Rope::for_config(&config);
         Ok(Self { config, embed_tokens, layers, norm, lm_head, rope })
     }
 
@@ -754,12 +850,12 @@ impl FerrumForCausalLM {
 
     /// Every parameter with its Llama-style name, in a stable order.
     pub fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        let mut out = vec![("model.embed_tokens.weight".to_string(), self.embed_tokens.clone())];
+        let mut out = vec![(EMBED_TOKENS.to_string(), self.embed_tokens.clone())];
         for (i, layer) in self.layers.iter().enumerate() {
             layer.named_parameters(&format!("model.layers.{i}"), &mut out);
         }
         out.push(("model.norm.weight".to_string(), self.norm.weight.clone()));
-        out.push(("lm_head.weight".to_string(), self.lm_head.clone()));
+        out.push((LM_HEAD.to_string(), self.lm_head.clone()));
         out
     }
 
@@ -779,6 +875,76 @@ impl FerrumForCausalLM {
             p.zero_grad();
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weight sources
+// ---------------------------------------------------------------------------------------------
+
+/// The weights of a model, read one parameter at a time, so that a consumer (the GPU
+/// backend) can convert each and drop it without ever holding the whole model in f32.
+///
+/// Names are those of [`FerrumForCausalLM::named_parameters`], and values are in FerrumLM's
+/// layout (`[in, out]` projections, interleaved RoPE pairs). Implemented by the model itself
+/// and by `ferrum_train::hf::HfCheckpoint`, which reads a checkpoint lazily.
+pub trait WeightSource {
+    /// The architecture.
+    fn config(&self) -> &ModelConfig;
+
+    /// Parameter `name`, row-major.
+    fn read(&self, name: &str) -> Result<Vec<f32>>;
+
+    /// The embedding table transposed to `[d_model, V]`.
+    fn read_embedding_transposed(&self) -> Result<Vec<f32>> {
+        let c = self.config();
+        Ok(transpose(&self.read(EMBED_TOKENS)?, c.vocab_size, c.d_model))
+    }
+
+    /// Whether `lm_head.weight` is exactly the transposed embedding table (tied
+    /// embeddings), so that one copy can serve both.
+    fn tied_embeddings(&self) -> Result<bool>;
+}
+
+/// Name of the embedding table.
+pub const EMBED_TOKENS: &str = "model.embed_tokens.weight";
+/// Name of the output projection.
+pub const LM_HEAD: &str = "lm_head.weight";
+
+impl WeightSource for FerrumForCausalLM {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<f32>> {
+        match self.named_parameters().into_iter().find(|(n, _)| n == name) {
+            Some((_, t)) => Ok(t.to_vec()),
+            None => anyhow::bail!("no parameter {name}"),
+        }
+    }
+
+    fn tied_embeddings(&self) -> Result<bool> {
+        let (d, v) = (self.config.d_model, self.config.vocab_size);
+        let (embed, head) = (self.embed_tokens.data(), self.lm_head.data());
+        Ok((0..d).all(|i| (0..v).all(|t| head[i * v + t].to_bits() == embed[t * d + i].to_bits())))
+    }
+}
+
+/// The row-major `[rows, cols]` matrix `data`, transposed to `[cols, rows]`.
+pub fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(data.len(), rows * cols, "matrix data does not match its shape");
+    let mut out = vec![0.0; data.len()];
+    // In square tiles, so both sides are walked in cache-sized pieces.
+    const TILE: usize = 32;
+    for r0 in (0..rows).step_by(TILE) {
+        for c0 in (0..cols).step_by(TILE) {
+            for r in r0..rows.min(r0 + TILE) {
+                for c in c0..cols.min(c0 + TILE) {
+                    out[c * rows + r] = data[r * cols + c];
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -882,6 +1048,14 @@ impl GroupedQueryAttention {
         kernels::gemm(n, d, qd, x, false, &self.wq.data(), false, q, false);
         kernels::gemm(n, d, kvd, x, false, &self.wk.data(), false, k, false);
         kernels::gemm(n, d, kvd, x, false, &self.wv.data(), false, v, false);
+        if let Some(biases) = &self.qkv_bias {
+            for (out, b) in [&mut *q, &mut *k, &mut *v].into_iter().zip(biases) {
+                let b = b.data();
+                for row in out.chunks_mut(b.len()) {
+                    row.iter_mut().zip(b.iter()).for_each(|(o, &bi)| *o += bi);
+                }
+            }
+        }
         rope.apply_rows(q, n, hq, start_pos);
         rope.apply_rows(k, n, hkv, start_pos);
 
@@ -991,6 +1165,37 @@ mod tests {
             ModelConfig::preset(name).unwrap().validate().unwrap();
         }
         assert!(ModelConfig::preset("huge").is_none());
+    }
+
+    #[test]
+    fn llama3_rope_scaling_keeps_high_frequencies_and_divides_low_ones() {
+        // Llama 3.2's values.
+        let s = RopeScaling {
+            factor: 32.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 8192,
+        };
+        let tau = 2.0 * std::f64::consts::PI;
+        // Wavelength 100 < 8192 / 4: unchanged. Wavelength 10⁵ > 8192: divided by 32.
+        assert_eq!(s.apply(tau / 100.0), tau / 100.0);
+        assert!((s.apply(tau / 1e5) - tau / 1e5 / 32.0).abs() < 1e-15);
+        // In between, the result lies between the two and moves continuously.
+        let mid = tau / 4096.0;
+        assert!(s.apply(mid) < mid && s.apply(mid) > mid / 32.0);
+        // Continuous at the boundary wavelength original / high_freq_factor = 2048.
+        let edge = tau / 2048.0;
+        assert!((s.apply(edge * 0.999_999) - edge).abs() < 1e-5 * edge);
+        // Configs without the field still parse, and the field round-trips.
+        let mut cfg = ModelConfig::tiny_test();
+        let plain: ModelConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(plain, cfg);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("rope_scaling"));
+        cfg.rope_scaling = Some(s);
+        let back: ModelConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        let (scaled, plain) = (Rope::for_config(&cfg), Rope::new(cfg.d_head(), cfg.max_seq_len, cfg.rope_theta));
+        assert_ne!(scaled.tables().0, plain.tables().0);
     }
 
     #[test]
@@ -1350,13 +1555,20 @@ mod tests {
 
     #[test]
     fn kernel_path_matches_graph_path_token_by_token() {
-        let cfg = ModelConfig::tiny_test();
+        for qkv_bias in [false, true] {
+            let cfg = ModelConfig { qkv_bias, ..ModelConfig::tiny_test() };
+            kernel_path_matches_graph_path(&cfg);
+        }
+    }
+
+    fn kernel_path_matches_graph_path(cfg: &ModelConfig) {
         let model = FerrumForCausalLM::new(cfg.clone(), 9).unwrap();
+        assert_eq!(model.num_parameters(), cfg.num_parameters());
         let ids = [3u32, 141, 59, 26, 53, 58, 97];
         let full = model.forward(&ids, 1, ids.len()).to_vec();
         let size = cfg.max_seq_len * cfg.kv_dim();
         let mut cache = VecCache { k: vec![vec![0.0; size]; 2], v: vec![vec![0.0; size]; 2], cap: cfg.max_seq_len };
-        let mut scratch = InferenceScratch::new(&cfg, 1);
+        let mut scratch = InferenceScratch::new(cfg, 1);
         let mut logits = vec![0.0; cfg.vocab_size];
         // Prefill 4 tokens at once, then one token at a time.
         model.forward_cached(&ids[..4], 0, &mut cache, &mut scratch, &mut logits);

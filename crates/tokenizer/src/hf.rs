@@ -60,6 +60,8 @@ pub(crate) struct Imported {
     /// `ignore_merges` (Llama 3): a pre-token that is itself in the vocabulary is emitted as
     /// that token without running merges. Maps token bytes to ids; empty when off.
     pub(crate) whole: HashMap<Vec<u8>, u32>,
+    /// Whether text (not added tokens) is put in Unicode NFC before pre-tokenization (Qwen2).
+    pub(crate) nfc: bool,
 }
 
 /// A run of input text, or an added token found in it.
@@ -272,7 +274,11 @@ impl ByteLevelBpeTokenizer {
     /// must resolve.
     pub fn from_hf_json(json: &str, stop: &[StopToken]) -> Result<Self> {
         let root: Value = serde_json::from_str(json).context("parsing tokenizer.json")?;
-        ensure!(root["normalizer"].is_null(), "tokenizers with a normalizer are not supported");
+        let nfc = match root["normalizer"]["type"].as_str() {
+            None => false,
+            Some("NFC") => true,
+            Some(other) => bail!("normalizer {other:?} is not supported (only NFC)"),
+        };
         let model = &root["model"];
         ensure!(model["type"].as_str() == Some("BPE"), "only BPE tokenizers are supported, got {}", model["type"]);
         ensure!(
@@ -386,7 +392,7 @@ impl ByteLevelBpeTokenizer {
             merge_map,
             vocab,
             pattern: Regex::new(PRETOKENIZE_PATTERN).expect("pre-tokenizer regex is valid"),
-            layout: Layout::Imported(Box::new(Imported { byte_ids, added, bos, stop: stop_ids, steps, whole })),
+            layout: Layout::Imported(Box::new(Imported { byte_ids, added, bos, stop: stop_ids, steps, whole, nfc })),
         })
     }
 
@@ -451,6 +457,11 @@ mod tests {
     /// [`smol_like`], with `Ġhello` (id 263) in the vocabulary although no merge builds it,
     /// and `ignore_merges` as given.
     fn smol_like_with(ignore_merges: bool) -> ByteLevelBpeTokenizer {
+        smol_like_normalized(ignore_merges, serde_json::Value::Null)
+    }
+
+    /// [`smol_like_with`] with the given `normalizer`.
+    fn smol_like_normalized(ignore_merges: bool, normalizer: serde_json::Value) -> ByteLevelBpeTokenizer {
         let chars = byte_to_char();
         // Added tokens first (ids 0, 1), then the 256 byte tokens, then the merges.
         let mut vocab = serde_json::Map::new();
@@ -469,7 +480,7 @@ mod tests {
                 {"id": 0, "content": "<|endoftext|>", "special": true, "lstrip": false, "rstrip": false, "single_word": false},
                 {"id": 1, "content": "<|im_end|>", "special": true, "lstrip": false, "rstrip": false, "single_word": false},
             ],
-            "normalizer": null,
+            "normalizer": normalizer,
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
                 {"type": "Digits", "individual_digits": true},
                 {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
@@ -526,5 +537,21 @@ mod tests {
         assert_eq!(smol_like_with(true).encode(" hello", false, false), [263]);
         // Pre-tokens that are not whole entries still go through the merges.
         assert_eq!(smol_like_with(true).encode(" the", false, false), [260]);
+    }
+
+    #[test]
+    fn nfc_normalizer_composes_text_but_not_added_tokens() {
+        let nfc = smol_like_normalized(false, serde_json::json!({"type": "NFC"}));
+        let plain = smol_like();
+        let (composed, decomposed) = ("caf\u{e9}<|im_end|>", "cafe\u{301}<|im_end|>");
+        // With NFC, e + combining acute encodes as the precomposed é.
+        assert_eq!(nfc.encode(decomposed, false, false), nfc.encode(composed, false, false));
+        assert_ne!(plain.encode(decomposed, false, false), plain.encode(composed, false, false));
+        assert_eq!(nfc.encode(composed, false, false), plain.encode(composed, false, false));
+        assert_eq!(*nfc.encode(decomposed, false, false).last().unwrap(), 1, "added token still matched");
+        let other = serde_json::json!({"type": "NFKC"});
+        let json = serde_json::json!({"normalizer": other, "model": {"type": "BPE"}}).to_string();
+        let err = ByteLevelBpeTokenizer::from_hf_json(&json, &[]).unwrap_err().to_string();
+        assert!(err.contains("NFKC"), "{err}");
     }
 }

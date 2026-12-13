@@ -123,7 +123,7 @@ little. The CPU-side work bounds the rest: even free matmuls would give at most 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:
 
 ```text
-weights (f32):                 norms of each layer | final norm | RoPE cos | RoPE sin
+weights (f32):                 norms (and Q/K/V biases) of each layer | final norm | RoPE cos | RoPE sin
 projections (weight format):   embed^T | per layer Wq Wk Wv Wo W_gate W_up W_down | lm_head
                                (embed^T and lm_head in the head format; one copy when tied)
 k_cache, v_cache:              [L, T_max, H_kv, d_head]
@@ -133,6 +133,15 @@ logits:                        [V]
 
 Per forward pass, only token ids go up (`n × 4` bytes) and one logits row comes down
 (`V × 4` bytes).
+
+The runner reads the model through `ferrum_model::WeightSource`, one parameter at a time,
+encoding each into its format as it goes. The source is the host model, or for
+`InferenceEngine::on_gpu_from` a checkpoint on disk (`docs/08` §2), in which case no f32
+copy of the model ever exists on the host. Many GPUs bind at most 2 GiB per storage buffer
+(the RTX 2050 among them), less than Llama 3.2 1B's 2.5 GB in f16. The projections are
+therefore split into several buffers within that limit, cut between groups (the embedding
+table, each layer, the head), so a layer's matrices always share a buffer as the fused
+decode kernels need.
 
 | Kernel (`transformer.wgsl`) | Work split |
 | --- | --- |

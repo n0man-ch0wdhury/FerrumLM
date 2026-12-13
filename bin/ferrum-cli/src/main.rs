@@ -16,8 +16,9 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use ferrum_infer::chat::{ChatTemplate, Message, Role};
 use ferrum_infer::{GpuWeights, InferenceEngine, Sampler};
-use ferrum_model::{FerrumForCausalLM, ModelConfig};
+use ferrum_model::{FerrumForCausalLM, ModelConfig, WeightSource};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
@@ -111,12 +112,12 @@ struct ChatArgs {
     /// Prompt text.
     #[arg(long)]
     prompt: String,
-    /// How the prompt is presented: chatml wraps it as a user turn of a ChatML
-    /// conversation (SmolLM2-Instruct, Qwen); none continues the raw text; auto picks
-    /// chatml when the tokenizer has <|im_start|> and <|im_end|>.
-    #[arg(long, default_value = "auto", value_parser = ["auto", "chatml", "none"])]
+    /// How the prompt is presented: chatml (SmolLM2-Instruct, Qwen) or llama3 (Llama 3)
+    /// wrap it as a user turn of a conversation; none continues the raw text; auto picks
+    /// the template whose special tokens the tokenizer has, else none.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "chatml", "llama3", "none"])]
     chat_template: String,
-    /// System message for the chatml template.
+    /// System message for the chat template.
     #[arg(long)]
     system: Option<String>,
     /// Maximum number of new tokens.
@@ -195,21 +196,51 @@ struct ModelArgs {
 }
 
 impl ModelArgs {
+    /// The tokenizer of a Hugging Face model directory, checked against its vocabulary.
+    fn hf_tokenizer(&self, vocab_size: usize) -> Result<ByteLevelBpeTokenizer> {
+        ensure!(
+            self.tokenizer.is_none(),
+            "--tokenizer is for FerrumLM checkpoints; this model uses its tokenizer.json"
+        );
+        let tok = ByteLevelBpeTokenizer::from_hf_dir(&self.model)?;
+        // Embedding tables are often padded beyond the tokenizer's vocabulary.
+        ensure!(
+            tok.vocab_size() <= vocab_size,
+            "tokenizer vocab {} exceeds the model's {vocab_size}",
+            tok.vocab_size()
+        );
+        Ok(tok)
+    }
+
+    /// An inference engine on the current device. A Hugging Face model bound for the GPU is
+    /// encoded straight from its files, one tensor at a time, so the host never holds it in
+    /// f32 (a 1B-parameter model would need 4 GB); if the GPU cannot take it, the model is
+    /// loaded into host memory for the CPU instead.
+    fn engine(&self, sampler: impl Fn() -> Sampler, gpu_weights: GpuWeights) -> Result<InferenceEngine> {
+        if ferrum_train::hf::is_hf_model_dir(&self.model) && device::current() == device::Device::Gpu {
+            let checkpoint = ferrum_train::hf::HfCheckpoint::open(&self.model, self.max_seq_len)?;
+            let tok = self.hf_tokenizer(checkpoint.config().vocab_size)?;
+            match InferenceEngine::on_gpu_from(&checkpoint, tok, sampler(), gpu_weights) {
+                Ok(engine) => return Ok(engine),
+                Err(e) => {
+                    // The GPU has been tried; do not try it again with the host model.
+                    eprintln!(
+                        "ferrum: {e:#}; loading the model for the CPU instead (a smaller --gpu-weights format \
+                         or --max-seq-len may fit on the GPU)"
+                    );
+                    let (model, tok) = self.load()?;
+                    return Ok(InferenceEngine::on_device(model, tok, sampler(), device::Device::Cpu));
+                }
+            }
+        }
+        let (model, tok) = self.load()?;
+        Ok(InferenceEngine::on_device_with(model, tok, sampler(), device::current(), gpu_weights))
+    }
+
     fn load(&self) -> Result<(FerrumForCausalLM, ByteLevelBpeTokenizer)> {
         if ferrum_train::hf::is_hf_model_dir(&self.model) {
-            ensure!(
-                self.tokenizer.is_none(),
-                "--tokenizer is for FerrumLM checkpoints; this model uses its tokenizer.json"
-            );
             let model = ferrum_train::hf::load_hf_model(&self.model, self.max_seq_len)?;
-            let tok = ByteLevelBpeTokenizer::from_hf_dir(&self.model)?;
-            // Embedding tables are often padded beyond the tokenizer's vocabulary.
-            ensure!(
-                tok.vocab_size() <= model.config.vocab_size,
-                "tokenizer vocab {} exceeds the model's {}",
-                tok.vocab_size(),
-                model.config.vocab_size
-            );
+            let tok = self.hf_tokenizer(model.config.vocab_size)?;
             return Ok((model, tok));
         }
         let tokenizer = self.tokenizer.as_ref().context("--tokenizer is required for a FerrumLM checkpoint")?;
@@ -455,38 +486,34 @@ fn eval(a: EvalArgs) -> Result<()> {
     Ok(())
 }
 
-/// A single-turn ChatML conversation ending where the assistant's answer begins.
-fn chatml_prompt(system: Option<&str>, user: &str) -> String {
-    let mut p = String::new();
-    if let Some(system) = system {
-        p.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
-    }
-    p.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
-    p
-}
-
 fn chat(a: ChatArgs) -> Result<()> {
-    let (model, tok) = a.model.load()?;
-    let has_chatml = tok.special_id("<|im_start|>").is_some() && tok.special_id("<|im_end|>").is_some();
-    let chatml = match a.chat_template.as_str() {
-        "chatml" => {
-            ensure!(has_chatml, "--chat-template chatml needs <|im_start|> and <|im_end|> in the tokenizer");
-            true
+    let mut engine = a.model.engine(|| Sampler::new(a.temp, a.top_k, a.top_p, a.seed), gpu_weights(&a.gpu_weights))?;
+    let tok = engine.tokenizer();
+    let template = match a.chat_template.as_str() {
+        "auto" => ChatTemplate::detect(tok),
+        "none" => None,
+        name => {
+            let t = ChatTemplate::ALL.into_iter().find(|t| t.name() == name).expect("clap restricts the names");
+            ensure!(t.fits(tok), "--chat-template {name}: the tokenizer lacks its special tokens");
+            Some(t)
         }
-        "auto" => has_chatml,
-        _ => false,
     };
-    ensure!(a.system.is_none() || chatml, "--system needs the chatml template");
-    let prompt = if chatml { chatml_prompt(a.system.as_deref(), &a.prompt) } else { a.prompt.clone() };
-    let sampler = Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
-    let mut engine =
-        InferenceEngine::on_device_with(model, tok, sampler, device::current(), gpu_weights(&a.gpu_weights));
+    ensure!(a.system.is_none() || template.is_some(), "--system needs a chat template");
+    let prompt = match template {
+        Some(t) => {
+            let mut messages: Vec<Message> = a.system.iter().map(|s| Message::new(Role::System, s.as_str())).collect();
+            messages.push(Message::new(Role::User, a.prompt.as_str()));
+            t.render(&messages)
+        }
+        None => a.prompt.clone(),
+    };
+    let is_chat = template.is_some();
     // Where the engine actually runs, with the weight format (or the CPU after a fallback).
     eprintln!("inference: {}", engine.device_description());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     // A raw completion is shown after its prompt; a chat answer on its own.
-    if !chatml {
+    if !is_chat {
         write!(out, "{}", a.prompt)?;
         out.flush()?;
     }
@@ -605,18 +632,4 @@ fn train_tok(input: PathBuf, vocab_size: usize, out: PathBuf) -> Result<()> {
         corpus.len() as f64 / ids.len().max(1) as f64
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chatml_prompt_matches_the_template() {
-        assert_eq!(chatml_prompt(None, "Hi?"), "<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n");
-        assert_eq!(
-            chatml_prompt(Some("Be brief."), "Hi?"),
-            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n"
-        );
-    }
 }

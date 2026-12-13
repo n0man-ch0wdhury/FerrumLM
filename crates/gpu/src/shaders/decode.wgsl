@@ -91,9 +91,10 @@ fn reduce8(v: W8, li: u32) -> W8 {
 // ----------------------------------------------------------------------------------------
 // norm_qkv_rope: columns 0..qd go to Q, qd..qd+kvd to the K cache row, the rest to the V
 // cache row.
-// p0 = d, p1 = qd, p2 = kvd, p3 = d_head, p5 = norm_off, p6 = wq_off, p7 = wk_off,
-// p8 = wv_off, p9 = bits(eps), p10 = k_row_off, p11 = v_row_off, p12 = cos_off,
-// p13 = sin_off, p14 = pos
+// p0 = d, p1 = qd, p2 = kvd, p3 = d_head, p4 = bias_off, p5 = norm_off, p6 = wq_off,
+// p7 = wk_off, p8 = wv_off, p9 = bits(eps), p10 = k_row_off, p11 = v_row_off,
+// p12 = cos_off, p13 = sin_off, p14 = pos, p15 = 1 if the projections have biases (the
+// concatenated [qd + 2·kvd] Q, K and V biases at bias_off in wf), else 0
 // ----------------------------------------------------------------------------------------
 
 @group(0) @binding(4) var<storage, read_write> q_out: array<f32>;
@@ -144,6 +145,11 @@ fn norm_qkv_rope(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
     let r = inverseSqrt(ss / f32(d) + bitcast<f32>(p.p9));
     var lo = tot.lo * r;
     var hi = tot.hi * r;
+    if (p.p15 != 0u) {
+        let b = p.p4 + c;
+        lo += vec4<f32>(wf[b], wf[b + 1u], wf[b + 2u], wf[b + 3u]);
+        hi += vec4<f32>(wf[b + 4u], wf[b + 5u], wf[b + 6u], wf[b + 7u]);
+    }
     if (c < qd + kvd) {
         lo = vec4<f32>(rope_pair(lo.x, lo.y, col), rope_pair(lo.z, lo.w, col + 2u));
         hi = vec4<f32>(rope_pair(hi.x, hi.y, col + 4u), rope_pair(hi.z, hi.w, col + 6u));

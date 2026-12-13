@@ -1,29 +1,31 @@
 //! Loading Hugging Face Llama-family checkpoints (`config.json` + `*.safetensors`).
 //!
-//! FerrumLM's architecture is Llama's (RMSNorm, RoPE, GQA, SwiGLU, no biases), so a
-//! `LlamaForCausalLM` checkpoint such as SmolLM2 or TinyLlama maps onto it exactly. Three
-//! conventions differ and are converted on load:
+//! FerrumLM's architecture is Llama's (RMSNorm, RoPE, GQA, SwiGLU), so a `LlamaForCausalLM`
+//! checkpoint such as SmolLM2, TinyLlama or Llama 3.2 maps onto it exactly, and so does a
+//! `Qwen2ForCausalLM` one (Qwen2, Qwen2.5), which adds biases to the Q, K and V
+//! projections. Three conventions differ and are converted on load:
 //!
 //! * **Layout.** `nn.Linear` stores `[out, in]`; FerrumLM computes `x · W` with `W` as
 //!   `[in, out]`. Every projection is transposed.
 //! * **RoPE pairs.** Hugging Face's Llama rotates `(x_i, x_{i + d/2})` ("rotate half");
 //!   FerrumLM rotates `(x_{2i}, x_{2i+1})`, with the same frequency `θ^{−2i/d}` for pair `i`.
 //!   Reordering each head's rows of `q_proj` and `k_proj` from `[0, d/2, 1, d/2 + 1, …]`
-//!   makes the two identical. Q and K get the same permutation, so attention scores (dot
-//!   products of Q and K) are unchanged; V and the output projection are not touched.
+//!   makes the two identical. Q and K get the same permutation (their biases too), so
+//!   attention scores (dot products of Q and K) are unchanged; V and the output projection
+//!   are not touched.
 //! * **Tied embeddings.** With `tie_word_embeddings` (or no `lm_head.weight`), the output
 //!   projection is the transposed embedding table.
 //!
 //! Weights may be bf16, f16 or f32 (converted to f32), in one file or sharded with a
-//! `model.safetensors.index.json`. Configurations FerrumLM cannot run exactly (biases, RoPE
-//! scaling, a head size other than `hidden_size / num_attention_heads`, other activations)
+//! `model.safetensors.index.json`. Llama 3's RoPE frequency scaling is supported.
+//! Configurations FerrumLM cannot run exactly (biases, other RoPE scaling, a head size other than `hidden_size / num_attention_heads`, other activations)
 //! are rejected instead of loaded approximately.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use ferrum_model::{FerrumForCausalLM, ModelConfig};
+use ferrum_model::{FerrumForCausalLM, ModelConfig, RopeScaling, WeightSource, EMBED_TOKENS, LM_HEAD};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 
@@ -45,7 +47,13 @@ pub fn is_hf_model_dir(dir: &Path) -> bool {
 /// `max_seq_len` (the model's own `max_position_embeddings` if that is smaller).
 pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, bool)> {
     let model_type = config["model_type"].as_str().unwrap_or("");
-    ensure!(model_type == "llama", "model_type {model_type:?} is not supported (only llama)");
+    // Qwen2 is Llama with Q, K and V biases (always present, not configurable).
+    let qkv_bias = match model_type {
+        "llama" => false,
+        "qwen2" => true,
+        _ => bail!("model_type {model_type:?} is not supported (llama, qwen2)"),
+    };
+    ensure!(!config["use_sliding_window"].as_bool().unwrap_or(false), "sliding-window attention is not supported");
     let usize_of = |key: &str| -> Result<usize> {
         config[key].as_u64().map(|v| v as usize).with_context(|| format!("config.json: missing integer {key}"))
     };
@@ -54,7 +62,7 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
     }
     let act = config["hidden_act"].as_str().unwrap_or("silu");
     ensure!(act == "silu", "hidden_act {act:?} is not supported (only silu)");
-    ensure!(config["rope_scaling"].is_null(), "rope_scaling is not supported");
+    let rope_scaling = rope_scaling(&config["rope_scaling"])?;
 
     let d_model = usize_of("hidden_size")?;
     let n_q_heads = usize_of("num_attention_heads")?;
@@ -76,10 +84,31 @@ pub fn hf_config(config: &Value, max_seq_len: usize) -> Result<(ModelConfig, boo
         max_seq_len: context.min(max_seq_len),
         rope_theta: config["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
         norm_eps: config["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+        rope_scaling,
+        qkv_bias,
     };
     cfg.validate()?;
     let tied = config["tie_word_embeddings"].as_bool().unwrap_or(false);
     Ok((cfg, tied))
+}
+
+/// Reads `rope_scaling`: absent (or null), or Llama 3's (`rope_type: "llama3"`).
+fn rope_scaling(v: &Value) -> Result<Option<RopeScaling>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let kind = v["rope_type"].as_str().or(v["type"].as_str()).unwrap_or("");
+    ensure!(kind == "llama3", "rope_scaling type {kind:?} is not supported (only llama3)");
+    let f = |key: &str| v[key].as_f64().map(|x| x as f32).with_context(|| format!("rope_scaling: missing {key}"));
+    Ok(Some(RopeScaling {
+        factor: f("factor")?,
+        low_freq_factor: f("low_freq_factor")?,
+        high_freq_factor: f("high_freq_factor")?,
+        original_max_position_embeddings: v["original_max_position_embeddings"]
+            .as_u64()
+            .context("rope_scaling: missing original_max_position_embeddings")?
+            as usize,
+    }))
 }
 
 /// The safetensors files of a model directory: the shards named by
@@ -104,31 +133,33 @@ fn weight_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(vec![single])
 }
 
-/// A tensor converted to f32, with its shape.
-struct Loaded {
-    shape: Vec<usize>,
-    data: Vec<f32>,
-}
-
-fn to_f32(name: &str, view: &safetensors::tensor::TensorView<'_>) -> Result<Vec<f32>> {
+/// Converts the raw values of tensor `name` to f32, writing value `i` to `out[index(i)]`.
+fn convert(
+    name: &str,
+    view: &safetensors::tensor::TensorView<'_>,
+    out: &mut [f32],
+    index: impl Fn(usize) -> usize,
+) -> Result<()> {
     let bytes = view.data();
-    Ok(match view.dtype() {
-        Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
-        Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|c| half::bf16::from_le_bytes(*c).to_f32()).collect(),
-        Dtype::F16 => bytes.as_chunks::<2>().0.iter().map(|c| half::f16::from_le_bytes(*c).to_f32()).collect(),
-        other => bail!("tensor {name}: dtype {other:?} is not supported (f32, bf16, f16)"),
-    })
-}
-
-/// `[rows, cols]` → `[cols, rows]`.
-fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0.0; data.len()];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[c * rows + r] = data[r * cols + c];
+    match view.dtype() {
+        Dtype::F32 => {
+            bytes.as_chunks::<4>().0.iter().enumerate().for_each(|(i, c)| out[index(i)] = f32::from_le_bytes(*c))
         }
+        Dtype::BF16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .for_each(|(i, c)| out[index(i)] = half::bf16::from_le_bytes(*c).to_f32()),
+        Dtype::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .for_each(|(i, c)| out[index(i)] = half::f16::from_le_bytes(*c).to_f32()),
+        other => bail!("tensor {name}: dtype {other:?} is not supported (f32, bf16, f16)"),
     }
-    out
+    Ok(())
 }
 
 /// Reorders the rows of a `[heads · d_head, in]` projection from rotate-half to adjacent
@@ -148,115 +179,162 @@ fn rope_rows_to_interleaved(data: &[f32], heads: usize, d_head: usize, cols: usi
     out
 }
 
-/// Loads a Llama-family Hugging Face model directory as a [`FerrumForCausalLM`], with the
-/// context capped at `max_seq_len`.
-pub fn load_hf_model(dir: &Path, max_seq_len: usize) -> Result<FerrumForCausalLM> {
-    let config_path = dir.join("config.json");
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(&config_path).with_context(|| format!("reading {}", config_path.display()))?,
-    )
-    .context("parsing config.json")?;
-    let (cfg, tied) = hf_config(&config, max_seq_len)?;
+/// A Hugging Face model directory, opened for reading one tensor at a time: the files are
+/// memory-mapped and each [`WeightSource::read`] converts only the tensor asked for. The
+/// GPU backend loads from it without an f32 copy of the model on the host.
+pub struct HfCheckpoint {
+    cfg: ModelConfig,
+    tied: bool,
+    maps: Vec<memmap2::Mmap>,
+    /// Checkpoint tensor name → index into `maps`.
+    location: HashMap<String, usize>,
+}
 
-    let mut tensors: HashMap<String, Loaded> = HashMap::new();
-    for path in weight_files(dir)? {
-        let file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        // SAFETY: the file is opened read-only and only read while mapped; like any memory
-        // map, it must not be truncated by another process meanwhile.
-        let map = unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
-        let st = SafeTensors::deserialize(&map).with_context(|| format!("parsing {}", path.display()))?;
-        for (name, view) in st.tensors() {
-            // Precomputed RoPE frequencies in some older checkpoints; FerrumLM builds its own.
-            if name.ends_with("rotary_emb.inv_freq") {
-                continue;
+impl HfCheckpoint {
+    /// Opens `dir` with the context capped at `max_seq_len`, and checks that the
+    /// checkpoint holds exactly the tensors the architecture needs, with their shapes.
+    pub fn open(dir: &Path, max_seq_len: usize) -> Result<Self> {
+        let config_path = dir.join("config.json");
+        let config: Value = serde_json::from_str(
+            &std::fs::read_to_string(&config_path).with_context(|| format!("reading {}", config_path.display()))?,
+        )
+        .context("parsing config.json")?;
+        let (cfg, tied_flag) = hf_config(&config, max_seq_len)?;
+        let expected = expected_tensors(&cfg);
+
+        let mut maps = Vec::new();
+        let mut location = HashMap::new();
+        let mut has_head = false;
+        for path in weight_files(dir)? {
+            let file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            // SAFETY: the file is opened read-only and only read while mapped; like any memory
+            // map, it must not be truncated by another process meanwhile.
+            let map = unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
+            let st = SafeTensors::deserialize(&map).with_context(|| format!("parsing {}", path.display()))?;
+            for (name, view) in st.tensors() {
+                // Precomputed RoPE frequencies in some older checkpoints; FerrumLM builds its own.
+                if name.ends_with("rotary_emb.inv_freq") {
+                    continue;
+                }
+                let shape = match expected.get(&name) {
+                    Some(shape) => shape.clone(),
+                    None if name == LM_HEAD => vec![cfg.vocab_size, cfg.d_model],
+                    None => bail!("unexpected tensor {name}: this architecture is not supported"),
+                };
+                ensure!(view.shape() == shape, "tensor {name}: shape {:?}, expected {shape:?}", view.shape());
+                has_head |= name == LM_HEAD;
+                location.insert(name, maps.len());
             }
-            let data = to_f32(&name, &view)?;
-            tensors.insert(name, Loaded { shape: view.shape().to_vec(), data });
+            maps.push(map);
         }
-    }
-
-    let model = FerrumForCausalLM::zeros(cfg.clone())?;
-    let (d, dh) = (cfg.d_model, cfg.d_head());
-    let mut loaded = BTreeMap::new();
-    let embed = take_matrix(&mut tensors, "model.embed_tokens.weight", [cfg.vocab_size, d])?;
-    for l in 0..cfg.n_layers {
-        let p = |n: &str| format!("model.layers.{l}.{n}");
-        let (q, kv, f) = (cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
-        let wq = rope_rows_to_interleaved(
-            &take_matrix(&mut tensors, &p("self_attn.q_proj.weight"), [q, d])?,
-            cfg.n_q_heads,
-            dh,
-            d,
-        );
-        let wk = rope_rows_to_interleaved(
-            &take_matrix(&mut tensors, &p("self_attn.k_proj.weight"), [kv, d])?,
-            cfg.n_kv_heads,
-            dh,
-            d,
-        );
-        loaded.insert(p("self_attn.q_proj.weight"), transpose(&wq, q, d));
-        loaded.insert(p("self_attn.k_proj.weight"), transpose(&wk, kv, d));
-        loaded.insert(
-            p("self_attn.v_proj.weight"),
-            transpose(&take_matrix(&mut tensors, &p("self_attn.v_proj.weight"), [kv, d])?, kv, d),
-        );
-        loaded.insert(
-            p("self_attn.o_proj.weight"),
-            transpose(&take_matrix(&mut tensors, &p("self_attn.o_proj.weight"), [d, q])?, d, q),
-        );
-        loaded.insert(
-            p("mlp.gate_proj.weight"),
-            transpose(&take_matrix(&mut tensors, &p("mlp.gate_proj.weight"), [f, d])?, f, d),
-        );
-        loaded.insert(
-            p("mlp.up_proj.weight"),
-            transpose(&take_matrix(&mut tensors, &p("mlp.up_proj.weight"), [f, d])?, f, d),
-        );
-        loaded.insert(
-            p("mlp.down_proj.weight"),
-            transpose(&take_matrix(&mut tensors, &p("mlp.down_proj.weight"), [d, f])?, d, f),
-        );
-        for n in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
-            loaded.insert(p(n), take_vector(&mut tensors, &p(n), d)?);
-        }
-    }
-    loaded.insert("model.norm.weight".into(), take_vector(&mut tensors, "model.norm.weight", d)?);
-    let lm_head = match tensors.remove("lm_head.weight") {
-        Some(t) if !tied => {
-            ensure!(t.shape == [cfg.vocab_size, d], "lm_head.weight: shape {:?}", t.shape);
-            transpose(&t.data, cfg.vocab_size, d)
+        if let Some(missing) = expected.keys().find(|n| !location.contains_key(*n)) {
+            bail!("missing tensor {missing}");
         }
         // Tied: the output projection is the embedding table (a tied checkpoint may still
         // store a copy, which is then identical).
-        _ => transpose(&embed, cfg.vocab_size, d),
-    };
-    loaded.insert("lm_head.weight".into(), lm_head);
-    loaded.insert("model.embed_tokens.weight".into(), embed);
-    if let Some(extra) = tensors.keys().next() {
-        bail!("unexpected tensor {extra} ({} unused): this architecture is not supported", tensors.len());
+        Ok(Self { cfg, tied: tied_flag || !has_head, maps, location })
     }
 
+    /// Converts checkpoint tensor `name` (as stored, `[out, in]`) into `out` via `index`.
+    fn raw_into(&self, name: &str, out: &mut [f32], index: impl Fn(usize) -> usize) -> Result<()> {
+        let map = &self.maps[*self.location.get(name).with_context(|| format!("missing tensor {name}"))?];
+        let st = SafeTensors::deserialize(map)?;
+        convert(name, &st.tensor(name)?, out, index)
+    }
+
+    /// Checkpoint tensor `name` as stored.
+    fn raw(&self, name: &str, len: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0; len];
+        self.raw_into(name, &mut out, |i| i)?;
+        Ok(out)
+    }
+
+    /// The stored `[rows, cols]` tensor `name`, transposed to `[cols, rows]` while converting.
+    fn raw_transposed(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0; rows * cols];
+        self.raw_into(name, &mut out, |i| (i % cols) * rows + i / cols)?;
+        Ok(out)
+    }
+}
+
+/// Every tensor a checkpoint of `cfg` must hold, with its stored shape (`lm_head.weight`
+/// is optional, as tied checkpoints may omit it).
+fn expected_tensors(cfg: &ModelConfig) -> HashMap<String, Vec<usize>> {
+    let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
+    let mut out =
+        HashMap::from([(EMBED_TOKENS.to_string(), vec![cfg.vocab_size, d]), ("model.norm.weight".into(), vec![d])]);
+    for l in 0..cfg.n_layers {
+        let p = |n: &str| format!("model.layers.{l}.{n}");
+        out.extend([
+            (p("input_layernorm.weight"), vec![d]),
+            (p("self_attn.q_proj.weight"), vec![q, d]),
+            (p("self_attn.k_proj.weight"), vec![kv, d]),
+            (p("self_attn.v_proj.weight"), vec![kv, d]),
+            (p("self_attn.o_proj.weight"), vec![d, q]),
+            (p("post_attention_layernorm.weight"), vec![d]),
+            (p("mlp.gate_proj.weight"), vec![f, d]),
+            (p("mlp.up_proj.weight"), vec![f, d]),
+            (p("mlp.down_proj.weight"), vec![d, f]),
+        ]);
+        if cfg.qkv_bias {
+            out.extend([
+                (p("self_attn.q_proj.bias"), vec![q]),
+                (p("self_attn.k_proj.bias"), vec![kv]),
+                (p("self_attn.v_proj.bias"), vec![kv]),
+            ]);
+        }
+    }
+    out
+}
+
+impl WeightSource for HfCheckpoint {
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (d, v, dh) = (c.d_model, c.vocab_size, c.d_head());
+        if name == LM_HEAD {
+            let stored = if self.tied { EMBED_TOKENS } else { LM_HEAD };
+            return self.raw_transposed(stored, v, d);
+        }
+        let shape = expected_tensors(c).remove(name).with_context(|| format!("no parameter {name}"))?;
+        let len = shape.iter().product();
+        let heads = |n: &str| if n.contains("q_proj") { c.n_q_heads } else { c.n_kv_heads };
+        // Q and K (weights and biases) rotate adjacent pairs in FerrumLM: reorder their rows.
+        let rope = name.contains("q_proj") || name.contains("k_proj");
+        Ok(match shape[..] {
+            [rows, cols] if name != EMBED_TOKENS => {
+                let stored = self.raw(name, len)?;
+                let stored = if rope { rope_rows_to_interleaved(&stored, heads(name), dh, cols) } else { stored };
+                ferrum_model::transpose(&stored, rows, cols)
+            }
+            [n] if rope => rope_rows_to_interleaved(&self.raw(name, n)?, heads(name), dh, 1),
+            _ => self.raw(name, len)?,
+        })
+    }
+
+    fn read_embedding_transposed(&self) -> Result<Vec<f32>> {
+        self.raw_transposed(EMBED_TOKENS, self.cfg.vocab_size, self.cfg.d_model)
+    }
+
+    fn tied_embeddings(&self) -> Result<bool> {
+        Ok(self.tied)
+    }
+}
+
+/// Loads a Llama-family Hugging Face model directory as a [`FerrumForCausalLM`], with the
+/// context capped at `max_seq_len`.
+pub fn load_hf_model(dir: &Path, max_seq_len: usize) -> Result<FerrumForCausalLM> {
+    let checkpoint = HfCheckpoint::open(dir, max_seq_len)?;
+    let model = FerrumForCausalLM::zeros(checkpoint.config().clone())?;
     for (name, param) in model.named_parameters() {
-        let data = loaded.remove(&name).with_context(|| format!("no data for parameter {name}"))?;
+        let data = checkpoint.read(&name)?;
         ensure!(data.len() == param.numel(), "parameter {name}: {} values for {} elements", data.len(), param.numel());
         param.copy_from_slice(&data);
     }
-    ensure!(loaded.is_empty(), "loaded tensors without a parameter: {:?}", loaded.keys().collect::<Vec<_>>());
     Ok(model)
-}
-
-/// Removes a 2-D tensor of the given shape.
-fn take_matrix(tensors: &mut HashMap<String, Loaded>, name: &str, shape: [usize; 2]) -> Result<Vec<f32>> {
-    let t = tensors.remove(name).with_context(|| format!("missing tensor {name}"))?;
-    ensure!(t.shape == shape, "tensor {name}: shape {:?}, expected {shape:?}", t.shape);
-    Ok(t.data)
-}
-
-/// Removes a 1-D tensor of length `len`.
-fn take_vector(tensors: &mut HashMap<String, Loaded>, name: &str, len: usize) -> Result<Vec<f32>> {
-    let t = tensors.remove(name).with_context(|| format!("missing tensor {name}"))?;
-    ensure!(t.shape == [len], "tensor {name}: shape {:?}, expected [{len}]", t.shape);
-    Ok(t.data)
 }
 
 #[cfg(test)]
@@ -289,7 +367,8 @@ mod tests {
                 let rotated: Vec<f64> = (0..dh)
                     .map(|j| {
                         let i = j % half;
-                        let angle = pos as f64 * (cfg.rope_theta as f64).powf(-2.0 * i as f64 / dh as f64);
+                        let omega = (cfg.rope_theta as f64).powf(-2.0 * i as f64 / dh as f64);
+                        let angle = pos as f64 * cfg.rope_scaling.map_or(omega, |s| s.apply(omega));
                         let rot = if j < half { -head[j + half] } else { head[j - half] };
                         head[j] * angle.cos() + rot * angle.sin()
                     })
@@ -312,13 +391,20 @@ mod tests {
             let mut vs = Vec::new();
             for (pos, x) in xs.iter().enumerate() {
                 let xn = rms(x, &g(&p("input_layernorm.weight")));
-                let mut q = linear(&wq, &xn, hq * dh, d);
-                let mut k = linear(&wk, &xn, hkv * dh, d);
+                // Qwen2's biases, if the checkpoint has them.
+                let biased = |mut y: Vec<f64>, n: &str| {
+                    if w.contains_key(&p(n)) {
+                        y.iter_mut().zip(g(&p(n))).for_each(|(a, b)| *a += b);
+                    }
+                    y
+                };
+                let mut q = biased(linear(&wq, &xn, hq * dh, d), "self_attn.q_proj.bias");
+                let mut k = biased(linear(&wk, &xn, hkv * dh, d), "self_attn.k_proj.bias");
                 rope(&mut q, pos);
                 rope(&mut k, pos);
                 qs.push(q);
                 ks.push(k);
-                vs.push(linear(&wv, &xn, hkv * dh, d));
+                vs.push(biased(linear(&wv, &xn, hkv * dh, d), "self_attn.v_proj.bias"));
             }
             for t in 0..t_len {
                 let mut att = vec![0.0; hq * dh];
@@ -356,13 +442,21 @@ mod tests {
     /// Writes a random tiny Llama checkpoint (bf16, tied embeddings) in Hugging Face's
     /// format and returns its tensors as stored (rounded to bf16).
     fn write_tiny_hf_model(dir: &Path) -> (ModelConfig, Stored) {
-        let config = serde_json::json!({
+        write_tiny_hf_model_with(dir, serde_json::json!({}))
+    }
+
+    /// [`write_tiny_hf_model`] with `extra` merged into `config.json`.
+    fn write_tiny_hf_model_with(dir: &Path, extra: Value) -> (ModelConfig, Stored) {
+        let mut config = serde_json::json!({
             "architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 32,
             "intermediate_size": 48, "num_attention_heads": 4, "num_key_value_heads": 2,
             "num_hidden_layers": 2, "vocab_size": 40, "max_position_embeddings": 64,
             "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "tie_word_embeddings": true,
             "hidden_act": "silu", "rope_scaling": null, "torch_dtype": "bfloat16",
         });
+        for (k, v) in extra.as_object().unwrap() {
+            config[k] = v.clone();
+        }
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let (cfg, _) = hf_config(&config, 64).unwrap();
         let (d, q, kv, f) = (cfg.d_model, cfg.q_dim(), cfg.kv_dim(), cfg.ffn_dim);
@@ -381,13 +475,25 @@ mod tests {
                 (p("mlp.down_proj.weight"), vec![d, f]),
             ]);
         }
+        if cfg.qkv_bias {
+            for l in 0..cfg.n_layers {
+                let p = |n: &str| format!("model.layers.{l}.self_attn.{n}");
+                shapes.extend([
+                    (p("q_proj.bias"), vec![q]),
+                    (p("k_proj.bias"), vec![kv]),
+                    (p("v_proj.bias"), vec![kv]),
+                ]);
+            }
+        }
         shapes.push(("model.norm.weight".into(), vec![d]));
         let mut init = ferrum_model::Initializer::new(5);
         let mut stored = HashMap::new();
         let mut bytes = Vec::new();
         for (name, shape) in &shapes {
             let n: usize = shape.iter().product();
-            let vals: Vec<f32> = if shape.len() == 1 {
+            let vals: Vec<f32> = if name.ends_with(".bias") {
+                (0..n).map(|_| 0.5 * init.standard_normal()).collect()
+            } else if shape.len() == 1 {
                 (0..n).map(|_| 1.0 + 0.2 * init.standard_normal()).collect()
             } else {
                 (0..n).map(|_| 0.3 * init.standard_normal()).collect()
@@ -422,6 +528,50 @@ mod tests {
     }
 
     #[test]
+    fn llama3_rope_scaling_loads_and_matches_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        // A small original context, so the scaling changes this head size's frequencies.
+        let scaling = serde_json::json!({"rope_scaling": {"rope_type": "llama3", "factor": 8.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 16}});
+        let (cfg, stored) = write_tiny_hf_model_with(dir.path(), scaling);
+        assert_eq!(cfg.rope_scaling.unwrap().factor, 8.0);
+        let model = load_hf_model(dir.path(), 64).unwrap();
+        let ids: Vec<u32> = (0..20).map(|i| (i * 7 + 2) % 40).collect();
+        let ours = model.forward(&ids, 1, ids.len()).to_vec();
+        let reference = reference_logits(&cfg, &stored, &ids);
+        let err = ours.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-4 * reference.iter().map(|x| x.abs()).fold(1.0, f64::max), "max |error| {err}");
+    }
+
+    #[test]
+    fn qwen2_biases_load_and_match_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, stored) = write_tiny_hf_model_with(dir.path(), serde_json::json!({"model_type": "qwen2"}));
+        assert!(cfg.qkv_bias);
+        let model = load_hf_model(dir.path(), 64).unwrap();
+        let ids: Vec<u32> = vec![3, 17, 5, 39, 0, 22, 8, 8, 31];
+        let ours = model.forward(&ids, 1, ids.len()).to_vec();
+        let reference = reference_logits(&cfg, &stored, &ids);
+        let err = ours.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-4 * reference.iter().map(|x| x.abs()).fold(1.0, f64::max), "max |error| {err}");
+    }
+
+    #[test]
+    fn checkpoint_reads_match_the_loaded_model() {
+        for model_type in ["llama", "qwen2"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_tiny_hf_model_with(dir.path(), serde_json::json!({ "model_type": model_type }));
+            let checkpoint = HfCheckpoint::open(dir.path(), 64).unwrap();
+            let model = load_hf_model(dir.path(), 64).unwrap();
+            assert!(checkpoint.tied_embeddings().unwrap() && model.tied_embeddings().unwrap());
+            for (name, _) in model.named_parameters() {
+                assert_eq!(checkpoint.read(&name).unwrap(), WeightSource::read(&model, &name).unwrap(), "{name}");
+            }
+            assert_eq!(checkpoint.read_embedding_transposed().unwrap(), model.read_embedding_transposed().unwrap());
+        }
+    }
+
+    #[test]
     fn context_is_capped_and_unsupported_configs_are_rejected() {
         let base = serde_json::json!({
             "model_type": "llama", "hidden_size": 32, "intermediate_size": 48,
@@ -431,7 +581,8 @@ mod tests {
         assert_eq!(hf_config(&base, 2048).unwrap().0.max_seq_len, 2048);
         assert_eq!(hf_config(&base, 100_000).unwrap().0.max_seq_len, 8192);
         for (key, value) in [
-            ("model_type", serde_json::json!("qwen2")),
+            ("model_type", serde_json::json!("mistral")),
+            ("use_sliding_window", serde_json::json!(true)),
             ("attention_bias", serde_json::json!(true)),
             ("hidden_act", serde_json::json!("gelu")),
             ("rope_scaling", serde_json::json!({"type": "linear", "factor": 2.0})),
