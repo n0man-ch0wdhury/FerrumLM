@@ -3,7 +3,7 @@
 //!
 //! A pass over `k + 1` tokens costs the target much less than `k + 1` passes over one, since
 //! it reads its weights once. How many proposals it accepts decides the gain. The output is
-//! the target's own: [`verify`] accepts and replaces proposals so that every token has exactly
+//! the target's own: `verify` accepts and replaces proposals so that every token has exactly
 //! the distribution that sampling from the target alone would give it (Leviathan et al.,
 //! 2023). With greedy sampling that means the same text, up to rounding: a pass over
 //! several tokens can break a near-tie between two logits differently from a single one.
