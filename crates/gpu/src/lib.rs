@@ -744,6 +744,30 @@ impl GpuContext {
         self.queue.write_buffer(&buf.buf, (offset * 4) as u64, bytemuck::cast_slice(data));
     }
 
+    /// Copies `len` elements from `src` to `dst` within `buf`, for each `(src, dst)` of `moves` in
+    /// order, after the work submitted so far. WebGPU does not copy from a buffer to itself, so
+    /// each goes through `scratch`, which holds at least `len`.
+    pub fn copy_within(
+        &self,
+        buf: &GpuBuffer,
+        scratch: &GpuBuffer,
+        len: usize,
+        moves: impl IntoIterator<Item = (usize, usize)>,
+    ) {
+        if len == 0 {
+            return;
+        }
+        assert!(len <= scratch.len, "the scratch buffer is too small");
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("copy") });
+        let bytes = |n: usize| n as u64 * 4;
+        for (src, dst) in moves {
+            assert!(src.max(dst) + len <= buf.len, "copy past the end of a GPU buffer");
+            encoder.copy_buffer_to_buffer(&buf.buf, bytes(src), &scratch.buf, 0, bytes(len));
+            encoder.copy_buffer_to_buffer(&scratch.buf, 0, &buf.buf, bytes(dst), bytes(len));
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
     /// Waits for queued work and copies elements `offset..offset + out.len()` into `out`.
     ///
     /// Also returns any asynchronous error raised by work submitted before it (see
@@ -2217,6 +2241,21 @@ mod tests {
         }
         let mut batch = ctx.batch();
         assert!(batch.kv_store(&kb, &vb, &kb, &vb, 0, 1, 33, KvFormat::Q8, map).is_err());
+    }
+
+    #[test]
+    fn copies_within_a_buffer() {
+        let Some(ctx) = gpu() else { return };
+        let x: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let buf = ctx.upload(&x, "x").unwrap();
+        let scratch = ctx.zeros(4, "scratch").unwrap();
+        // The second move overlaps itself, and the third reads what the first wrote.
+        ctx.copy_within(&buf, &scratch, 3, [(0, 10), (4, 5), (10, 17)]);
+        let mut want = x;
+        want.copy_within(0..3, 10);
+        want.copy_within(4..7, 5);
+        want.copy_within(10..13, 17);
+        assert_eq!(read_all(ctx, &buf), want);
     }
 
     #[test]
