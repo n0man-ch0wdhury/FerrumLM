@@ -70,7 +70,7 @@ run: many are a prompt, one is a token to decode, none means that there are logi
   OpenAI's clients retry.
 
 Measured on an RTX 2050 with an f16 KV-cache and a context of 4,096, four chats of 150 tokens
-sent together:
+sent together (before the faster decode attention of [docs/09](09-quantization-and-long-context.md) §1):
 
 | Model | `--parallel 1` | `--parallel 4` | Last chat's first token |
 | --- | --- | --- | --- |

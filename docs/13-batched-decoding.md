@@ -36,7 +36,8 @@ to the token ids:
 | `kv_store_rows` | the cache row for its key and value |
 | `attention_rows` | both: the sequence's rows end at that one, and there are position + 1 of them |
 
-They share their code with `rope`, `kv_store` and `attention`. Because everything that changes
+They share their code with `rope`, `kv_store` and `attention`. Heads of at most 64 values take
+`attention_decode_rows`, the faster kernel of [docs/09](09-quantization-and-long-context.md) §1. Because everything that changes
 between steps is in the table and the ids, a batch replays its recorded plan without updating
 it. There is one plan per batch size.
 
@@ -61,13 +62,11 @@ RTX 2050, f16 KV-cache, greedy, 64 steps, all sequences with a prompt of the giv
 
 | Model | Prompt | 1 | 2 | 4 | 8 | 16 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Llama 3.2 1B, q8 | 200 | 58 tok/s | 103 | 180 | 197 | 194 |
-| Llama 3.2 1B, q8 | 1,500 | 39 tok/s | 69 | 94 | 112 | 113 |
-| Qwen2.5 0.5B, f16 | 200 | 75 tok/s | 118 | 213 | 267 | 294 |
-| Qwen2.5 0.5B, f16 | 1,500 | 41 tok/s | 70 | 125 | 141 | 168 |
+| Llama 3.2 1B, q8 | 200 | 62 tok/s | 112 | 202 | 218 | 212 |
+| Llama 3.2 1B, q8 | 1,500 | 57 tok/s | 97 | 163 | 178 | 175 |
+| Qwen2.5 0.5B, f16 | 200 | 90 tok/s | 133 | 245 | 308 | 327 |
+| Qwen2.5 0.5B, f16 | 1,500 | 75 tok/s | 116 | 203 | 248 | 271 |
 
-These are totals over all sequences. With 200-token prompts, four sequences together are about
-three times as fast as one, and each still gets 45 tok/s (Llama) or 53 (Qwen). From there on,
-more sequences mostly divide the same total, because the weights are read once per 4 rows. With
-long prompts attention takes a larger share, which grows with every sequence, so the gain is
-smaller.
+These are totals over all sequences. Four sequences together are about three times as fast as one,
+and with 200-token prompts each still gets 51 tok/s (Llama) or 61 (Qwen). From there on, more
+sequences mostly divide the same total, because the weights are read once per 4 rows.
