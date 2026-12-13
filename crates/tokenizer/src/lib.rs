@@ -365,11 +365,7 @@ impl ByteLevelBpeTokenizer {
                 for piece in i.split_added(text) {
                     match piece {
                         hf::Piece::Added(id) => ids.push(id),
-                        hf::Piece::Text(t) if i.nfc && !unicode_normalization::is_nfc(t) => {
-                            let normalized: String = unicode_normalization::UnicodeNormalization::nfc(t).collect();
-                            self.encode_text(&normalized, &mut ids)
-                        }
-                        hf::Piece::Text(t) => self.encode_text(t, &mut ids),
+                        hf::Piece::Text(t) => self.encode_plain(t, &mut ids),
                     }
                 }
             }
@@ -378,6 +374,20 @@ impl ByteLevelBpeTokenizer {
             ids.push(self.eos_id());
         }
         ids
+    }
+
+    /// Appends the encoding of `text` to `ids`, treating it as plain text throughout: where
+    /// [`Self::encode`] turns a special token's text (`<|im_end|>`) into that token, this
+    /// encodes its characters. Use it for text from outside, which must not be able to write
+    /// control tokens.
+    pub fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) {
+        match &self.layout {
+            Layout::Imported(i) if i.nfc && !unicode_normalization::is_nfc(text) => {
+                let normalized: String = unicode_normalization::UnicodeNormalization::nfc(text).collect();
+                self.encode_text(&normalized, ids)
+            }
+            _ => self.encode_text(text, ids),
+        }
     }
 
     /// Pre-tokenizes `text` and appends the BPE encoding of every pre-token to `ids`.

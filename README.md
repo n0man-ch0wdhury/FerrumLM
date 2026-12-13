@@ -16,7 +16,8 @@ Qwen2.5 and Llama 3.2 from their Hugging Face files:
 | KV paging      | `ferrum-kv`         | Fixed page pool, per-sequence page tables, `Q8_0` pages, attention over pages |
 | Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O, Hugging Face Llama/Qwen2 import |
 | Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, sampling, chat templates |
-| Interface      | `ferrum-cli`        | `train-tok`, `tokenize`, `pretrain`, `eval`, `chat`, `bench`                 |
+| Serving        | `ferrum-serve`      | OpenAI-compatible HTTP API with streaming, stop sequences and prefix reuse  |
+| Interface      | `ferrum-cli`        | `train-tok`, `tokenize`, `pretrain`, `eval`, `chat`, `serve`, `bench`        |
 
 ## Run a pretrained model
 
@@ -35,6 +36,15 @@ without an f32 copy in memory, so SmolLM2-1.7B runs on a 4 GB GPU in `q8` or `q4
 models get their ChatML or Llama 3 prompt automatically (`--chat-template`, `--system`).
 Supported models, the conversions and how they were verified:
 [docs/08](docs/08-pretrained-models.md).
+
+`serve` takes the same options and answers OpenAI-compatible requests
+([docs/10](docs/10-serving.md)):
+
+```bash
+cargo run --release -p ferrum-cli -- serve --model $M
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
+```
 
 ## Train your own
 
@@ -98,6 +108,7 @@ ferrum-cli
  ├── tokenizer
  ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
+ ├── serve ──▶ infer
  └── infer ──▶ model ──▶ tensor ──▶ gpu
        ├────▶ kv ──▶ model, quant
        ├────▶ quant
@@ -205,6 +216,7 @@ lavapipe (with and without subgroups), a build on the minimum Rust (1.90), Windo
 7. [GPU Backend](docs/07-gpu-backend.md)
 8. [Running Pretrained Models](docs/08-pretrained-models.md)
 9. [Quantization & Long Context](docs/09-quantization-and-long-context.md)
+10. [Serving over HTTP](docs/10-serving.md)
 
 ## License
 

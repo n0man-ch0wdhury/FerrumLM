@@ -1,0 +1,20 @@
+[package]
+name = "ferrum-serve"
+description = "HTTP server with OpenAI-compatible completion endpoints over an InferenceEngine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ferrum-infer.workspace = true
+ferrum-tensor.workspace = true
+ferrum-tokenizer.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
+
+[dev-dependencies]
+ferrum-model.workspace = true
