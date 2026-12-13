@@ -121,10 +121,19 @@ const GEMV_COLS: usize = 32;
 /// Rows per workgroup of the few-row product (`RT` in `gemv_rows.wgsl`).
 const GEMV_ROWS: usize = 4;
 
-/// Products of 2 up to this many rows take the few-row kernel rather than the tiled one,
-/// which always does the work of 64 rows. (Measured with `examples/rows_bench.rs`: the tiled
-/// kernel catches up at about 17 rows in f16, and later in q8 and q4.)
-const GEMV_ROWS_MAX: usize = 16;
+/// Up to how many rows the few-row kernel beats the tiled one, which always does the work of 64:
+/// for a product that has no more, and for those left over after full tiles, which would only
+/// make a larger tiled product a little larger. The few-row kernel reads the weights once per 4
+/// rows, so it lasts longer the smaller they are. (Measured with `examples/rows_bench.rs` on
+/// the weight shapes of three models.)
+fn few_rows_max(format: WeightFormat) -> (usize, usize) {
+    match format {
+        WeightFormat::F32 => (12, 8),
+        WeightFormat::F16 => (20, 8),
+        WeightFormat::Q8 => (32, 24),
+        WeightFormat::Q4 | WeightFormat::Q4G16 => (44, 36),
+    }
+}
 
 /// Output columns per fused decode workgroup (`CT · 8` in `decode.wgsl`).
 const FUSED_DECODE_GROUP_COLUMNS: usize = 32;
@@ -1048,7 +1057,15 @@ pub trait Kernels: KernelSink {
                 format.name()
             )));
         }
-        let few_rows = dims.m > 1 && dims.m <= GEMV_ROWS_MAX && !dims.a_trans;
+        let (few, left_over) = few_rows_max(format);
+        let rest = dims.m % TILE;
+        if dims.m > TILE && (1..=left_over).contains(&rest) && dims.batch == 1 && !dims.a_trans && !dims.b_trans {
+            let full = dims.m - rest;
+            self.matmul_weights(&MatmulDims { m: full, ..*dims }, a, b, c, format)?;
+            let (a, c) = ((a.0, a.1 + full * dims.k), (c.0, c.1 + full * dims.n));
+            return self.matmul_weights(&MatmulDims { m: rest, ..*dims }, a, b, c, format);
+        }
+        let few_rows = dims.m > 1 && dims.m <= few && !dims.a_trans;
         if (dims.m == 1 || few_rows) && dims.batch == 1 && !dims.b_trans {
             let params = params8([
                 dims.k as u32,
@@ -1637,8 +1654,8 @@ mod tests {
     #[test]
     fn weight_format_matmuls_match_f32_math_on_decoded_weights() {
         let Some(ctx) = gpu() else { return };
-        // m = 1 takes the GEMV kernel, a few rows theirs, and more the tiled one. Ragged shapes cover partial
-        // quantization groups, padded rows and both halves of a packed f16 word; a matrix
+        // m = 1 takes the GEMV kernel, a few rows theirs, and more the tiled one. Ragged shapes
+        // cover partial quantization groups, padded rows and both halves of a packed f16 word; a matrix
         // encoded after another exercises non-zero offsets.
         for format in WeightFormat::ALL {
             for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (4, 384, 1024), (70, 129, 65)] {
@@ -1676,6 +1693,44 @@ mod tests {
         let mut got = vec![0.0f32; words.len()];
         ctx.read(&ctx.upload_f16(&b, "b16").unwrap(), 0, &mut got).unwrap();
         assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), words);
+    }
+
+    /// Row counts on both sides of every switch between the kernels, alone and after full tiles,
+    /// with offsets, storing and accumulating.
+    #[test]
+    fn every_number_of_rows_takes_a_kernel_that_covers_it() {
+        let Some(ctx) = gpu() else { return };
+        let (k, n, x_off, c_off) = (45, 70, 3, 5);
+        for format in WeightFormat::ALL {
+            let (few, left_over) = few_rows_max(format);
+            assert!(left_over <= few && few < TILE, "{format:?}: the rest must fit the few-row kernel");
+            let w = pseudo(k * n, 2);
+            let mut words = Vec::new();
+            let w_off = format.encode(&w, k, n, &mut words);
+            let w = format.decode(&words, w_off, k, n);
+            let wb = ctx.upload_u32(&words, "w").unwrap();
+            let after = [1, 2, left_over, left_over + 1].map(|r| TILE + r);
+            let rows = [1, 2, few - 1, few, few + 1, TILE - 1, TILE].into_iter().chain(after);
+            for m in rows.chain([2 * TILE, 2 * TILE + 3]) {
+                let (x, c) = (pseudo(x_off + m * k, 1), pseudo(c_off + m * n + 7, 3));
+                let xb = ctx.upload(&x, "x").unwrap();
+                for accumulate in [false, true] {
+                    let cb = ctx.upload(&c, "c").unwrap();
+                    let dims = MatmulDims::single(m, k, n, false, false, accumulate);
+                    let mut batch = ctx.batch();
+                    batch.matmul_weights(&dims, (&xb, x_off), (&wb, w_off), (&cb, c_off), format).unwrap();
+                    batch.submit();
+                    let mut want = c.clone();
+                    for (i, v) in want[c_off..c_off + m * n].iter_mut().enumerate() {
+                        let row = &x[x_off + i / n * k..][..k];
+                        let sum: f32 = row.iter().enumerate().map(|(q, x)| x * w[q * n + i % n]).sum();
+                        *v = if accumulate { *v + sum } else { sum };
+                    }
+                    let what = format!("{format:?}, {m} rows, accumulate {accumulate}");
+                    assert_close(&read_all(ctx, &cb), &want, 1e-3, &what);
+                }
+            }
+        }
     }
 
     #[test]
