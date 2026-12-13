@@ -16,7 +16,8 @@ this is checked token by token when they are paired.
 
 Both KV-caches hold every token so far except the newest.
 
-1. The draft model generates `k` tokens, one at a time (`--draft-tokens`, default 3).
+1. The draft model generates `k` tokens, one at a time. `--draft-tokens` sets `k`; without it, the
+   engine chooses (§5).
 2. The target model runs the newest known token and the `k` proposals in one pass, which
    gives `k + 1` rows of logits (`InferenceEngine::extend_into`).
 3. The proposals are checked in order. The first one rejected is replaced, and those after it
@@ -40,6 +41,8 @@ top-k and top-p. A proposal `x` drawn from `q` is accepted with probability
 The accepted part contributes `min(p, q)` to each token and the replacement exactly what is
 missing, `p − min(p, q)`, so the result has distribution `p` (Leviathan et al., 2023). The
 random numbers are used differently, so a seed gives another text than it does without a draft.
+When the engine chooses `k`, the choice depends on measured times, so the same seed can even give
+another text each time. With `--draft-tokens` it does not.
 
 Tests compare greedy output with plain decoding on all three backends, with a draft that is
 always right and one that is nearly always wrong, up to the end of the context. They also
@@ -141,15 +144,55 @@ A 12-thread laptop CPU, 120 tokens, `k = 3`, short prompts:
 | 360M, f32 | story | 15.5 tok/s | 9.7 tok/s | −37% | 47% |
 | 360M, f32 | code | 15.4 tok/s | 13.8 tok/s | −10% | 79% |
 
-### When to use it
+### When to use a fixed `k`
 
 | Case | Recommendation |
 | --- | --- |
-| 1.7B on the GPU, short prompt | Yes, with the default `k = 3`: +25% on prose, +86% on code |
+| 1.7B on the GPU, short prompt | Yes, `k = 3`: +25% on prose, +86% on code |
 | 1.7B on the GPU, long prompt, code | Yes, if the answer has more than about 200 tokens |
 | 1.7B on the GPU, long prompt, prose | Hardly: `k = 1` gains 12%, and only pays off in long answers |
 | 360M on the GPU | No. At best 10% faster, on code |
 | CPU | Only for code with a large target in `q8_0` |
 
-**Limits.** `k` is fixed rather than adapted to the acceptance rate. `ferrum-cli serve` does
-not use a draft model yet. Both models take GPU memory, and both use the same formats.
+## 5. Choosing `k` while generating
+
+The best `k` depends on the models, the device, the length of the context and the text, so by
+default the engine finds it (`crates/infer/src/draft_length.rs`). If a proposal is accepted with
+probability `a`, a round of `k` yields `1 + a + … + a^k` tokens, for `k` draft steps and one pass of
+the target. The engine keeps running estimates of `a` and of these times, and takes the fastest of
+`k` = 0, 1, 2, 3 and 7. With `k = 0` it decodes without the draft.
+
+* **Start.** Two rounds with 3 proposals and two without give the first estimates. Times of other
+  lengths are interpolated until they are measured.
+* **Coming back.** Without proposals there is nothing to accept or reject, so the engine would never
+  notice that the text has become predictable. After 15, 60 and then every 240 such rounds, the draft
+  catches up with the text in one pass, or a few. Its logits show what it would have proposed for
+  each token. The mean of `min(1, q/p)` over the tokens is an unbiased estimate of `a`, and one pass
+  gives up to 64 samples of it.
+* **Cost.** Catching up is not free. With a draft that never pays, this costs about 5 to 10%.
+
+Same setup as in §4, tok/s; "best fixed" is the best of the `k` above, or plain decoding:
+
+| Target, GPU | Prompt | Plain | Best fixed | Chosen by the engine |
+| --- | --- | --- | --- | --- |
+| 1.7B, q8 | story | 48 | 59 | 59 |
+| 1.7B, q8 | code | 47 | 89 | 88 |
+| 1.7B, q8 | long, story | 34 | 37 | 36 |
+| 1.7B, q8 | long, code | 35 | 47 | 45 |
+| 360M, f16 | story | 104 | 104 (plain) | 95 |
+| 360M, f16 | code | 104 | 113 | 104 |
+| 360M, f16 | long, story | 64 | 64 (plain) | 59 |
+| 360M, f16 | long, code | 67 | 67 (plain) | 60 |
+
+On the CPU, the 1.7B model in `q4_0` writes the story at about 15 tok/s (plain 14.5 to 16.8, `k = 3`
+8.9 to 10.5).
+
+So the engine keeps nearly all of the gain where there is one, and limits the loss to about 10%
+where there is none. A fixed `k = 3` loses up to 37% there, and `k = 7` up to 57%. If you know that a
+pair of models pays, `--draft-tokens 3` is slightly faster.
+
+The tests run the chooser against simulated times, with every share of accepted proposals and with
+text that changes.
+
+**Limits.** The draft model processes the prompt even if it is not used afterwards. `ferrum-cli
+serve` does not use a draft model yet. Both models take GPU memory, and both use the same formats.

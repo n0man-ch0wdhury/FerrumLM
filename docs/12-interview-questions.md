@@ -665,7 +665,8 @@ remainder makes the sum equal `p`.
 How much cheaper the draft is, and how often it is right. A 135M draft made a 1.7B target 86%
 faster on code. With a 360M target, only about twice as slow as the draft, it lost 22% on prose.
 The context matters too: every checked token reads the whole history for itself, so with a prompt
-of 3,000 tokens the gain on code fell to 33%.
+of 3,000 tokens the gain on code fell to 33%. The engine here measures both the times and the share
+of accepted proposals, and stops using the draft where plain decoding is faster.
 
 **140. Why not simply propose more tokens?**
 A proposal only counts if all before it were accepted, so each further one is less likely to
