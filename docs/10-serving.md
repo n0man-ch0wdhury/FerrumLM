@@ -52,6 +52,7 @@ steps.
 ```text
 step:  start waiting requests on free sequences
        sample a token for every request whose logits are ready, and send its text
+       find KV-cache pages for every request, the oldest first
        run the new tokens of all of them in one GPU pass
        process up to 64 tokens of the prompts of the others (512 if nothing is generating)
 ```
@@ -63,22 +64,34 @@ run: many are a prompt, one is a token to decode, none means that there are logi
   would move. In parts of 64, the size of the kernels' tiles, the others continue, slower. The
   oldest prompt goes first.
 * **How many.** `--parallel` defaults to 4 on the GPU, as more mostly divide the same
-  throughput. Each reserves a KV-cache for the whole context. If the default does not fit the
-  GPU, the server tries 2, then 1. On the CPU the default is 1, because several gain no speed
-  there.
+  throughput. On the CPU the default is 1, because several gain no speed there.
+* **Memory.** On the GPU the requests share a pool of KV-cache pages
+  ([docs/09](09-quantization-and-long-context.md) §4) and take what their length needs. By
+  default the pool holds a whole context for each request, or as many contexts as fit the GPU;
+  `--kv-tokens` sets its size.
+* **When the pool is empty,** the conversations kept from finished requests go first, the one idle
+  for the longest time before the others. Then the youngest running request gives up its pages.
+  It loses no output: it processes its tokens again once there is room. While a request waits for
+  memory, younger ones do not start, and the pool holds at least one context. The oldest
+  request can therefore always finish. A test runs requests through a pool that is too small and
+  compares their output with that of a large one.
 * **Queue.** Up to `--max-queue` more requests wait. Any beyond get a 503 at once, which
   OpenAI's clients retry.
 
 Measured on an RTX 2050 with an f16 KV-cache and a context of 4,096, four chats of 150 tokens
-sent together (before the faster decode attention of [docs/09](09-quantization-and-long-context.md) §1):
+sent together:
 
 | Model | `--parallel 1` | `--parallel 4` | Last chat's first token |
 | --- | --- | --- | --- |
-| Qwen2.5 0.5B, f16 | 81 tok/s | 222 tok/s | 5.6 s → 0.13 s |
-| Llama 3.2 1B, q8 | 60 tok/s | 178 tok/s | 7.5 s → 0.38 s |
+| Qwen2.5 0.5B, f16 | 87 tok/s | 232 tok/s | 5.2 s → 0.13 s |
+| Llama 3.2 1B, q8 | 61 tok/s | 185 tok/s | 7.4 s → 0.38 s |
 
 While a prompt of about 2,000 tokens was processed, a running chat went on at about 9 (Qwen) and
 6 tok/s (Llama), and never paused for more than 0.12 and 0.18 s.
+
+SmolLM2 1.7B (q8) has room for only two contexts of 4,096 tokens on this GPU. They are enough to
+run four such chats at once, at 141 tok/s in total. Llama with `--kv-tokens 4096`, a quarter of the
+default pool, is as fast as with all of it (185 tok/s) and uses 0.5 GB less GPU memory.
 
 A greedy request can give another text than it did before. Whether its prompt was cached, and
 which requests ran beside it, decide which kernels compute it, and their rounding differs. One
@@ -110,7 +123,8 @@ Measured with Qwen2.5-0.5B (f16 weights, f16 KV-cache) on an RTX 2050:
 | First turn | 2,583 tokens | 3 | 2.9 s |
 | Second turn | 2,624 tokens | 2,608 | 0.9 s |
 
-Each sequence keeps its tokens after a request, so up to `--parallel` conversations stay cached.
+Each sequence keeps its tokens after a request, so up to `--parallel` conversations stay cached while
+the pool has room for them.
 A new request takes the free sequence that shares the most with its prompt, if that is at least
 half of what the sequence holds. Otherwise it takes the one that has been idle the longest.
 Without that limit, the few tokens every chat begins with would be enough for a new

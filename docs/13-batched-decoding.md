@@ -10,7 +10,7 @@ How `ferrum-cli serve` schedules requests on it is in [docs/10](10-serving.md) �
 ## 1. Several sequences in one engine
 
 ```rust
-let mut engine = engine.with_sequences(4)?;   // a KV-cache for each, forgets what was cached
+let mut engine = engine.with_sequences(4)?;   // room for 4 contexts; forgets what was cached
 engine.select(2);                              // the other methods now work on sequence 2
 engine.prefill_reusing(&prompt);               // or `extend`, to process a prompt in parts
 engine.decode_batch(&[(0, a), (2, b)]);        // a token each, in one pass
@@ -21,23 +21,24 @@ Each sequence has its own tokens, logits and KV-cache positions. All earlier met
 selected sequence, so an engine with one sequence behaves as before. Sequences join and leave
 freely: a batch is simply the list of those that take a step now, at whatever lengths they have.
 
-The KV-cache is `[layer, sequence, position]`, with room for the whole context in every
-sequence. Its memory is therefore `n` times that of one, used or not.
+On the GPU the sequences share one pool of KV-cache pages
+([docs/09](09-quantization-and-long-context.md) §4). `with_sequences(n)` makes it large enough for
+`n` whole contexts. `with_kv_pool(n, tokens)` sets its size, and `reserve(len)` then tells whether a
+sequence can grow.
 
 ## 2. One pass on the GPU
 
 The matrix products do not care which sequence a row belongs to. Three kernels do, since each
 token has its own position and its own history. They read both from a table that is written next
-to the token ids:
+to the token ids, and use the same table for the tokens of a single sequence:
 
 | Kernel | Takes from the table |
 | --- | --- |
-| `rope_rows` | the token's position |
-| `kv_store_rows` | the cache row for its key and value |
-| `attention_rows` | both: the sequence's rows end at that one, and there are position + 1 of them |
+| `rope` | the token's position |
+| `kv_store` | the cache row for its key and value |
+| attention | the position, up to which it reads, and the sequence's page table |
 
-They share their code with `rope`, `kv_store` and `attention`. Heads of at most 64 values take
-`attention_decode_rows`, the faster kernel of [docs/09](09-quantization-and-long-context.md) §1. Because everything that changes
+Because everything that changes
 between steps is in the table and the ids, a batch replays its recorded plan without updating
 it. There is one plan per batch size.
 
@@ -49,8 +50,8 @@ there is no gain. If the GPU fails, every sequence is rebuilt on the CPU from it
 
 ## 3. Tests
 
-* The table-driven kernels give the same bits as the ordinary ones run on one token at a time,
-  in every cache format.
+* Tokens of five sequences in one pass match an `f64` reference, in every cache format, and change
+  no other cache row.
 * 20 sequences of unequal length, in batches whose members change, with a rewind and a sequence
   that starts over, match an engine that holds only that sequence. This runs on the CPU with f32
   and quantized weights, on the GPU in three combinations of formats, with and without Q, K and

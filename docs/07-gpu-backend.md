@@ -126,12 +126,13 @@ little. The CPU-side work bounds the rest: even free matmuls would give at most 
 weights (f32):                 norms (and Q/K/V biases) of each layer | final norm | RoPE cos | RoPE sin
 projections (weight format):   embed^T | per layer Wq Wk Wv Wo W_gate W_up W_down | lm_head
                                (embed^T and lm_head in the head format; one copy when tied)
-k_cache, v_cache:              [L, T_max, H_kv, d_head]
-activations (cap tokens):      x, xn, q, att, proj, gate, up, ids
+k_cache, v_cache:              [L, pages · 256, H_kv, d_head]
+kv_pages:                      page table of each sequence (docs/09 §4)
+activations (cap tokens):      x, xn, q, att, proj, gate, up, ids, tokens (position, cache row, page table)
 logits:                        [V]
 ```
 
-Per forward pass, only token ids go up (`n × 4` bytes) and one logits row comes down
+Per forward pass, only token ids and their places go up (`n × 20` bytes) and one logits row comes down
 (`V × 4` bytes).
 
 The runner reads the model through `ferrum_model::WeightSource`, one parameter at a time,
@@ -149,12 +150,11 @@ decode kernels need.
 | `rms_norm` | one 256-wide workgroup per row, `wg_sum` reduction |
 | `gemv` (decode, `m = 1`; `gemv.wgsl`) | 4 column threads × 8 columns each, 64 contiguous k-runs per workgroup, shared-memory reduction |
 | SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
-| `rope` | one invocation per rotated pair, in place |
-| `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over cache rows `0..=pos` in tiles of 256 keys with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
+| `rope` | one invocation per rotated pair, in place; each token's position comes from `tokens` |
+| `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over positions `0..=pos` in tiles of 256 keys, a page each, with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
 | `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 5 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 64 keys ([docs/09](09-quantization-and-long-context.md) §1) |
-| `attention_decode`, `attention_decode_rows` (`attention_decode.wgsl`, per KV format) | the same for up to 4 tokens, or tokens of different sequences: every lane works on the values too, loading 4 at a time ([docs/09](09-quantization-and-long-context.md) §1) |
-| `kv_store` (`attention.wgsl`) | new f32 K/V rows into an f16 or q8 cache |
-| `rope_rows`, `kv_store_rows`, `attention_rows` | as `rope`, `kv_store` and `attention`, for tokens of different sequences ([docs/13](13-batched-decoding.md)) |
+| `attention_decode` (`attention_decode.wgsl`, per KV format) | the same for up to 4 tokens, or tokens of different sequences: every lane works on the values too, loading 4 at a time ([docs/09](09-quantization-and-long-context.md) §1) |
+| `kv_store` (`attention.wgsl`) | new f32 K/V rows into their cache rows, in the cache's format |
 | `silu_mul`, `add_assign` | one invocation per element |
 
 **Fused decode kernels (`decode.wgsl`).** A single-token step does not use the table above

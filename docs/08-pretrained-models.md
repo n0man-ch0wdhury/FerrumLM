@@ -45,8 +45,8 @@ refused rather than loaded approximately, so a model that loads produces the ref
 model's output.
 
 The context is `--max-seq-len` (default 2048, capped at the model's own). Hugging Face
-models often declare 32k or more, but the KV-cache is allocated for the whole context up
-front, so it is chosen rather than taken from the model. Attention itself has no length
+models often declare 32k or more, but the KV-cache has room for the whole context from
+the start, so it is chosen rather than taken from the model. Attention itself has no length
 limit; `--kv-cache f16` or `q8` makes long contexts two or four times cheaper
 ([docs/09](09-quantization-and-long-context.md)).
 
