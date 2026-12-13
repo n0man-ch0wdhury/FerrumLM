@@ -1008,10 +1008,8 @@ impl InferenceEngine {
             // The GPU embed kernel does not range-check ids, so reject them on the host.
             panic!("token id {bad} out of range for vocabulary of {vocab}");
         }
-        if start_pos == 0 {
-            self.history.clear();
-        }
-        debug_assert_eq!(self.history.len(), start_pos);
+        debug_assert!(self.history.len() >= start_pos);
+        self.history.truncate(start_pos);
         self.history.extend_from_slice(tokens);
 
         let Self { model, logits, backend, history, .. } = self;
@@ -1056,9 +1054,7 @@ impl InferenceEngine {
         tokens: &[u32],
         start_pos: usize,
     ) {
-        if start_pos == 0 {
-            cache.reset();
-        }
+        cache.truncate(start_pos);
         // The slice kernel path is the CPU backend: keep its matmuls on the CPU.
         with_device(Device::Cpu, || model.forward_cached(tokens, start_pos, cache, scratch, logits));
         cache.advance(tokens.len());
@@ -1072,6 +1068,30 @@ impl InferenceEngine {
 
     /// [`Self::prefill`] without copying the logits out.
     pub fn prefill_into(&mut self, prompt_tokens: &[u32]) -> &[f32] {
+        self.check_prompt(prompt_tokens);
+        self.run(prompt_tokens, 0);
+        &self.logits
+    }
+
+    /// [`Self::prefill_into`], keeping the KV-cache rows of the longest prefix that
+    /// `prompt_tokens` shares with the tokens already in the cache, and running only the
+    /// rest. The next turn of a conversation then costs its new tokens, not its whole
+    /// history. Returns the number of tokens reused; the logits are in [`Self::logits`].
+    pub fn prefill_reusing(&mut self, prompt_tokens: &[u32]) -> usize {
+        self.check_prompt(prompt_tokens);
+        let shared = prompt_tokens.iter().zip(&self.history).take_while(|(a, b)| a == b).count();
+        // The last token always runs: its logits are the result.
+        let reused = shared.min(prompt_tokens.len() - 1);
+        self.run(&prompt_tokens[reused..], reused);
+        reused
+    }
+
+    /// The logits of the last position that ran.
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    fn check_prompt(&self, prompt_tokens: &[u32]) {
         assert!(!prompt_tokens.is_empty(), "prefill needs at least one token");
         assert!(
             prompt_tokens.len() <= self.max_seq_len(),
@@ -1079,8 +1099,6 @@ impl InferenceEngine {
             prompt_tokens.len(),
             self.max_seq_len()
         );
-        self.run(prompt_tokens, 0);
-        &self.logits
     }
 
     /// Runs one token at `pos` (must equal the cache position), appends its K/V and returns
@@ -1701,6 +1719,37 @@ mod tests {
     }
 
     /// A context past the old 2048-token limit of the GPU attention kernel, GPU against CPU.
+    /// A second prompt sharing a prefix with the first (and diverging inside the cache) gives
+    /// the logits of a fresh prefill, on every backend and cache format.
+    #[test]
+    fn prefill_reuses_a_shared_prefix() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 96).unwrap();
+        let id = |i: usize| ((i * 31 + 7) % cfg.vocab_size) as u32;
+        let first: Vec<u32> = (0..40).map(id).collect();
+        let mut second: Vec<u32> = first[..25].to_vec();
+        second.extend((0..10).map(|i| id(i + 100)));
+        let devices =
+            if device::gpu_for_test("prefix reuse") { vec![Device::Cpu, Device::Gpu] } else { vec![Device::Cpu] };
+        for device in devices {
+            for kv in KvFormat::ALL {
+                let mut e =
+                    InferenceEngine::on_device(model.clone(), ByteLevelBpeTokenizer::new(), Sampler::greedy(), device)
+                        .with_kv_format(kv)
+                        .unwrap();
+                let want = e.prefill(&second);
+                assert_eq!(e.prefill_reusing(&first), 25, "{device:?} {kv:?}");
+                e.decode_step(3, 40);
+                assert_eq!(e.prefill_reusing(&second), 25, "{device:?} {kv:?}");
+                assert_eq!(e.pos(), second.len());
+                let d = max_diff(&[e.logits().to_vec()], std::slice::from_ref(&want));
+                assert!(d < 1e-3, "{device:?} {kv:?}: {d}");
+                // The same prompt again: all but its last token is reused.
+                assert_eq!(e.prefill_reusing(&second), second.len() - 1);
+            }
+        }
+    }
+
     /// In one pass, this prompt's FFN activations (2,100 × 8,192) would need more workgroups
     /// than a dispatch may have, and the engine would leave the GPU.
     #[test]

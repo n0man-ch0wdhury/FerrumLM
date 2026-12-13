@@ -537,15 +537,7 @@ fn eval(a: EvalArgs) -> Result<()> {
 fn chat(a: ChatArgs) -> Result<()> {
     let mut engine = a.model.engine(|| Sampler::new(a.temp, a.top_k, a.top_p, a.seed), &a.precision)?;
     let tok = engine.tokenizer();
-    let template = match a.chat_template.as_str() {
-        "auto" => ChatTemplate::detect(tok),
-        "none" => None,
-        name => {
-            let t = ChatTemplate::ALL.into_iter().find(|t| t.name() == name).expect("clap restricts the names");
-            ensure!(t.fits(tok), "--chat-template {name}: the tokenizer lacks its special tokens");
-            Some(t)
-        }
-    };
+    let template = ChatTemplate::select(&a.chat_template, tok).map_err(anyhow::Error::msg)?;
     ensure!(a.system.is_none() || template.is_some(), "--system needs a chat template");
     let prompt = match template {
         Some(t) => {

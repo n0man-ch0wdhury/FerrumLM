@@ -418,6 +418,7 @@ dependencies = [
  "ferrum-tokenizer",
  "half",
  "rand",
+ "serde_json",
 ]
 
 [[package]]
