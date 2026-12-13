@@ -402,6 +402,11 @@ impl ProjChunks {
     }
 }
 
+/// Most tokens the GPU runs in one pass. A longer prompt runs as several passes over the
+/// KV-cache, which bounds the activation buffers and keeps every dispatch below the device's
+/// workgroup limit (65,535, or an FFN activation of 16.7M values) at any prompt length.
+const GPU_PREFILL_CHUNK: usize = 512;
+
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
 /// stay in device memory; only token ids go up and the last position's logits come back.
 struct GpuRunner {
@@ -699,12 +704,13 @@ impl GpuRunner {
             return Err(GpuError::Device("injected test failure".into()));
         }
         let n = tokens.len();
-        if n > self.act.cap {
-            self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
+        let pass = n.min(GPU_PREFILL_CHUNK);
+        if pass > self.act.cap {
+            self.act = GpuActivations::new(self.ctx, &self.cfg, pass)?;
             self.decode_plan = None; // its bind groups reference the old buffers
         }
-        self.ctx.write_u32(&self.act.ids, 0, tokens);
         if n == 1 {
+            self.ctx.write_u32(&self.act.ids, 0, tokens);
             let plan = match self.decode_plan.take() {
                 Some(mut plan) => {
                     plan.update(self.ctx, |u| self.record(u, 1, start_pos))?;
@@ -715,8 +721,13 @@ impl GpuRunner {
             plan.run(self.ctx);
             self.decode_plan = Some(plan);
         } else {
-            // One-off plan: a single compute pass and one parameter buffer for the prompt.
-            GpuPlan::build(self.ctx, |b| self.record(b, n, start_pos))?.run(self.ctx);
+            // One-off plans: a single compute pass and one parameter buffer per chunk. Each
+            // chunk attends to the cache rows the earlier ones wrote.
+            for (i, chunk) in tokens.chunks(GPU_PREFILL_CHUNK).enumerate() {
+                self.ctx.write_u32(&self.act.ids, 0, chunk);
+                let pos = start_pos + i * GPU_PREFILL_CHUNK;
+                GpuPlan::build(self.ctx, |b| self.record(b, chunk.len(), pos))?.run(self.ctx);
+            }
         }
         self.ctx.read(&self.logits, 0, &mut logits_out[..self.cfg.vocab_size])
     }
@@ -1690,6 +1701,33 @@ mod tests {
     }
 
     /// A context past the old 2048-token limit of the GPU attention kernel, GPU against CPU.
+    /// In one pass, this prompt's FFN activations (2,100 × 8,192) would need more workgroups
+    /// than a dispatch may have, and the engine would leave the GPU.
+    #[test]
+    fn gpu_runs_long_prompts_in_chunks() {
+        if !device::gpu_for_test("the chunked prefill check") {
+            return;
+        }
+        let cfg = ModelConfig { max_seq_len: 2200, ffn_dim: 8192, n_layers: 1, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg.clone(), 97).unwrap();
+        let ids: Vec<u32> = (0..2102).map(|i| ((i * 31 + 7) % cfg.vocab_size) as u32).collect();
+        let engine = |device| {
+            InferenceEngine::on_device_with(
+                model.clone(),
+                ByteLevelBpeTokenizer::new(),
+                Sampler::greedy(),
+                device,
+                GpuWeights::F32,
+            )
+        };
+        let want = run_steps(&mut engine(Device::Cpu), &ids, 2100);
+        let mut gpu = engine(Device::Gpu);
+        let got = run_steps(&mut gpu, &ids, 2100);
+        assert_eq!(gpu.device(), Device::Gpu, "the engine fell back to the CPU");
+        let scale = want.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(max_diff(&got, &want) / scale < 2e-3, "{}", max_diff(&got, &want) / scale);
+    }
+
     #[test]
     fn gpu_attends_past_2048_tokens() {
         if !device::gpu_for_test("the long-context check") {
