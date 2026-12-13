@@ -11,7 +11,9 @@
 
 pub mod chat;
 
-use ferrum_model::{FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource};
+use ferrum_model::{
+    attend_contiguous, AttnShape, FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource,
+};
 use std::time::Instant;
 
 use ferrum_gpu::{
@@ -27,28 +29,55 @@ use rand::{RngExt, SeedableRng};
 // KV-cache
 // ---------------------------------------------------------------------------------------------
 
-/// Pre-allocated key/value cache. All memory is allocated once in [`KvCache::new`].
+enum KvStore {
+    /// `[layer][T_max · H_kv·d_head]` floats, plus one row of attention scores.
+    F32 { k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, scores: Vec<f32> },
+    /// A page pool sized for one sequence of `max_seq_len`, and that sequence.
+    Q8 { pool: Box<ferrum_kv::PagedKvCache>, seq: ferrum_kv::SequenceCache },
+}
+
+/// The CPU engine's key/value cache. All memory is allocated once at construction.
 pub struct KvCache {
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
+    store: KvStore,
     /// Number of valid positions (the next write position).
     pos: usize,
     max_seq_len: usize,
-    n_kv_heads: usize,
-    d_head: usize,
+    n_layers: usize,
+    kv_dim: usize,
 }
 
 impl KvCache {
-    /// Allocates `2 · n_layers` buffers of `max_seq_len · n_kv_heads · d_head` floats.
+    /// An f32 cache: `2 · n_layers` buffers of `max_seq_len · n_kv_heads · d_head` floats.
     pub fn new(cfg: &ModelConfig) -> Self {
+        Self::with_format(cfg, KvFormat::F32)
+    }
+
+    /// A cache in `format` (`F16` is kept as f32 on the CPU). `Q8` needs `H_kv·d_head` to be
+    /// a multiple of 32.
+    pub fn with_format(cfg: &ModelConfig, format: KvFormat) -> Self {
         let size = cfg.max_seq_len * cfg.kv_dim();
-        Self {
-            k_cache: (0..cfg.n_layers).map(|_| vec![0.0; size]).collect(),
-            v_cache: (0..cfg.n_layers).map(|_| vec![0.0; size]).collect(),
-            pos: 0,
-            max_seq_len: cfg.max_seq_len,
-            n_kv_heads: cfg.n_kv_heads,
-            d_head: cfg.d_head(),
+        let store = match format {
+            KvFormat::F32 | KvFormat::F16 => KvStore::F32 {
+                k: (0..cfg.n_layers).map(|_| vec![0.0; size]).collect(),
+                v: (0..cfg.n_layers).map(|_| vec![0.0; size]).collect(),
+                scores: vec![0.0; cfg.max_seq_len],
+            },
+            KvFormat::Q8 => KvStore::Q8 {
+                pool: Box::new(ferrum_kv::PagedKvCache::new(
+                    cfg.n_layers,
+                    cfg.kv_dim(),
+                    ferrum_kv::pages_for(cfg.max_seq_len),
+                )),
+                seq: ferrum_kv::SequenceCache::new(0, cfg.max_seq_len),
+            },
+        };
+        Self { store, pos: 0, max_seq_len: cfg.max_seq_len, n_layers: cfg.n_layers, kv_dim: cfg.kv_dim() }
+    }
+
+    pub fn format(&self) -> KvFormat {
+        match self.store {
+            KvStore::F32 { .. } => KvFormat::F32,
+            KvStore::Q8 { .. } => KvFormat::Q8,
         }
     }
 
@@ -65,7 +94,15 @@ impl KvCache {
 
     /// Forgets all cached positions (buffers are reused, not freed).
     pub fn reset(&mut self) {
-        self.pos = 0;
+        self.truncate(0);
+    }
+
+    /// Forgets positions `len..` (a rewind).
+    pub fn truncate(&mut self, len: usize) {
+        self.pos = self.pos.min(len);
+        if let KvStore::Q8 { pool, seq } = &mut self.store {
+            seq.truncate(len, pool.allocator());
+        }
     }
 
     /// Maximum number of positions.
@@ -78,26 +115,38 @@ impl KvCache {
         self.max_seq_len - self.pos
     }
 
-    /// Total bytes allocated: `2 · L · H_kv · d_head · T_max · 4`.
+    /// Bytes of one position across every layer, keys and values.
+    fn position_bytes(&self) -> usize {
+        match self.format() {
+            KvFormat::Q8 => ferrum_kv::PagedKvCache::page_bytes(self.n_layers, self.kv_dim) / ferrum_kv::PAGE_TOKENS,
+            _ => 2 * self.n_layers * self.kv_dim * std::mem::size_of::<f32>(),
+        }
+    }
+
+    /// Total bytes allocated: `2 · L · H_kv · d_head · T_max` values.
     pub fn memory_bytes(&self) -> usize {
-        self.k_cache.iter().chain(&self.v_cache).map(|b| b.len() * std::mem::size_of::<f32>()).sum()
+        match &self.store {
+            KvStore::F32 { k, v, .. } => k.iter().chain(v).map(|b| b.len() * std::mem::size_of::<f32>()).sum(),
+            KvStore::Q8 { pool, .. } => pool.bytes(),
+        }
     }
 
     /// Bytes holding valid positions.
     pub fn used_bytes(&self) -> usize {
-        2 * self.k_cache.len() * self.pos * self.n_kv_heads * self.d_head * std::mem::size_of::<f32>()
+        self.pos * self.position_bytes()
     }
 
-    /// Cached keys of `layer` for position `p` (`[n_kv_heads · d_head]`).
-    pub fn key(&self, layer: usize, p: usize) -> &[f32] {
-        let w = self.n_kv_heads * self.d_head;
-        &self.k_cache[layer][p * w..(p + 1) * w]
-    }
-
-    /// Cached values of `layer` for position `p`.
-    pub fn value(&self, layer: usize, p: usize) -> &[f32] {
-        let w = self.n_kv_heads * self.d_head;
-        &self.v_cache[layer][p * w..(p + 1) * w]
+    /// Cached key and value rows of `layer` at position `p` (`[n_kv_heads · d_head]` each,
+    /// dequantized for `Q8`).
+    pub fn read(&self, layer: usize, p: usize, k: &mut [f32], v: &mut [f32]) {
+        let w = self.kv_dim;
+        match &self.store {
+            KvStore::F32 { k: kc, v: vc, .. } => {
+                k.copy_from_slice(&kc[layer][p * w..(p + 1) * w]);
+                v.copy_from_slice(&vc[layer][p * w..(p + 1) * w]);
+            }
+            KvStore::Q8 { pool, seq } => pool.read(seq, layer, p, k, v),
+        }
     }
 }
 
@@ -106,8 +155,30 @@ impl KvCacheStorage for KvCache {
         self.max_seq_len
     }
 
-    fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
-        (&mut self.k_cache[layer], &mut self.v_cache[layer])
+    fn store(&mut self, layer: usize, start_pos: usize, k: &[f32], v: &[f32]) {
+        let w = self.kv_dim;
+        let n = k.len() / w;
+        match &mut self.store {
+            KvStore::F32 { k: kc, v: vc, .. } => {
+                kc[layer][start_pos * w..(start_pos + n) * w].copy_from_slice(k);
+                vc[layer][start_pos * w..(start_pos + n) * w].copy_from_slice(v);
+            }
+            KvStore::Q8 { pool, seq } => {
+                if layer == 0 {
+                    // Overwriting from start_pos: drop anything after it, then take pages.
+                    seq.truncate(start_pos, pool.allocator());
+                    seq.reserve(start_pos + n, pool.allocator()).expect("the pool holds max_seq_len positions");
+                }
+                pool.sequence(seq).store(layer, start_pos, k, v);
+            }
+        }
+    }
+
+    fn attend(&mut self, layer: usize, q: &[f32], start_pos: usize, shape: AttnShape, out: &mut [f32]) {
+        match &mut self.store {
+            KvStore::F32 { k, v, scores } => attend_contiguous(&k[layer], &v[layer], q, start_pos, shape, scores, out),
+            KvStore::Q8 { pool, seq } => pool.sequence(seq).attend(layer, q, start_pos, shape, out),
+        }
     }
 }
 
@@ -229,6 +300,7 @@ impl Sampler {
 ///   as `Q4`, with part of its accuracy loss recovered.
 ///
 /// See `docs/07-gpu-backend.md` for measurements.
+pub use ferrum_gpu::KvFormat;
 pub use ferrum_gpu::WeightFormat as GpuWeights;
 
 /// Format of the output head and the embedding table for projections in `format`. With
@@ -270,11 +342,15 @@ struct GpuActivations {
     att: GpuBuffer,
     gate: GpuBuffer,
     up: GpuBuffer,
+    /// New keys and values `[cap, H_kv·d_head]` in f32, before `kv_store` converts them
+    /// into an f16 or q8 cache (an f32 cache takes them directly).
+    k_new: GpuBuffer,
+    v_new: GpuBuffer,
 }
 
 impl GpuActivations {
     fn new(ctx: &GpuContext, cfg: &ModelConfig, cap: usize) -> Result<Self, GpuError> {
-        let (d, q, f) = (cfg.d_model, cfg.q_dim(), cfg.ffn_dim);
+        let (d, q, f, kv) = (cfg.d_model, cfg.q_dim(), cfg.ffn_dim, cfg.kv_dim());
         Ok(Self {
             cap,
             ids: ctx.zeros(cap, "ids")?,
@@ -284,6 +360,8 @@ impl GpuActivations {
             att: ctx.zeros(cap * q, "att")?,
             gate: ctx.zeros(cap * f, "gate")?,
             up: ctx.zeros(cap * f, "up")?,
+            k_new: ctx.zeros(cap * kv, "k_new")?,
+            v_new: ctx.zeros(cap * kv, "v_new")?,
         })
     }
 }
@@ -345,8 +423,10 @@ struct GpuRunner {
     cos: usize,
     sin: usize,
     layers: Vec<LayerOffsets>,
+    /// `[L, T_max, row]` with rows of [`KvFormat::row_words`] words.
     k_cache: GpuBuffer,
     v_cache: GpuBuffer,
+    kv_format: KvFormat,
     logits: GpuBuffer,
     act: GpuActivations,
     decode_plan: Option<GpuPlan>,
@@ -443,7 +523,6 @@ impl GpuRunner {
         let sin = packed.len();
         packed.extend_from_slice(sin_table);
 
-        let cache_len = cfg.n_layers * cfg.max_seq_len * cfg.kv_dim();
         let proj = proj
             .finish()
             .iter()
@@ -461,8 +540,9 @@ impl GpuRunner {
                 .all(|v| v.is_multiple_of(FUSED_DECODE_COLUMNS))
                 && cfg.d_head().is_multiple_of(2)
                 && cfg.d_model.is_multiple_of(2),
-            k_cache: ctx.zeros(cache_len, "k_cache")?,
-            v_cache: ctx.zeros(cache_len, "v_cache")?,
+            k_cache: ctx.zeros(0, "k_cache")?,
+            v_cache: ctx.zeros(0, "v_cache")?,
+            kv_format: KvFormat::F32,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             decode_plan: None,
@@ -476,18 +556,38 @@ impl GpuRunner {
             sin,
             layers,
             cfg,
-        })
+        }
+        .with_kv_format(KvFormat::F32)?)
+    }
+
+    /// Allocates the KV-cache in `format`, dropping the old one first (its contents are lost).
+    fn with_kv_format(mut self, format: KvFormat) -> Result<Self, GpuError> {
+        let kvd = self.cfg.kv_dim();
+        if !format.supports(kvd) {
+            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kvd} values", format.name())));
+        }
+        let len = self.cfg.n_layers * self.cfg.max_seq_len * format.row_words(kvd);
+        self.k_cache = self.ctx.zeros(0, "k_cache")?;
+        self.v_cache = self.ctx.zeros(0, "v_cache")?;
+        self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
+        self.v_cache = self.ctx.zeros(len, &format!("v_cache_{}", format.name()))?;
+        self.kv_format = format;
+        self.decode_plan = None;
+        Ok(self)
     }
 
     fn kv_cache_bytes(&self) -> usize {
         (self.k_cache.bytes() + self.v_cache.bytes()) as usize
     }
 
-    /// Records one forward pass over `n` tokens at `start_pos` into `sink`. K and V are
-    /// projected straight into their cache rows, so no copies are needed.
+    /// Records one forward pass over `n` tokens at `start_pos` into `sink`. With an f32
+    /// cache, K and V are projected straight into their cache rows; otherwise into `k_new`
+    /// and `v_new`, which `kv_store` then converts into the cache.
     fn record<S: KernelSink + ?Sized>(&self, sink: &mut S, n: usize, start_pos: usize) -> Result<(), GpuError> {
         let c = &self.cfg;
         let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
+        let kv = self.kv_format;
+        let rw = kv.row_words(kvd);
         let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
         let (w, a) = (&self.weights, &self.act);
         let mm = |m: usize, k: usize, n: usize| MatmulDims::single(m, k, n, false, false, false);
@@ -509,8 +609,11 @@ impl GpuRunner {
         sink.embed(&a.ids, (&self.proj[eb], eo), &a.x, n, d, c.vocab_size, head_format(format))?;
         for (l, o) in self.layers.iter().enumerate() {
             let pb = &self.proj[o.proj];
-            let cache_off = l * t_max * kvd;
-            let row_off = cache_off + start_pos * kvd;
+            let cache_off = l * t_max * rw;
+            let row_off = cache_off + start_pos * rw;
+            // Where this step's K and V rows go first.
+            let (k_dst, v_dst, new_off) =
+                if kv == KvFormat::F32 { (&self.k_cache, &self.v_cache, row_off) } else { (&a.k_new, &a.v_new, 0) };
             if fused {
                 let shape = NormQkvRope {
                     d,
@@ -522,26 +625,29 @@ impl GpuRunner {
                     wk_off: o.wk,
                     wv_off: o.wv,
                     eps,
-                    k_row_off: row_off,
-                    v_row_off: row_off,
+                    k_row_off: new_off,
+                    v_row_off: new_off,
                     cos_off: self.cos,
                     sin_off: self.sin,
                     pos: start_pos,
                     bias_off: o.qkv_bias,
                 };
-                sink.norm_qkv_rope(&a.x, w, pb, format, &a.q, &self.k_cache, &self.v_cache, &shape)?;
+                sink.norm_qkv_rope(&a.x, w, pb, format, &a.q, k_dst, v_dst, &shape)?;
             } else {
                 sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
                 project(sink, d, qd, &a.xn, (pb, o.wq), (&a.q, 0))?;
-                project(sink, d, kvd, &a.xn, (pb, o.wk), (&self.k_cache, row_off))?;
-                project(sink, d, kvd, &a.xn, (pb, o.wv), (&self.v_cache, row_off))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wk), (k_dst, new_off))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wv), (v_dst, new_off))?;
                 if let Some(b) = o.qkv_bias {
                     sink.add_bias((&a.q, 0), (w, b), n, qd)?;
-                    sink.add_bias((&self.k_cache, row_off), (w, b + qd), n, kvd)?;
-                    sink.add_bias((&self.v_cache, row_off), (w, b + qd + kvd), n, kvd)?;
+                    sink.add_bias((k_dst, new_off), (w, b + qd), n, kvd)?;
+                    sink.add_bias((v_dst, new_off), (w, b + qd + kvd), n, kvd)?;
                 }
                 sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
-                sink.rope((&self.k_cache, row_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+                sink.rope((k_dst, new_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+            }
+            if kv != KvFormat::F32 {
+                sink.kv_store(&a.k_new, &a.v_new, &self.k_cache, &self.v_cache, row_off, n, kvd, kv)?;
             }
             sink.attention(
                 &a.q,
@@ -553,6 +659,7 @@ impl GpuRunner {
                 hq,
                 hkv,
                 dh,
+                kv,
             )?;
             residual(sink, qd, d, &a.att, (pb, o.wo))?;
             if fused {
@@ -792,7 +899,34 @@ impl InferenceEngine {
         self.config.max_seq_len
     }
 
-    /// Bytes allocated for the KV-cache: `2 · L · H_kv · d_head · T_max · 4`.
+    /// Stores the KV-cache in `format` instead (default [`KvFormat::F32`]). This reallocates
+    /// it, so it forgets the sequence so far. The CPU keeps `F16` as f32; `Q8` there is a
+    /// paged `ferrum_kv` cache. Fails if the GPU cannot hold the new cache or the format
+    /// does not suit the model (q8 needs `H_kv·d_head` to be a multiple of 32).
+    pub fn with_kv_format(mut self, format: KvFormat) -> anyhow::Result<Self> {
+        self.backend = match self.backend {
+            Backend::Cpu { scratch, .. } => {
+                if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
+                    anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
+                }
+                Backend::Cpu { cache: KvCache::with_format(&self.config, format), scratch }
+            }
+            Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_format(format)?)),
+        };
+        self.pos = 0;
+        self.history.clear();
+        Ok(self)
+    }
+
+    /// How the KV-cache stores keys and values.
+    pub fn kv_format(&self) -> KvFormat {
+        match &self.backend {
+            Backend::Cpu { cache, .. } => cache.format(),
+            Backend::Gpu(r) => r.kv_format,
+        }
+    }
+
+    /// Bytes allocated for the KV-cache.
     pub fn kv_cache_bytes(&self) -> usize {
         match &self.backend {
             Backend::Cpu { cache, .. } => cache.memory_bytes(),
@@ -802,8 +936,10 @@ impl InferenceEngine {
 
     /// Bytes of the KV-cache holding valid positions.
     pub fn kv_used_bytes(&self) -> usize {
-        let c = &self.config;
-        2 * c.n_layers * self.pos * c.kv_dim() * std::mem::size_of::<f32>()
+        match &self.backend {
+            Backend::Cpu { cache, .. } => cache.used_bytes(),
+            Backend::Gpu(r) => r.kv_cache_bytes() / self.config.max_seq_len * self.pos,
+        }
     }
 
     /// Runs `tokens` at `start_pos` on the active backend into `self.logits`.
@@ -838,7 +974,11 @@ impl InferenceEngine {
             };
             eprintln!("ferrum: GPU forward pass failed ({e}); continuing inference on the CPU");
             let cfg = &model.config;
-            let mut cache = KvCache::new(cfg);
+            let format = match backend {
+                Backend::Gpu(r) => r.kv_format,
+                Backend::Cpu { cache, .. } => cache.format(),
+            };
+            let mut cache = KvCache::with_format(cfg, format);
             let mut scratch = Box::new(InferenceScratch::new(cfg, history.len()));
             Self::run_cpu(model, &mut cache, &mut scratch, logits, history, 0);
             *backend = Backend::Cpu { cache, scratch };
@@ -1350,6 +1490,113 @@ mod tests {
         }
     }
 
+    /// Prefill of `split` tokens, then one decode step per remaining token; every step's logits.
+    fn run_steps(e: &mut InferenceEngine, ids: &[u32], split: usize) -> Vec<Vec<f32>> {
+        let mut rows = vec![e.prefill(&ids[..split])];
+        for (pos, &t) in ids.iter().enumerate().skip(split) {
+            rows.push(e.decode_step(t, pos));
+        }
+        rows
+    }
+
+    fn max_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn every_kv_format_tracks_the_f32_cache() {
+        let cfg = ModelConfig::tiny_test();
+        let model = FerrumForCausalLM::new(cfg.clone(), 97).unwrap();
+        let ids: Vec<u32> = (0..40).map(|i| ((i * 29 + 3) % cfg.vocab_size) as u32).collect();
+        let engine = |device, kv| {
+            InferenceEngine::on_device_with(
+                model.clone(),
+                ByteLevelBpeTokenizer::new(),
+                Sampler::greedy(),
+                device,
+                GpuWeights::F32,
+            )
+            .with_kv_format(kv)
+            .unwrap()
+        };
+        let want = run_steps(&mut engine(Device::Cpu, KvFormat::F32), &ids, 21);
+        let scale = want.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        let mut devices = vec![Device::Cpu];
+        if device::gpu_for_test("the GPU KV-cache formats check") {
+            devices.push(Device::Gpu);
+        }
+        let mut q8 = Vec::new();
+        for &device in &devices {
+            for kv in KvFormat::ALL {
+                let mut e = engine(device, kv);
+                assert_eq!(e.device(), device);
+                let expect_kv = if device == Device::Cpu && kv == KvFormat::F16 { KvFormat::F32 } else { kv };
+                assert_eq!(e.kv_format(), expect_kv);
+                let got = run_steps(&mut e, &ids, 21);
+                let diff = max_diff(&got, &want) / scale;
+                // Relative to the largest logit: f32 is exact up to summation order, f16 and
+                // q8 add their rounding of every cached key and value.
+                let tol = match expect_kv {
+                    KvFormat::F32 => 1e-4,
+                    KvFormat::F16 => 2e-3,
+                    KvFormat::Q8 => 2e-2,
+                };
+                assert!(diff < tol, "{device:?} {kv:?}: {diff}");
+                // A second sequence in the same engine gives the same answers (pages freed
+                // and reused on the CPU).
+                assert_eq!(run_steps(&mut e, &ids, 21), got, "{device:?} {kv:?} rerun");
+                if kv == KvFormat::Q8 {
+                    q8.push(got);
+                }
+            }
+        }
+        // The CPU's paged Q8_0 and the GPU's q8 rows quantize the same way.
+        if let [cpu, gpu] = &q8[..] {
+            assert!(max_diff(cpu, gpu) / scale < 1e-3, "CPU vs GPU q8: {}", max_diff(cpu, gpu) / scale);
+        }
+        let narrow = ModelConfig { n_kv_heads: 1, n_q_heads: 2, d_model: 48, ..cfg };
+        let m = FerrumForCausalLM::new(narrow, 1).unwrap();
+        let e = InferenceEngine::on_device_with(
+            m,
+            ByteLevelBpeTokenizer::new(),
+            Sampler::greedy(),
+            Device::Cpu,
+            GpuWeights::F32,
+        );
+        assert!(e.with_kv_format(KvFormat::Q8).is_err(), "24-value rows cannot be blocked");
+    }
+
+    /// A context past the old 2048-token limit of the GPU attention kernel, GPU against CPU.
+    #[test]
+    fn gpu_attends_past_2048_tokens() {
+        if !device::gpu_for_test("the long-context check") {
+            return;
+        }
+        let cfg = ModelConfig { max_seq_len: 2600, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg.clone(), 98).unwrap();
+        let ids: Vec<u32> = (0..2560).map(|i| ((i * 31 + 7) % cfg.vocab_size) as u32).collect();
+        let engine = |device, kv| {
+            InferenceEngine::on_device_with(
+                model.clone(),
+                ByteLevelBpeTokenizer::new(),
+                Sampler::greedy(),
+                device,
+                GpuWeights::F32,
+            )
+            .with_kv_format(kv)
+            .unwrap()
+        };
+        let want = run_steps(&mut engine(Device::Cpu, KvFormat::F32), &ids, 2550);
+        let scale = want.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        for kv in KvFormat::ALL {
+            let mut gpu = engine(Device::Gpu, kv);
+            assert_eq!(gpu.device(), Device::Gpu);
+            let got = run_steps(&mut gpu, &ids, 2550);
+            let tol = if kv == KvFormat::Q8 { 2e-2 } else { 2e-3 };
+            assert!(max_diff(&got, &want) / scale < tol, "{kv:?}: {}", max_diff(&got, &want) / scale);
+        }
+    }
+
     #[test]
     fn weights_split_across_buffers_give_the_same_logits() {
         if !device::gpu_for_test("the split projection buffers check") {
@@ -1654,9 +1901,12 @@ mod tests {
         assert_eq!((c.pos(), c.remaining(), c.used_bytes()), (0, 128, 0));
         c.advance(10);
         assert_eq!(c.used_bytes(), 2 * 2 * 10 * cfg.kv_dim() * 4);
-        let (k, _) = c.layer_mut(1);
-        k[3 * cfg.kv_dim()] = 7.0;
-        assert_eq!(c.key(1, 3)[0], 7.0);
+        let w = cfg.kv_dim();
+        let (k, v): (Vec<f32>, Vec<f32>) = ((0..4 * w).map(|i| i as f32).collect(), vec![0.5; 4 * w]);
+        c.store(1, 0, &k, &v);
+        let (mut kr, mut vr) = (vec![0.0; w], vec![0.0; w]);
+        c.read(1, 3, &mut kr, &mut vr);
+        assert_eq!((kr[0], vr[0]), (3.0 * w as f32, 0.5));
         c.reset();
         assert_eq!(c.pos(), 0);
     }

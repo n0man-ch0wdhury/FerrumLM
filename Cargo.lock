@@ -411,11 +411,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ferrum-gpu",
+ "ferrum-kv",
  "ferrum-model",
  "ferrum-tensor",
  "ferrum-tokenizer",
  "half",
  "rand",
+]
+
+[[package]]
+name = "ferrum-kv"
+version = "0.1.0"
+dependencies = [
+ "ferrum-model",
+ "ferrum-quant",
 ]
 
 [[package]]
