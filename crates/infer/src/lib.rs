@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use ferrum_gpu::{
     DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, NormQkvRope, NormSwiglu,
-    FUSED_DECODE_COLUMNS, MAX_ATTENTION_HEAD_DIM,
+    RowTable, FUSED_DECODE_COLUMNS, MAX_ATTENTION_HEAD_DIM,
 };
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
@@ -364,6 +364,8 @@ struct LayerOffsets {
 struct GpuActivations {
     cap: usize,
     ids: GpuBuffer,
+    /// [`RowTable`] of a batched pass.
+    rows: GpuBuffer,
     x: GpuBuffer,
     xn: GpuBuffer,
     q: GpuBuffer,
@@ -382,6 +384,7 @@ impl GpuActivations {
         Ok(Self {
             cap,
             ids: ctx.zeros(cap, "ids")?,
+            rows: ctx.zeros(2 * cap, "rows")?,
             x: ctx.zeros(cap * d, "x")?,
             xn: ctx.zeros(cap * d, "xn")?,
             q: ctx.zeros(cap * q, "q")?,
@@ -437,6 +440,27 @@ const GPU_PREFILL_CHUNK: usize = 512;
 /// shape: single-token decoding, and the short verification passes of speculative decoding.
 const GPU_REPLAYED_TOKENS: usize = 17;
 
+/// What one GPU pass runs. Also identifies its plan, as passes that differ only in
+/// `start_pos` and `sequence` take the same buffers and dispatches.
+#[derive(Clone, Copy)]
+enum Pass {
+    /// `n` tokens of one sequence from `start_pos` on, with the logits of the last `rows`.
+    Sequence { n: usize, rows: usize, sequence: usize, start_pos: usize },
+    /// One token of each of `n` sequences, all with logits. Where each goes is in the
+    /// activations' row table, so nothing else changes from one step to the next.
+    Batch { n: usize },
+}
+
+impl Pass {
+    /// `(tokens, rows of logits, batched)`.
+    fn shape(self) -> (usize, usize, bool) {
+        match self {
+            Pass::Sequence { n, rows, .. } => (n, rows, false),
+            Pass::Batch { n } => (n, n, true),
+        }
+    }
+}
+
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
 /// stay in device memory; only token ids go up and the last positions' logits come back.
 struct GpuRunner {
@@ -460,15 +484,17 @@ struct GpuRunner {
     cos: usize,
     sin: usize,
     layers: Vec<LayerOffsets>,
-    /// `[L, T_max, row]` with rows of [`KvFormat::row_words`] words.
+    /// `[L, sequences, T_max, row]` with rows of [`KvFormat::row_words`] words.
     k_cache: GpuBuffer,
     v_cache: GpuBuffer,
     kv_format: KvFormat,
+    /// Sequences the cache holds, each with `max_seq_len` positions of its own.
+    sequences: usize,
     /// `[rows, V]`, grown to the most rows asked for so far.
     logits: GpuBuffer,
     act: GpuActivations,
-    /// Plans by their token count and rows of logits.
-    plans: Vec<((usize, usize), GpuPlan)>,
+    /// Plans by [`Pass::shape`].
+    plans: Vec<((usize, usize, bool), GpuPlan)>,
     /// Test hook: makes the next [`GpuRunner::forward`] fail as a device error would.
     #[cfg(test)]
     fail_next_forward: bool,
@@ -588,6 +614,7 @@ impl GpuRunner {
             k_cache: ctx.zeros(0, "k_cache")?,
             v_cache: ctx.zeros(0, "v_cache")?,
             kv_format: kv,
+            sequences: 1,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             plans: Vec::new(),
@@ -602,22 +629,24 @@ impl GpuRunner {
             layers,
             cfg,
         }
-        .with_kv_format(kv)?)
+        .with_kv_cache(kv, 1)?)
     }
 
-    /// Allocates the KV-cache in `format`, dropping the old one first (its contents are lost).
-    fn with_kv_format(mut self, format: KvFormat) -> Result<Self, GpuError> {
+    /// Allocates the KV-cache in `format` for `sequences` sequences, dropping the old one
+    /// first (its contents are lost).
+    fn with_kv_cache(mut self, format: KvFormat, sequences: usize) -> Result<Self, GpuError> {
         let kvd = self.cfg.kv_dim();
         if !format.supports(kvd) {
             return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kvd} values", format.name())));
         }
-        let len = self.cfg.n_layers * self.cfg.max_seq_len * format.row_words(kvd);
+        let len = self.cfg.n_layers * sequences * self.cfg.max_seq_len * format.row_words(kvd);
         self.plans.clear(); // their bind groups would keep the old buffers alive
         self.k_cache = self.ctx.zeros(0, "k_cache")?;
         self.v_cache = self.ctx.zeros(0, "v_cache")?;
         self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
         self.v_cache = self.ctx.zeros(len, &format!("v_cache_{}", format.name()))?;
         self.kv_format = format;
+        self.sequences = sequences;
         Ok(self)
     }
 
@@ -625,18 +654,15 @@ impl GpuRunner {
         (self.k_cache.bytes() + self.v_cache.bytes()) as usize
     }
 
-    /// Records one forward pass over `n` tokens at `start_pos` into `sink`. With an f32
-    /// cache, K and V are projected straight into their cache rows; otherwise into `k_new`
-    /// and `v_new`, which `kv_store` then converts into the cache.
-    /// Records the pass of `n` tokens at `start_pos..`, ending with the logits of the last
-    /// `rows` of them.
-    fn record<S: KernelSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        n: usize,
-        rows: usize,
-        start_pos: usize,
-    ) -> Result<(), GpuError> {
+    /// Records `pass` into `sink`. With an f32 cache, the K and V of a single sequence are
+    /// projected straight into their cache rows; otherwise into `k_new` and `v_new`, which
+    /// `kv_store` then converts into the cache.
+    fn record<S: KernelSink + ?Sized>(&self, sink: &mut S, pass: Pass) -> Result<(), GpuError> {
+        let (n, rows, batched) = pass.shape();
+        let (sequence, start_pos) = match pass {
+            Pass::Sequence { sequence, start_pos, .. } => (sequence, start_pos),
+            Pass::Batch { .. } => (0, 0), // in the table instead
+        };
         let c = &self.cfg;
         let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
         let kv = self.kv_format;
@@ -647,7 +673,8 @@ impl GpuRunner {
         let format = self.precision;
         // A single token (decode) takes the fused kernels: 4 dispatches per layer instead of 13.
         // They need even widths and offsets, which every preset has; see `GpuRunner::new`.
-        let fused = n == 1 && self.fused_decode;
+        let fused = n == 1 && !batched && self.fused_decode;
+        let table = RowTable(&a.rows);
         // `out (+)= x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
         let matmul =
             |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), acc| {
@@ -662,11 +689,15 @@ impl GpuRunner {
         sink.embed(&a.ids, (&self.proj[eb], eo), &a.x, n, d, c.vocab_size, head_format(format))?;
         for (l, o) in self.layers.iter().enumerate() {
             let pb = &self.proj[o.proj];
-            let cache_off = l * t_max * rw;
+            // A batch's table counts cache rows from the layer's first sequence.
+            let cache_off = (l * self.sequences + sequence) * t_max * rw;
             let row_off = cache_off + start_pos * rw;
             // Where this step's K and V rows go first.
-            let (k_dst, v_dst, new_off) =
-                if kv == KvFormat::F32 { (&self.k_cache, &self.v_cache, row_off) } else { (&a.k_new, &a.v_new, 0) };
+            let (k_dst, v_dst, new_off) = if kv == KvFormat::F32 && !batched {
+                (&self.k_cache, &self.v_cache, row_off)
+            } else {
+                (&a.k_new, &a.v_new, 0)
+            };
             if fused {
                 let shape = NormQkvRope {
                     d,
@@ -696,24 +727,24 @@ impl GpuRunner {
                     sink.add_bias((k_dst, new_off), (w, b + qd), n, kvd)?;
                     sink.add_bias((v_dst, new_off), (w, b + qd + kvd), n, kvd)?;
                 }
-                sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
-                sink.rope((k_dst, new_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+                if batched {
+                    sink.rope_rows(&a.q, w, self.cos, self.sin, n, hq, dh, table)?;
+                    sink.rope_rows(k_dst, w, self.cos, self.sin, n, hkv, dh, table)?;
+                } else {
+                    sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
+                    sink.rope((k_dst, new_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
+                }
             }
-            if kv != KvFormat::F32 {
-                sink.kv_store(&a.k_new, &a.v_new, &self.k_cache, &self.v_cache, row_off, n, kvd, kv)?;
+            let (kc, vc) = (&self.k_cache, &self.v_cache);
+            if batched {
+                sink.kv_store_rows(&a.k_new, &a.v_new, kc, vc, cache_off, n, kvd, kv, table)?;
+                sink.attention_rows(&a.q, kc, vc, cache_off, &a.att, n, hq, hkv, dh, kv, table)?;
+            } else {
+                if kv != KvFormat::F32 {
+                    sink.kv_store(&a.k_new, &a.v_new, kc, vc, row_off, n, kvd, kv)?;
+                }
+                sink.attention(&a.q, (kc, cache_off), (vc, cache_off), &a.att, n, start_pos, hq, hkv, dh, kv)?;
             }
-            sink.attention(
-                &a.q,
-                (&self.k_cache, cache_off),
-                (&self.v_cache, cache_off),
-                &a.att,
-                n,
-                start_pos,
-                hq,
-                hkv,
-                dh,
-                kv,
-            )?;
             residual(sink, qd, d, &a.att, (pb, o.wo))?;
             if fused {
                 let shape = NormSwiglu { d, ffn: f, norm_off: o.ffn_norm, w_gate_off: o.w_gate, w_up_off: o.w_up, eps };
@@ -736,50 +767,84 @@ impl GpuRunner {
         )
     }
 
-    /// Runs `tokens` at positions `start_pos..` and writes the logits of the last
-    /// `logits_out.len() / V` of them. Short passes replay a cached [`GpuPlan`]; a prompt is
-    /// recorded into one-off plans.
-    fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_forward) {
-            return Err(GpuError::Device("injected test failure".into()));
-        }
+    /// Runs `tokens` of `sequence` at positions `start_pos..` and writes the logits of the
+    /// last `logits_out.len() / V` of them. Short passes replay a cached [`GpuPlan`]; a prompt
+    /// is recorded into one-off plans.
+    fn forward(
+        &mut self,
+        sequence: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        logits_out: &mut [f32],
+    ) -> Result<(), GpuError> {
         let n = tokens.len();
         let rows = logits_out.len() / self.cfg.vocab_size;
         // The logits come from the last chunk alone.
         assert!(rows == 1 || n <= GPU_PREFILL_CHUNK, "{rows} rows of logits from a pass of {n} tokens");
-        let pass = n.min(GPU_PREFILL_CHUNK);
-        if pass > self.act.cap {
-            self.act = GpuActivations::new(self.ctx, &self.cfg, pass)?;
-            self.plans.clear(); // their bind groups reference the old buffers
-        }
-        if logits_out.len() > self.logits.len() {
-            self.logits = self.ctx.zeros(logits_out.len(), "logits")?;
-            self.plans.clear();
-        }
+        self.prepare(n.min(GPU_PREFILL_CHUNK), logits_out.len())?;
         if n <= GPU_REPLAYED_TOKENS {
             self.ctx.write_u32(&self.act.ids, 0, tokens);
-            let shape = (n, rows);
-            let plan = match self.plans.iter().position(|(s, _)| *s == shape) {
-                Some(i) => {
-                    let mut plan = self.plans.swap_remove(i).1;
-                    plan.update(self.ctx, |u| self.record(u, n, rows, start_pos))?;
-                    plan
-                }
-                None => GpuPlan::build(self.ctx, |b| self.record(b, n, rows, start_pos))?,
-            };
-            plan.run(self.ctx);
-            self.plans.push((shape, plan));
+            self.replay(Pass::Sequence { n, rows, sequence, start_pos })?;
         } else {
             // One-off plans: a single compute pass and one parameter buffer per chunk. Each
             // chunk attends to the cache rows the earlier ones wrote.
             for (i, chunk) in tokens.chunks(GPU_PREFILL_CHUNK).enumerate() {
                 self.ctx.write_u32(&self.act.ids, 0, chunk);
-                let pos = start_pos + i * GPU_PREFILL_CHUNK;
-                GpuPlan::build(self.ctx, |b| self.record(b, chunk.len(), rows, pos))?.run(self.ctx);
+                let start_pos = start_pos + i * GPU_PREFILL_CHUNK;
+                let pass = Pass::Sequence { n: chunk.len(), rows, sequence, start_pos };
+                GpuPlan::build(self.ctx, |b| self.record(b, pass))?.run(self.ctx);
             }
         }
         self.ctx.read(&self.logits, 0, logits_out)
+    }
+
+    /// Runs one token of each of several sequences in one pass, `(sequence, position, token)`,
+    /// and writes their logits, one row each.
+    fn forward_batch(&mut self, steps: &[(usize, usize, u32)], logits_out: &mut [f32]) -> Result<(), GpuError> {
+        let t_max = self.cfg.max_seq_len;
+        self.prepare(steps.len(), logits_out.len())?;
+        let ids: Vec<u32> = steps.iter().map(|s| s.2).collect();
+        let rows: Vec<u32> = steps.iter().flat_map(|&(seq, pos, _)| [pos as u32, (seq * t_max + pos) as u32]).collect();
+        self.ctx.write_u32(&self.act.ids, 0, &ids);
+        self.ctx.write_u32(&self.act.rows, 0, &rows);
+        self.replay(Pass::Batch { n: steps.len() })?;
+        self.ctx.read(&self.logits, 0, logits_out)
+    }
+
+    /// Grows the buffers for a pass of `n` tokens with `logits` values of output.
+    fn prepare(&mut self, n: usize, logits: usize) -> Result<(), GpuError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_forward) {
+            return Err(GpuError::Device("injected test failure".into()));
+        }
+        if n > self.act.cap {
+            self.act = GpuActivations::new(self.ctx, &self.cfg, n)?;
+            self.plans.clear(); // their bind groups reference the old buffers
+        }
+        if logits > self.logits.len() {
+            self.logits = self.ctx.zeros(logits, "logits")?;
+            self.plans.clear();
+        }
+        Ok(())
+    }
+
+    /// Runs `pass` with the plan of its shape, built the first time.
+    fn replay(&mut self, pass: Pass) -> Result<(), GpuError> {
+        let shape = pass.shape();
+        let plan = match self.plans.iter().position(|(s, _)| *s == shape) {
+            Some(i) => {
+                let mut plan = self.plans.swap_remove(i).1;
+                // A batch's parameters never change: its table holds what does.
+                if !shape.2 {
+                    plan.update(self.ctx, |u| self.record(u, pass))?;
+                }
+                plan
+            }
+            None => GpuPlan::build(self.ctx, |b| self.record(b, pass))?,
+        };
+        plan.run(self.ctx);
+        self.plans.push((shape, plan));
+        Ok(())
     }
 }
 
@@ -787,17 +852,38 @@ impl GpuRunner {
 // Engine
 // ---------------------------------------------------------------------------------------------
 
+/// Most sequences an engine can hold ([`InferenceEngine::with_sequences`]).
+pub const MAX_SEQUENCES: usize = 64;
+
 /// Where the engine's forward passes run.
 enum Backend {
     /// Slice kernels with a host KV-cache (allocation-free decode).
-    Cpu { cache: KvCache, scratch: Box<InferenceScratch> },
+    Cpu { caches: Vec<KvCache>, scratch: Box<InferenceScratch> },
     /// Device-resident weights, activations and KV-cache.
     Gpu(Box<GpuRunner>),
     /// Block-quantized weights on the CPU, with no host f32 model.
-    QuantCpu { runner: Box<cpu_quant::QuantCpuRunner>, cache: KvCache },
+    QuantCpu { runner: Box<cpu_quant::QuantCpuRunner>, caches: Vec<KvCache> },
 }
 
-/// Owns the model, the backend state (KV-cache and buffers), a logits buffer and a sampler.
+/// One sequence the engine holds.
+struct Sequence {
+    /// The logits of the last position that ran.
+    logits: Vec<f32>,
+    /// The cached tokens, one per position (capacity `max_seq_len`, so pushing never
+    /// allocates). Used to rebuild the KV-cache on the CPU if the GPU fails.
+    history: Vec<u32>,
+}
+
+impl Sequence {
+    fn new(cfg: &ModelConfig) -> Self {
+        Self { logits: vec![0.0; cfg.vocab_size], history: Vec::with_capacity(cfg.max_seq_len) }
+    }
+}
+
+/// Owns the model, the backend state (KV-cache and buffers) and a sampler.
+///
+/// It holds one sequence, or several after [`Self::with_sequences`]. Every method works on the
+/// [selected](Self::select) one, except [`Self::decode_batch`], which advances several at once.
 pub struct InferenceEngine {
     /// The host model, which the CPU backend runs and the GPU backend falls back to. `None`
     /// for an engine built with [`Self::on_gpu_from`], which keeps the weights only on the GPU.
@@ -806,11 +892,11 @@ pub struct InferenceEngine {
     tokenizer: ByteLevelBpeTokenizer,
     sampler: Sampler,
     backend: Backend,
-    logits: Vec<f32>,
-    pos: usize,
-    /// Tokens at positions `0..pos` (capacity `max_seq_len`, so pushing never allocates).
-    /// Used to rebuild the KV-cache on the CPU if the GPU fails mid-sequence.
-    history: Vec<u32>,
+    sequences: Vec<Sequence>,
+    /// Index of the sequence the single-sequence methods work on.
+    selected: usize,
+    /// `[n, V]` logits of a batched pass, before they go to their sequences.
+    batch_logits: Vec<f32>,
     /// Longest token in bytes, which bounds the UTF-8 stream's pending buffer.
     longest_token: usize,
 }
@@ -864,7 +950,9 @@ impl InferenceEngine {
         };
         let backend = match gpu {
             Some(r) => Backend::Gpu(r),
-            None => Backend::Cpu { cache: KvCache::new(&cfg), scratch: Box::new(InferenceScratch::new(&cfg, 1)) },
+            None => {
+                Backend::Cpu { caches: vec![KvCache::new(&cfg)], scratch: Box::new(InferenceScratch::new(&cfg, 1)) }
+            }
         };
         Self::assemble(Some(model), cfg, tokenizer, sampler, backend)
     }
@@ -912,8 +1000,8 @@ impl InferenceEngine {
         let cfg = source.config().clone();
         sampler.reserve(cfg.vocab_size);
         let runner = cpu_quant::QuantCpuRunner::new(source, weights)?;
-        let cache = KvCache::new(&cfg);
-        Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::QuantCpu { runner: Box::new(runner), cache }))
+        let caches = vec![KvCache::new(&cfg)];
+        Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::QuantCpu { runner: Box::new(runner), caches }))
     }
 
     fn assemble(
@@ -926,15 +1014,15 @@ impl InferenceEngine {
         let longest_token =
             (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(1);
         Self {
-            logits: vec![0.0; config.vocab_size],
-            history: Vec::with_capacity(config.max_seq_len),
+            sequences: vec![Sequence::new(&config)],
+            selected: 0,
+            batch_logits: Vec::new(),
             longest_token,
             model,
             config,
             tokenizer,
             sampler,
             backend,
-            pos: 0,
         }
     }
 
@@ -990,7 +1078,12 @@ impl InferenceEngine {
 
     /// Number of cached positions (the next decode position).
     pub fn pos(&self) -> usize {
-        self.pos
+        self.history().len()
+    }
+
+    /// The cached tokens, one per position.
+    pub fn history(&self) -> &[u32] {
+        &self.sequences[self.selected].history
     }
 
     /// Context window (KV-cache capacity in positions).
@@ -999,34 +1092,53 @@ impl InferenceEngine {
     }
 
     /// Stores the KV-cache in `format` instead (default [`KvFormat::F32`]). This reallocates
-    /// it, so it forgets the sequence so far. The CPU keeps `F16` as f32; `Q8` there is a
+    /// it, so it forgets every sequence. The CPU keeps `F16` as f32; `Q8` there is a
     /// paged `ferrum_kv` cache. Fails if the GPU cannot hold the new cache or the format
     /// does not suit the model (q8 needs `H_kv·d_head` to be a multiple of 32).
-    pub fn with_kv_format(mut self, format: KvFormat) -> anyhow::Result<Self> {
+    pub fn with_kv_format(self, format: KvFormat) -> anyhow::Result<Self> {
+        let n = self.sequences.len();
+        self.with_kv_cache(format, n)
+    }
+
+    /// Holds `n` sequences instead of one, each with a KV-cache for the whole context, so the
+    /// cache takes `n` times the memory. Like [`Self::with_kv_format`], this forgets
+    /// everything cached and fails if the GPU cannot hold the new cache. Selects sequence 0.
+    pub fn with_sequences(self, n: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!((1..=MAX_SEQUENCES).contains(&n), "{n} sequences (from 1 to {MAX_SEQUENCES})");
+        let format = self.kv_format();
+        self.with_kv_cache(format, n)
+    }
+
+    fn with_kv_cache(mut self, format: KvFormat, n: usize) -> anyhow::Result<Self> {
+        if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
+            anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
+        }
+        let caches = |cfg: &ModelConfig| (0..n).map(|_| KvCache::with_format(cfg, format)).collect();
         self.backend = match self.backend {
-            Backend::Cpu { scratch, .. } => {
-                if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
-                    anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
-                }
-                Backend::Cpu { cache: KvCache::with_format(&self.config, format), scratch }
-            }
-            Backend::QuantCpu { runner, .. } => {
-                if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
-                    anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
-                }
-                Backend::QuantCpu { runner, cache: KvCache::with_format(&self.config, format) }
-            }
-            Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_format(format)?)),
+            Backend::Cpu { scratch, .. } => Backend::Cpu { caches: caches(&self.config), scratch },
+            Backend::QuantCpu { runner, .. } => Backend::QuantCpu { runner, caches: caches(&self.config) },
+            Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_cache(format, n)?)),
         };
-        self.pos = 0;
-        self.history.clear();
+        self.sequences = (0..n).map(|_| Sequence::new(&self.config)).collect();
+        self.selected = 0;
         Ok(self)
+    }
+
+    /// Number of sequences the engine holds.
+    pub fn sequences(&self) -> usize {
+        self.sequences.len()
+    }
+
+    /// Makes `sequence` the one that the other methods work on. The rest stay cached.
+    pub fn select(&mut self, sequence: usize) {
+        assert!(sequence < self.sequences.len(), "sequence {sequence} of {}", self.sequences.len());
+        self.selected = sequence;
     }
 
     /// How the KV-cache stores keys and values.
     pub fn kv_format(&self) -> KvFormat {
         match &self.backend {
-            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.format(),
+            Backend::Cpu { caches, .. } | Backend::QuantCpu { caches, .. } => caches[0].format(),
             Backend::Gpu(r) => r.kv_format,
         }
     }
@@ -1034,7 +1146,9 @@ impl InferenceEngine {
     /// Bytes allocated for the KV-cache.
     pub fn kv_cache_bytes(&self) -> usize {
         match &self.backend {
-            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.memory_bytes(),
+            Backend::Cpu { caches, .. } | Backend::QuantCpu { caches, .. } => {
+                caches.iter().map(KvCache::memory_bytes).sum()
+            }
             Backend::Gpu(r) => r.kv_cache_bytes(),
         }
     }
@@ -1042,65 +1156,137 @@ impl InferenceEngine {
     /// Bytes of the KV-cache holding valid positions.
     pub fn kv_used_bytes(&self) -> usize {
         match &self.backend {
-            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.used_bytes(),
-            Backend::Gpu(r) => r.kv_cache_bytes() / self.config.max_seq_len * self.pos,
+            Backend::Cpu { caches, .. } | Backend::QuantCpu { caches, .. } => {
+                caches.iter().map(KvCache::used_bytes).sum()
+            }
+            Backend::Gpu(r) => {
+                let positions: usize = self.sequences.iter().map(|s| s.history.len()).sum();
+                r.kv_cache_bytes() / (r.sequences * self.config.max_seq_len) * positions
+            }
         }
     }
 
-    /// Runs `tokens` at `start_pos` on the active backend into `self.logits`.
+    /// Runs `tokens` of the selected sequence at `start_pos` into its logits.
     ///
     /// If the GPU fails (out of memory, device lost, a limit exceeded), the engine switches
-    /// to the CPU for good and rebuilds the KV-cache there from the token history, so the
+    /// to the CPU for good and rebuilds the KV-cache there from the token histories, so the
     /// call still returns the right logits.
     fn run(&mut self, tokens: &[u32], start_pos: usize) {
-        let mut logits = std::mem::take(&mut self.logits);
+        let mut logits = std::mem::take(&mut self.sequences[self.selected].logits);
         self.run_into(tokens, start_pos, &mut logits);
-        self.logits = logits;
+        self.sequences[self.selected].logits = logits;
     }
 
     /// Runs `tokens` at positions `start_pos..`, dropping any cached ones from there on, and
     /// writes the logits of the last `logits.len() / V` positions.
     fn run_into(&mut self, tokens: &[u32], start_pos: usize, logits: &mut [f32]) {
-        let vocab = self.config.vocab_size;
-        if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= vocab) {
-            // The GPU embed kernel does not range-check ids, so reject them on the host.
-            panic!("token id {bad} out of range for vocabulary of {vocab}");
-        }
-        debug_assert!(self.history.len() >= start_pos);
-        self.history.truncate(start_pos);
-        self.history.extend_from_slice(tokens);
+        self.check_ids(tokens);
+        let seq = self.selected;
+        let history = &mut self.sequences[seq].history;
+        debug_assert!(history.len() >= start_pos);
+        history.truncate(start_pos);
+        history.extend_from_slice(tokens);
 
-        let Self { model, backend, history, .. } = self;
-        let gpu_error = match backend {
-            Backend::Cpu { cache, scratch } => {
-                let model = model.as_ref().expect("a CPU engine has a host model");
-                Self::run_cpu(model, cache, scratch, logits, tokens, start_pos);
+        let failed = match &mut self.backend {
+            Backend::Cpu { caches, scratch } => {
+                let model = self.model.as_ref().expect("a CPU engine has a host model");
+                Self::run_cpu(model, &mut caches[seq], scratch, logits, tokens, start_pos);
                 None
             }
-            Backend::QuantCpu { runner, cache } => {
+            Backend::QuantCpu { runner, caches } => {
+                let cache = &mut caches[seq];
                 cache.truncate(start_pos);
                 runner.forward(tokens, start_pos, cache, logits);
                 cache.advance(tokens.len());
                 None
             }
-            Backend::Gpu(runner) => runner.forward(tokens, start_pos, logits).err(),
+            Backend::Gpu(runner) => runner.forward(seq, tokens, start_pos, logits).err(),
         };
-        if let Some(e) = gpu_error {
-            let Some(model) = model.as_ref() else {
-                panic!("GPU forward pass failed ({e}), and this engine has no host copy of the weights to continue on");
-            };
-            eprintln!("ferrum: GPU forward pass failed ({e}); continuing inference on the CPU");
-            let cfg = &model.config;
-            let format = match backend {
-                Backend::Gpu(r) => r.kv_format,
-                Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.format(),
-            };
-            let mut cache = KvCache::with_format(cfg, format);
-            let mut scratch = Box::new(InferenceScratch::new(cfg, history.len()));
-            Self::run_cpu(model, &mut cache, &mut scratch, logits, history, 0);
-            *backend = Backend::Cpu { cache, scratch };
+        if let Some(e) = failed {
+            self.fall_back_to_cpu(&e, |s| s == seq, logits);
         }
-        self.pos = start_pos + tokens.len();
+    }
+
+    /// Replaces the failed GPU backend by a CPU one and runs every sequence's history there.
+    /// The sequences `wanted` selects write their last `logits.len() / wanted / V` rows of
+    /// logits to `logits`, in order of their index.
+    fn fall_back_to_cpu(&mut self, e: &GpuError, wanted: impl Fn(usize) -> bool, logits: &mut [f32]) {
+        let Some(model) = self.model.as_ref() else {
+            panic!("GPU forward pass failed ({e}), and this engine has no host copy of the weights to continue on");
+        };
+        eprintln!("ferrum: GPU forward pass failed ({e}); continuing inference on the CPU");
+        let (cfg, format) = (&model.config, self.kv_format());
+        let longest = self.sequences.iter().map(|s| s.history.len()).max().unwrap_or(0);
+        let mut scratch = Box::new(InferenceScratch::new(cfg, longest.max(1)));
+        let mut caches: Vec<_> = self.sequences.iter().map(|_| KvCache::with_format(cfg, format)).collect();
+        let rows = logits.len() / (0..caches.len()).filter(|&s| wanted(s)).count();
+        let mut outputs = logits.chunks_mut(rows);
+        let mut unused = vec![0.0; cfg.vocab_size];
+        for (s, (seq, cache)) in self.sequences.iter().zip(&mut caches).enumerate() {
+            let out = if wanted(s) { outputs.next().expect("one chunk each") } else { &mut unused[..] };
+            if !seq.history.is_empty() {
+                Self::run_cpu(model, cache, &mut scratch, out, &seq.history, 0);
+            }
+        }
+        self.backend = Backend::Cpu { caches, scratch };
+    }
+
+    /// Appends one token to each of several sequences, `(sequence, token)`, and computes the
+    /// logits after it ([`Self::logits_of`]). On the GPU this is one pass that reads the
+    /// weights once, so it costs far less than a step per sequence; the CPU runs one sequence
+    /// after the other. The selection does not change.
+    ///
+    /// The result is that of separate steps up to rounding: the GPU sums in another order.
+    ///
+    /// # Panics
+    /// If a sequence appears twice or its context is full.
+    pub fn decode_batch(&mut self, steps: &[(usize, u32)]) {
+        // In order of their sequence, as `fall_back_to_cpu` returns them.
+        let mut steps = steps.to_vec();
+        steps.sort_unstable();
+        assert!(steps.windows(2).all(|w| w[0].0 != w[1].0), "a sequence appears twice in a batch");
+        for &(s, token) in &steps {
+            self.check_ids(&[token]);
+            let len = self.sequences[s].history.len();
+            assert!(len < self.max_seq_len(), "context window ({}) of sequence {s} is full", self.max_seq_len());
+        }
+        let Backend::Gpu(runner) = &mut self.backend else {
+            return self.decode_one_by_one(&steps);
+        };
+        if steps.len() < 2 {
+            return self.decode_one_by_one(&steps); // with the fused kernels
+        }
+        let vocab = self.config.vocab_size;
+        let placed: Vec<_> = steps.iter().map(|&(s, t)| (s, self.sequences[s].history.len(), t)).collect();
+        for &(s, t) in &steps {
+            self.sequences[s].history.push(t);
+        }
+        self.batch_logits.resize(steps.len() * vocab, 0.0);
+        if let Err(e) = runner.forward_batch(&placed, &mut self.batch_logits) {
+            let mut logits = std::mem::take(&mut self.batch_logits);
+            self.fall_back_to_cpu(&e, |s| steps.iter().any(|step| step.0 == s), &mut logits);
+            self.batch_logits = logits;
+        }
+        for (&(s, _), row) in steps.iter().zip(self.batch_logits.chunks(vocab)) {
+            self.sequences[s].logits.copy_from_slice(row);
+        }
+    }
+
+    fn decode_one_by_one(&mut self, steps: &[(usize, u32)]) {
+        let selected = self.selected;
+        for &(s, token) in steps {
+            self.select(s);
+            self.run(&[token], self.pos());
+        }
+        self.select(selected);
+    }
+
+    fn check_ids(&self, tokens: &[u32]) {
+        let vocab = self.config.vocab_size;
+        if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= vocab) {
+            // The GPU embed kernel does not range-check ids, so reject them on the host.
+            panic!("token id {bad} out of range for vocabulary of {vocab}");
+        }
     }
 
     /// CPU forward over `tokens` at `start_pos` (the cache is reset when `start_pos == 0`).
@@ -1128,7 +1314,7 @@ impl InferenceEngine {
     pub fn prefill_into(&mut self, prompt_tokens: &[u32]) -> &[f32] {
         self.check_prompt(prompt_tokens);
         self.run(prompt_tokens, 0);
-        &self.logits
+        self.logits()
     }
 
     /// [`Self::prefill_into`], keeping the KV-cache rows of the longest prefix that
@@ -1137,7 +1323,7 @@ impl InferenceEngine {
     /// history. Returns the number of tokens reused; the logits are in [`Self::logits`].
     pub fn prefill_reusing(&mut self, prompt_tokens: &[u32]) -> usize {
         self.check_prompt(prompt_tokens);
-        let shared = prompt_tokens.iter().zip(&self.history).take_while(|(a, b)| a == b).count();
+        let shared = prompt_tokens.iter().zip(self.history()).take_while(|(a, b)| a == b).count();
         // The last token always runs: its logits are the result.
         let reused = shared.min(prompt_tokens.len() - 1);
         self.run(&prompt_tokens[reused..], reused);
@@ -1149,22 +1335,34 @@ impl InferenceEngine {
     pub fn extend_into(&mut self, tokens: &[u32], logits: &mut [f32]) {
         let vocab = self.config.vocab_size;
         assert!(!tokens.is_empty() && logits.len() == tokens.len() * vocab, "one row of logits per token");
-        assert!(self.pos + tokens.len() <= self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
-        self.run_into(tokens, self.pos, logits);
-        self.logits.copy_from_slice(&logits[logits.len() - vocab..]);
+        assert!(self.pos() + tokens.len() <= self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
+        self.run_into(tokens, self.pos(), logits);
+        self.sequences[self.selected].logits.copy_from_slice(&logits[logits.len() - vocab..]);
     }
 
     /// Forgets every position from `len` on. [`Self::logits`] keeps its contents, which then
     /// belong to a position that may be gone.
     pub fn rewind(&mut self, len: usize) {
-        assert!(len <= self.pos, "cannot rewind from {} to {len}", self.pos);
-        self.history.truncate(len);
-        self.pos = len;
+        assert!(len <= self.pos(), "cannot rewind from {} to {len}", self.pos());
+        self.sequences[self.selected].history.truncate(len);
     }
 
     /// The logits of the last position that ran.
     pub fn logits(&self) -> &[f32] {
-        &self.logits
+        self.logits_of(self.selected)
+    }
+
+    /// [`Self::logits`] of `sequence`.
+    pub fn logits_of(&self, sequence: usize) -> &[f32] {
+        &self.sequences[sequence].logits
+    }
+
+    /// Runs `tokens` after the cached ones, leaving the last one's logits in
+    /// [`Self::logits`]: for processing a prompt in parts.
+    pub fn extend(&mut self, tokens: &[u32]) {
+        assert!(!tokens.is_empty(), "extend needs at least one token");
+        assert!(self.pos() + tokens.len() <= self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
+        self.run(tokens, self.pos());
     }
 
     fn check_prompt(&self, prompt_tokens: &[u32]) {
@@ -1186,15 +1384,15 @@ impl InferenceEngine {
     /// Decode step returning a borrow of the engine's logits buffer. On the CPU backend this
     /// performs no heap allocation.
     pub fn decode_step_into(&mut self, token: u32, pos: usize) -> &[f32] {
-        assert_eq!(pos, self.pos, "decode_step position must equal the cache position");
+        assert_eq!(pos, self.pos(), "decode_step position must equal the cache position");
         assert!(pos < self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
         self.run(&[token], pos);
-        &self.logits
+        self.logits()
     }
 
     /// Samples a token from the current logits buffer.
     pub fn sample_current(&mut self) -> u32 {
-        self.sampler.sample(&self.logits)
+        self.sampler.sample(&self.sequences[self.selected].logits)
     }
 
     /// Encodes `prompt` (with `<BOS>`), prefills, then samples up to `max_tokens` tokens,
@@ -1227,10 +1425,10 @@ impl InferenceEngine {
             }
             generated += 1;
             stream.push(self.tokenizer.token_bytes(next), &mut callback);
-            if generated == max_tokens || self.pos >= self.max_seq_len() {
+            if generated == max_tokens || self.pos() >= self.max_seq_len() {
                 break;
             }
-            let pos = self.pos;
+            let pos = self.pos();
             self.decode_step_into(next, pos);
         }
         stream.finish(&mut callback);
@@ -1521,6 +1719,116 @@ mod tests {
     #[test]
     fn prefill_and_decode_match_uncached_forward_on_gpu() {
         check_cached_matches_uncached(Device::Gpu);
+    }
+
+    /// Drives an engine of 20 sequences next to one engine per sequence with the same tokens:
+    /// prompts of unequal length (longer than one attention tile, too), batches whose members
+    /// change, a rewind and a reused slot. `fail_at` makes the GPU fail in that round.
+    fn check_batches(build: &dyn Fn() -> InferenceEngine, tolerance: f32, fail_at: Option<usize>, what: &str) {
+        const N: usize = 20;
+        let mut many = build().with_sequences(N).unwrap();
+        let mut alone = build().with_sequences(1).unwrap();
+        let vocab = many.config().vocab_size;
+        let token = |s: usize, i: usize| ((s * 101 + i * 37 + s * i) % vocab) as u32;
+        let mut texts: Vec<Vec<u32>> = (0..N).map(|s| (0..1 + (s * 29) % 90).map(|i| token(s, i)).collect()).collect();
+        let check = |many: &InferenceEngine, alone: &mut InferenceEngine, s: usize, text: &[u32], round: usize| {
+            let want = alone.prefill(text);
+            let worst = many.logits_of(s).iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < tolerance, "{what}: sequence {s} in round {round}: max |Δ| = {worst}");
+        };
+        for (s, text) in texts.iter().enumerate() {
+            many.select(s);
+            // In two parts, as a scheduler would.
+            let cut = text.len() / 2;
+            if cut > 0 {
+                many.extend(&text[..cut]);
+            }
+            many.extend(&text[cut..]);
+        }
+        many.select(3);
+        for round in 0..8 {
+            // All 20, then fewer: several blocks of rows, a partial one, and a single row.
+            let members: Vec<usize> = match round {
+                0 => (0..N).rev().collect(),
+                1 => vec![7],
+                r => (0..N).filter(|s| s % r == 0).collect(),
+            };
+            if fail_at == Some(round) {
+                let Backend::Gpu(runner) = &mut many.backend else { panic!("{what}: not on the GPU") };
+                runner.fail_next_forward = true;
+            }
+            let steps: Vec<_> = members.iter().map(|&s| (s, token(s + round, texts[s].len()))).collect();
+            many.decode_batch(&steps);
+            for &(s, t) in &steps {
+                texts[s].push(t);
+            }
+            assert_eq!(many.pos(), texts[3].len(), "the selection does not change");
+            for &s in &members {
+                check(&many, &mut alone, s, &texts[s], round);
+            }
+            if round == 3 {
+                // Sequence 6 goes back a few tokens, and 12 takes a new prompt.
+                many.select(6);
+                texts[6].truncate(5);
+                many.rewind(5);
+                many.select(12);
+                texts[12] = (0..70).map(|i| token(31, i)).collect();
+                many.prefill_into(&texts[12]);
+                many.select(3);
+            }
+        }
+        // Sequences that sat out the last rounds were not touched.
+        for (s, text) in texts.iter().enumerate() {
+            many.select(s);
+            assert_eq!(many.history(), &text[..]);
+            many.decode_batch(&[(s, 1)]);
+            check(&many, &mut alone, s, &[&text[..], &[1]].concat(), 99);
+        }
+        assert_eq!(many.device() == Device::Cpu, fail_at.is_some() || alone.device() == Device::Cpu);
+    }
+
+    #[test]
+    fn batches_of_sequences_match_separate_engines() {
+        let cfg = ModelConfig::tiny_test();
+        let biased = ModelConfig { qkv_bias: true, ..cfg.clone() };
+        let gpu = device::gpu_for_test("the batched decoding check");
+        for (cfg, seed) in [(cfg, 5), (biased, 6)] {
+            let model = FerrumForCausalLM::new(cfg, seed).unwrap();
+            let engine = |device, weights, kv| {
+                let tok = ByteLevelBpeTokenizer::new();
+                InferenceEngine::on_device_with(model.clone(), tok, Sampler::greedy(), device, weights)
+                    .with_kv_format(kv)
+                    .unwrap()
+            };
+            check_batches(&|| engine(Device::Cpu, GpuWeights::F32, KvFormat::F32), 1e-4, None, "cpu");
+            let quantized = || {
+                let tok = ByteLevelBpeTokenizer::new();
+                InferenceEngine::on_cpu_from(&model, tok, Sampler::greedy(), CpuWeights::Q8_0).unwrap()
+            };
+            check_batches(&quantized, 1e-4, None, "quantized cpu");
+            if !gpu {
+                continue;
+            }
+            // Rounding differs between the kernels, and q8 caches can round it up to a step.
+            for (weights, kv, tolerance) in [
+                (GpuWeights::F32, KvFormat::F32, 1e-4),
+                (GpuWeights::Q8, KvFormat::F16, 1e-3),
+                (GpuWeights::F16, KvFormat::Q8, 1e-2),
+            ] {
+                let what = format!("gpu {} {}", weights.name(), kv.name());
+                check_batches(&|| engine(Device::Gpu, weights, kv), tolerance, None, &what);
+            }
+            check_batches(&|| engine(Device::Gpu, GpuWeights::F32, KvFormat::F32), 1e-4, Some(2), "failing gpu");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "twice")]
+    fn a_batch_takes_each_sequence_once() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 1).unwrap();
+        let tok = ByteLevelBpeTokenizer::new();
+        let engine = InferenceEngine::on_device(model, tok, Sampler::greedy(), Device::Cpu);
+        engine.with_sequences(2).unwrap().decode_batch(&[(1, 5), (0, 5), (1, 6)]);
     }
 
     #[test]
@@ -1899,10 +2207,10 @@ mod tests {
                 let mut r = GpuRunner::with_buffer_limit(ctx, &model, format, KvFormat::F32, max_bytes).unwrap();
                 assert_eq!(r.proj.len(), if max_bytes == 1 { cfg.n_layers + 2 } else { 1 });
                 let mut out = vec![0.0; cfg.vocab_size];
-                r.forward(&ids[..5], 0, &mut out).unwrap();
+                r.forward(0, &ids[..5], 0, &mut out).unwrap();
                 let mut rows = vec![out.clone()];
                 for (pos, &t) in ids.iter().enumerate().skip(5) {
-                    r.forward(&[t], pos, &mut out).unwrap();
+                    r.forward(0, &[t], pos, &mut out).unwrap();
                     rows.push(out.clone());
                 }
                 logits.push(rows);

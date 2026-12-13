@@ -46,15 +46,27 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
 
 @compute @workgroup_size(256, 1, 1)
 fn rope(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= p.p0) {
-        return;
+    if (gid.x < p.p0) {
+        rotate(gid.x, p.p3 + gid.x / p.p2 / p.p1);
     }
+}
+
+// rope_rows: the same with token t at position rp_rows[t].x. p3 is unused.
+@group(0) @binding(3) var<storage, read> rp_rows: array<vec2<u32>>;
+
+@compute @workgroup_size(256, 1, 1)
+fn rope_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < p.p0) {
+        rotate(gid.x, rp_rows[gid.x / p.p2 / p.p1].x);
+    }
+}
+
+// Rotates pair idx, of a token at position pos.
+fn rotate(idx: u32, pos: u32) {
     let half = p.p2;
     let i = idx % half;
     let row = idx / half;
-    let t = row / p.p1;
-    let table = (p.p3 + t) * half + i;
+    let table = pos * half + i;
     let c = rp_t[p.p5 + table];
     let s = rp_t[p.p6 + table];
     let base = p.p4 + row * 2u * half + 2u * i;

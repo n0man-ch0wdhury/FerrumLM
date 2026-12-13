@@ -148,6 +148,7 @@ struct HostPool {
 struct Pipelines {
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
+    rope_rows: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
     add_bias: wgpu::ComputePipeline,
@@ -173,7 +174,9 @@ struct WeightPipelines {
 struct KvPipelines {
     attention: wgpu::ComputePipeline,
     attention_tile: wgpu::ComputePipeline,
+    attention_rows: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
+    kv_store_rows: wgpu::ComputePipeline,
 }
 
 /// Largest `d_head` the attention kernel supports (one lane per output dimension).
@@ -360,6 +363,7 @@ impl GpuContext {
         let kernels = Pipelines {
             rms_norm: pipeline("rms_norm"),
             rope: pipeline("rope"),
+            rope_rows: pipeline("rope_rows"),
             silu_mul: pipeline("silu_mul"),
             add_assign: pipeline("add_assign"),
             add_bias: pipeline("add_bias"),
@@ -433,7 +437,9 @@ impl GpuContext {
             KvPipelines {
                 attention: compute_pipeline(&self.device, &module, "attention"),
                 attention_tile: compute_pipeline(&self.device, &tile, "attention_tile"),
+                attention_rows: compute_pipeline(&self.device, &module, "attention_rows"),
                 kv_store: compute_pipeline(&self.device, &module, "kv_store"),
+                kv_store_rows: compute_pipeline(&self.device, &module, "kv_store_rows"),
             }
         })
     }
@@ -815,12 +821,18 @@ pub enum Kernel {
     RmsNorm,
     /// Rotary position embedding (in place).
     Rope,
+    /// The same with a position per token, from a [`RowTable`].
+    RopeRows,
     /// Causal GQA over a KV-cache in the given format.
     Attention(KvFormat),
     /// The same for several tokens at once, 64 of them sharing each key and value read.
     AttentionTile(KvFormat),
+    /// The same for tokens of different sequences, from a [`RowTable`].
+    AttentionRows(KvFormat),
     /// New f32 key and value rows into a KV-cache in the given format.
     KvStore(KvFormat),
+    /// The same with a cache row per token, from a [`RowTable`].
+    KvStoreRows(KvFormat),
     /// SwiGLU gating `a = silu(a) · b`.
     SiluMul,
     /// Residual add `a += b`.
@@ -858,8 +870,11 @@ impl GpuContext {
             Kernel::NormSwiglu(f) => &self.weight_pipelines(f).norm_swiglu,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
+            Kernel::RopeRows => &k.rope_rows,
             Kernel::Attention(f) => &self.kv_pipelines(f).attention,
             Kernel::AttentionTile(f) => &self.kv_pipelines(f).attention_tile,
+            Kernel::AttentionRows(f) => &self.kv_pipelines(f).attention_rows,
+            Kernel::KvStoreRows(f) => &self.kv_pipelines(f).kv_store_rows,
             Kernel::KvStore(f) => &self.kv_pipelines(f).kv_store,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
@@ -903,6 +918,12 @@ pub trait KernelSink {
     /// Records one dispatch of `kernel` over `groups` workgroups.
     fn emit(&mut self, kernel: Kernel, params: KernelParams, buffers: &[&GpuBuffer], groups: (u32, u32, u32));
 }
+
+/// Where the tokens of one pass go when they belong to different sequences: for token `t`, the
+/// words `2t` (its position, for RoPE and the length of its history) and `2t + 1` (the cache
+/// row its key and value take, with the rest of its sequence in the rows just before it).
+#[derive(Clone, Copy)]
+pub struct RowTable<'a>(pub &'a GpuBuffer);
 
 /// Workgroups needed to cover `n` invocations of a 256-wide 1-D kernel.
 fn groups_256(n: usize) -> usize {
@@ -1126,6 +1147,91 @@ pub trait Kernels: KernelSink {
         let kernel = Kernel::KvStore(kv);
         let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
         self.emit(kernel, params, &[k, v, k_cache, v_cache], groups);
+        Ok(())
+    }
+
+    /// [`Self::rope`] on all of `x` with token `t` at the position `rows` gives.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_rows(
+        &mut self,
+        x: &GpuBuffer,
+        tables: &GpuBuffer,
+        cos_off: usize,
+        sin_off: usize,
+        n: usize,
+        heads: usize,
+        d_head: usize,
+        rows: RowTable,
+    ) -> Result<(), GpuError> {
+        let pairs = n * heads * (d_head / 2);
+        let (heads, half) = (heads as u32, (d_head / 2) as u32);
+        let params = params8([pairs as u32, heads, half, 0, 0, cos_off as u32, sin_off as u32, 0]);
+        let groups = checked_groups(self.context(), Kernel::RopeRows, (groups_256(pairs), 1, 1))?;
+        self.emit(Kernel::RopeRows, params, &[x, tables, rows.0], groups);
+        Ok(())
+    }
+
+    /// [`Self::kv_store`] with token `t` going to the cache row `rows` gives, counted from
+    /// word `off` of the caches.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store_rows(
+        &mut self,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        off: usize,
+        n: usize,
+        kv_dim: usize,
+        kv: KvFormat,
+        rows: RowTable,
+    ) -> Result<(), GpuError> {
+        if !kv.supports(kv_dim) {
+            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kv_dim} values", kv.name())));
+        }
+        let units = kv.units(kv_dim);
+        let params = params8([n as u32, kv_dim as u32, off as u32, kv.row_words(kv_dim) as u32, units as u32, 0, 0, 0]);
+        let kernel = Kernel::KvStoreRows(kv);
+        let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
+        self.emit(kernel, params, &[k, v, k_cache, v_cache, rows.0], groups);
+        Ok(())
+    }
+
+    /// [`Self::attention`] for `n` tokens of different sequences: each attends to its own
+    /// sequence's cache rows up to its own, as `rows` gives them, counted from word `off` of
+    /// the caches.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows(
+        &mut self,
+        q: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        off: usize,
+        out: &GpuBuffer,
+        n: usize,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        d_head: usize,
+        kv: KvFormat,
+        rows: RowTable,
+    ) -> Result<(), GpuError> {
+        if d_head > MAX_ATTENTION_HEAD_DIM {
+            return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
+        }
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let params = params8([
+            0,
+            n_q_heads as u32,
+            n_kv_heads as u32,
+            d_head as u32,
+            off as u32,
+            off as u32,
+            scale.to_bits(),
+            kv.row_words(n_kv_heads * d_head) as u32,
+        ]);
+        let kernel = Kernel::AttentionRows(kv);
+        let groups = checked_groups(self.context(), kernel, (n_q_heads, n, 1))?;
+        self.emit(kernel, params, &[q, k_cache, v_cache, out, rows.0], groups);
         Ok(())
     }
 
@@ -2000,6 +2106,59 @@ mod tests {
         let mut batch = ctx.batch();
         let dh = MAX_ATTENTION_HEAD_DIM + 2;
         assert!(batch.attention(&qb, (&qb, 0), (&qb, 0), &ob, 1, 0, 1, 1, dh, KvFormat::F32).is_err());
+    }
+
+    /// The `_rows` kernels on tokens of three sequences equal the ordinary ones run on each
+    /// token alone, bit for bit: the same arithmetic with positions and rows from the table.
+    #[test]
+    fn row_table_kernels_match_one_sequence_at_a_time() {
+        let Some(ctx) = gpu() else { return };
+        let (hq, hkv, dh, slot, off) = (4, 2, 32, 300, 5);
+        let kvd = hkv * dh;
+        // (sequence, position) of each token: unequal lengths, one sequence empty before.
+        let tokens = [(2, 299), (0, 0), (1, 70)];
+        let n = tokens.len();
+        let table: Vec<u32> = tokens.iter().flat_map(|&(s, pos)| [pos as u32, (s * slot + pos) as u32]).collect();
+        let rows = ctx.upload_u32(&table, "rows").unwrap();
+        let rope_t = ctx.upload(&pseudo(2 * slot * dh / 2, 50), "tables").unwrap();
+        let sin = slot * dh / 2;
+        let history = [pseudo(3 * slot * kvd, 51), pseudo(3 * slot * kvd, 52)].map(|h| ctx.upload(&h, "h").unwrap());
+        let (q, k, v) = (pseudo(n * hq * dh, 53), pseudo(n * kvd, 54), pseudo(n * kvd, 55));
+        for kv in KvFormat::ALL {
+            let rw = kv.row_words(kvd);
+            let cache = || ctx.zeros(off + 3 * slot * rw, "cache").unwrap();
+            let up = |x: &[f32]| ctx.upload(x, "x").unwrap();
+            let (kc, vc, qb, kb, vb) = (cache(), cache(), up(&q), up(&k), up(&v));
+            let out = ctx.zeros(n * hq * dh, "out").unwrap();
+            let mut b = ctx.batch();
+            b.kv_store(&history[0], &history[1], &kc, &vc, off, 3 * slot, kvd, kv).unwrap();
+            b.rope_rows(&qb, &rope_t, 0, sin, n, hq, dh, RowTable(&rows)).unwrap();
+            b.rope_rows(&kb, &rope_t, 0, sin, n, hkv, dh, RowTable(&rows)).unwrap();
+            b.kv_store_rows(&kb, &vb, &kc, &vc, off, n, kvd, kv, RowTable(&rows)).unwrap();
+            b.attention_rows(&qb, &kc, &vc, off, &out, n, hq, hkv, dh, kv, RowTable(&rows)).unwrap();
+            b.submit();
+            let got = read_all(ctx, &out);
+
+            let (kc1, vc1) = (cache(), cache());
+            let mut b = ctx.batch();
+            b.kv_store(&history[0], &history[1], &kc1, &vc1, off, 3 * slot, kvd, kv).unwrap();
+            b.submit();
+            for (t, &(s, pos)) in tokens.iter().enumerate() {
+                let row = |x: &[f32], w: usize| up(&x[t * w..(t + 1) * w]);
+                let (q1, k1, v1) = (row(&q, hq * dh), row(&k, kvd), row(&v, kvd));
+                let o1 = ctx.zeros(hq * dh, "o1").unwrap();
+                let first = off + s * slot * rw;
+                let mut b = ctx.batch();
+                b.rope((&q1, 0), &rope_t, 0, sin, 1, hq, dh, pos).unwrap();
+                b.rope((&k1, 0), &rope_t, 0, sin, 1, hkv, dh, pos).unwrap();
+                b.kv_store(&k1, &v1, &kc1, &vc1, first + pos * rw, 1, kvd, kv).unwrap();
+                b.attention(&q1, (&kc1, first), (&vc1, first), &o1, 1, pos, hq, hkv, dh, kv).unwrap();
+                b.submit();
+                assert_eq!(got[t * hq * dh..(t + 1) * hq * dh], read_all(ctx, &o1), "token {t} {kv:?}");
+            }
+            let bits = |b: &GpuBuffer| read_all(ctx, b).iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&kc) == bits(&kc1) && bits(&vc) == bits(&vc1), "caches differ {kv:?}");
+        }
     }
 
     /// Stored rows decode to the input within the format's rounding: exact for f32, an f16
