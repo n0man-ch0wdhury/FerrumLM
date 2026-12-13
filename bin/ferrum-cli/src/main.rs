@@ -17,7 +17,7 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ferrum_infer::chat::{ChatTemplate, Message, Role};
-use ferrum_infer::{GpuWeights, InferenceEngine, Sampler};
+use ferrum_infer::{CpuWeights, GpuWeights, InferenceEngine, KvFormat, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig, WeightSource};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
@@ -77,6 +77,61 @@ enum Command {
     Bench(BenchArgs),
 }
 
+/// Number formats of the weights and the KV-cache.
+#[derive(Args)]
+struct PrecisionArgs {
+    /// Format of the weights on the GPU: f32 (exact), f16 (half the memory and weight
+    /// traffic), q8 (8-bit, about a quarter), q4 (4-bit, about an eighth; fastest, least
+    /// accurate) or q4g16 (4-bit with twice the scales: a little larger, more accurate).
+    /// Ignored on the CPU.
+    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4", "q4g16"])]
+    gpu_weights: String,
+    /// Format of the weights on the CPU: f32 (exact), q8_0 (8-bit blocks of 32 sharing an
+    /// f16 scale, about a quarter of the memory) or q4_0 (4-bit, about an eighth). The
+    /// quantized formats multiply integers (AVX2 when available) and keep the embeddings and
+    /// output head in q8_0. Ignored on the GPU.
+    #[arg(long, default_value = "f32", value_parser = ["f32", "q8_0", "q4_0"])]
+    cpu_weights: String,
+    /// Format of the KV-cache: f32 (exact), f16 (half the memory; GPU only, the CPU keeps
+    /// f32) or q8 (8-bit blocks of 32, about a quarter; paged on the CPU).
+    #[arg(long, default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    kv_cache: String,
+}
+
+impl PrecisionArgs {
+    fn gpu(&self) -> GpuWeights {
+        GpuWeights::ALL.into_iter().find(|f| f.name() == self.gpu_weights).expect("clap restricts --gpu-weights")
+    }
+
+    /// The quantized CPU format, or `None` for f32.
+    fn cpu(&self) -> Option<CpuWeights> {
+        match self.cpu_weights.as_str() {
+            "q8_0" => Some(CpuWeights::Q8_0),
+            "q4_0" => Some(CpuWeights::Q4_0),
+            _ => None,
+        }
+    }
+
+    fn kv(&self) -> KvFormat {
+        KvFormat::ALL.into_iter().find(|f| f.name() == self.kv_cache).expect("clap restricts --kv-cache")
+    }
+
+    /// An engine for an in-memory model on `device`, in these formats.
+    fn engine(
+        &self,
+        model: FerrumForCausalLM,
+        tok: ByteLevelBpeTokenizer,
+        sampler: Sampler,
+        device: device::Device,
+    ) -> Result<InferenceEngine> {
+        let engine = match (device, self.cpu()) {
+            (device::Device::Cpu, Some(q)) => InferenceEngine::on_cpu_from(&model, tok, sampler, q)?,
+            _ => InferenceEngine::on_device_with(model, tok, sampler, device, self.gpu()),
+        };
+        engine.with_kv_format(self.kv())
+    }
+}
+
 #[derive(Args)]
 struct BenchArgs {
     /// Architecture preset: tiny, nano or small.
@@ -91,24 +146,16 @@ struct BenchArgs {
     /// Seed for weights and the synthetic prompt.
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Format of the weights on the GPU: f32 (exact), f16 (half the memory and weight
-    /// traffic), q8 (8-bit, about a quarter), q4 (4-bit, about an eighth; fastest, least
-    /// accurate) or q4g16 (4-bit with twice the scales: a little larger, more accurate).
-    /// Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4", "q4g16"])]
-    gpu_weights: String,
+    #[command(flatten)]
+    precision: PrecisionArgs,
 }
 
 #[derive(Args)]
 struct ChatArgs {
     #[command(flatten)]
     model: ModelArgs,
-    /// Format of the weights on the GPU: f32 (exact), f16 (half the memory and weight
-    /// traffic), q8 (8-bit, about a quarter), q4 (4-bit, about an eighth; fastest, least
-    /// accurate) or q4g16 (4-bit with twice the scales: a little larger, more accurate).
-    /// Ignored on the CPU.
-    #[arg(long, default_value = "f16", value_parser = ["f32", "f16", "q8", "q4", "q4g16"])]
-    gpu_weights: String,
+    #[command(flatten)]
+    precision: PrecisionArgs,
     /// Prompt text.
     #[arg(long)]
     prompt: String,
@@ -156,10 +203,6 @@ fn main() -> Result<()> {
         Command::Chat(args) => chat(args),
         Command::Bench(args) => bench(args),
     }
-}
-
-fn gpu_weights(name: &str) -> GpuWeights {
-    GpuWeights::ALL.into_iter().find(|f| f.name() == name).expect("clap restricts --gpu-weights to known formats")
 }
 
 fn preset_config(name: &str) -> Result<ModelConfig> {
@@ -212,29 +255,34 @@ impl ModelArgs {
         Ok(tok)
     }
 
-    /// An inference engine on the current device. A Hugging Face model bound for the GPU is
-    /// encoded straight from its files, one tensor at a time, so the host never holds it in
-    /// f32 (a 1B-parameter model would need 4 GB); if the GPU cannot take it, the model is
-    /// loaded into host memory for the CPU instead.
-    fn engine(&self, sampler: impl Fn() -> Sampler, gpu_weights: GpuWeights) -> Result<InferenceEngine> {
-        if ferrum_train::hf::is_hf_model_dir(&self.model) && device::current() == device::Device::Gpu {
+    /// An inference engine on the current device. A Hugging Face model bound for the GPU, or
+    /// for the CPU with quantized weights, is encoded straight from its files, one tensor at
+    /// a time, so the host never holds it in f32 (a 1B-parameter model would need 4 GB). If
+    /// the GPU cannot take it, the model goes to the CPU instead.
+    fn engine(&self, sampler: impl Fn() -> Sampler, p: &PrecisionArgs) -> Result<InferenceEngine> {
+        if ferrum_train::hf::is_hf_model_dir(&self.model) {
             let checkpoint = ferrum_train::hf::HfCheckpoint::open(&self.model, self.max_seq_len)?;
-            let tok = self.hf_tokenizer(checkpoint.config().vocab_size)?;
-            match InferenceEngine::on_gpu_from(&checkpoint, tok, sampler(), gpu_weights) {
-                Ok(engine) => return Ok(engine),
-                Err(e) => {
+            let tok = || self.hf_tokenizer(checkpoint.config().vocab_size);
+            if device::current() == device::Device::Gpu {
+                match InferenceEngine::on_gpu_from(&checkpoint, tok()?, sampler(), p.gpu())
+                    .and_then(|e| e.with_kv_format(p.kv()))
+                {
+                    Ok(engine) => return Ok(engine),
                     // The GPU has been tried; do not try it again with the host model.
-                    eprintln!(
-                        "ferrum: {e:#}; loading the model for the CPU instead (a smaller --gpu-weights format \
-                         or --max-seq-len may fit on the GPU)"
-                    );
-                    let (model, tok) = self.load()?;
-                    return Ok(InferenceEngine::on_device(model, tok, sampler(), device::Device::Cpu));
+                    Err(e) => eprintln!(
+                        "ferrum: {e:#}; running the model on the CPU instead (a smaller --gpu-weights or \
+                         --kv-cache format, or a shorter --max-seq-len, may fit on the GPU)"
+                    ),
                 }
             }
+            if let Some(q) = p.cpu() {
+                return InferenceEngine::on_cpu_from(&checkpoint, tok()?, sampler(), q)?.with_kv_format(p.kv());
+            }
+            let (model, tok) = self.load()?;
+            return p.engine(model, tok, sampler(), device::Device::Cpu);
         }
         let (model, tok) = self.load()?;
-        Ok(InferenceEngine::on_device_with(model, tok, sampler(), device::current(), gpu_weights))
+        p.engine(model, tok, sampler(), device::current())
     }
 
     fn load(&self) -> Result<(FerrumForCausalLM, ByteLevelBpeTokenizer)> {
@@ -487,7 +535,7 @@ fn eval(a: EvalArgs) -> Result<()> {
 }
 
 fn chat(a: ChatArgs) -> Result<()> {
-    let mut engine = a.model.engine(|| Sampler::new(a.temp, a.top_k, a.top_p, a.seed), gpu_weights(&a.gpu_weights))?;
+    let mut engine = a.model.engine(|| Sampler::new(a.temp, a.top_k, a.top_p, a.seed), &a.precision)?;
     let tok = engine.tokenizer();
     let template = match a.chat_template.as_str() {
         "auto" => ChatTemplate::detect(tok),
@@ -555,13 +603,7 @@ fn bench(a: BenchArgs) -> Result<()> {
     let params = model.num_parameters();
     let mut rng = rand::rngs::StdRng::seed_from_u64(a.seed);
     let prompt: Vec<u32> = (0..a.prompt_len).map(|_| rng.random_range(0..cfg.vocab_size as u32)).collect();
-    let mut engine = InferenceEngine::on_device_with(
-        model,
-        ByteLevelBpeTokenizer::new(),
-        Sampler::greedy(),
-        device::current(),
-        gpu_weights(&a.gpu_weights),
-    );
+    let mut engine = a.precision.engine(model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), device::current())?;
 
     // Untimed warm-up: grows scratch to the prompt length and spins up worker threads.
     engine.prefill_into(&prompt);
@@ -596,8 +638,9 @@ fn bench(a: BenchArgs) -> Result<()> {
         );
     }
     println!(
-        "kv-cache          : {:.2} MB allocated (2 x {} layers x {} kv-heads x {} d_head x {} ctx x 4 B)",
+        "kv-cache          : {:.2} MB allocated, {} (2 x {} layers x {} kv-heads x {} d_head x {} ctx)",
         engine.kv_cache_bytes() as f64 / 1e6,
+        engine.kv_format().name(),
         cfg.n_layers,
         cfg.n_kv_heads,
         cfg.d_head(),
