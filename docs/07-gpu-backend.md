@@ -151,6 +151,7 @@ decode kernels need.
 | SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
 | `rope` | one invocation per rotated pair, in place |
 | `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over cache rows `0..=pos` in tiles of 256 keys with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
+| `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 3 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 64 keys ([docs/09](09-quantization-and-long-context.md) §1) |
 | `kv_store` (`attention.wgsl`) | new f32 K/V rows into an f16 or q8 cache |
 | `silu_mul`, `add_assign` | one invocation per element |
 

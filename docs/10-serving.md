@@ -69,8 +69,8 @@ Measured with Qwen2.5-0.5B (f16 weights, f16 KV-cache) on an RTX 2050:
 
 | Request | Prompt | From the cache | Time (26 tokens of output) |
 | --- | --- | --- | --- |
-| First turn | 2,566 tokens | 1 | 7.1 s |
-| Second turn | 2,605 tokens | 2,592 | 1.0 s |
+| First turn | 2,583 tokens | 3 | 2.9 s |
+| Second turn | 2,624 tokens | 2,608 | 0.9 s |
 
 There is one cache, so clients that alternate between conversations lose most of this.
 Keeping several conversations is what `ferrum-kv`'s page pool
