@@ -179,8 +179,9 @@ struct ChatArgs {
     /// that --model checks several at a time. The output stays --model's.
     #[arg(long)]
     draft_model: Option<PathBuf>,
-    /// Tokens the draft model proposes per round (1 to 16). 3 and 7 suit the GPU, which checks
-    /// tokens in groups of 4, one more than were proposed.
+    /// Tokens the draft model proposes per round (1 to 16). 3 suits the GPU, which checks
+    /// tokens in groups of 4, one more than were proposed. Prose after a long prompt does
+    /// better with 1.
     #[arg(long, default_value_t = 3, requires = "draft_model")]
     draft_tokens: usize,
     /// Maximum number of new tokens.

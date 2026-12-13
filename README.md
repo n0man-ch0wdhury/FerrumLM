@@ -90,7 +90,8 @@ cargo run --release -p ferrum-cli -- chat \
 #    --cpu-weights q8_0|q4_0 runs a Hugging Face model on the CPU with quantized weights
 #    (3-5x faster, less memory); --kv-cache f16|q8 shrinks the KV-cache. See docs/09.
 #    --draft-model DIR speeds up a large model with a small one that shares its vocabulary
-#    (15-76% faster for SmolLM2-1.7B on an RTX 2050), with the same output. See docs/11.
+#    (25-86% faster for SmolLM2-1.7B on an RTX 2050 with short prompts, little with long
+#    ones), with the same output. See docs/11 for when it pays.
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
