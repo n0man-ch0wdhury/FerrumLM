@@ -30,8 +30,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 
 /// Context length used when the caller does not choose one. Hugging Face models often
-/// declare 8k or more, but the KV-cache is allocated for the full context, and the GPU
-/// attention kernel supports at most 2048 tokens (`ferrum_gpu::MAX_ATTENTION_CONTEXT`).
+/// declare 32k or more, but the KV-cache is allocated for the full context up front.
 pub const DEFAULT_MAX_SEQ_LEN: usize = 2048;
 
 /// Whether `dir` looks like a Hugging Face model directory (a `config.json` naming a

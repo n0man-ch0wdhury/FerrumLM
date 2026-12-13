@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use ferrum_gpu::{
     DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, NormQkvRope, NormSwiglu,
-    FUSED_DECODE_COLUMNS, MAX_ATTENTION_CONTEXT,
+    FUSED_DECODE_COLUMNS, MAX_ATTENTION_HEAD_DIM,
 };
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
@@ -371,8 +371,8 @@ impl GpuRunner {
         max_bytes: usize,
     ) -> anyhow::Result<Self> {
         let cfg = source.config().clone();
-        if cfg.max_seq_len > MAX_ATTENTION_CONTEXT {
-            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", cfg.max_seq_len)).into());
+        if cfg.d_head() > MAX_ATTENTION_HEAD_DIM {
+            return Err(GpuError::TooLarge(format!("d_head {} > {MAX_ATTENTION_HEAD_DIM}", cfg.d_head())).into());
         }
         let (vocab, d) = (cfg.vocab_size, cfg.d_model);
         let mut packed: Vec<f32> = Vec::new();

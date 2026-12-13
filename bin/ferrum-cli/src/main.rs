@@ -190,7 +190,7 @@ struct ModelArgs {
     #[arg(long)]
     tokenizer: Option<PathBuf>,
     /// Context length for a Hugging Face model, capped at the model's own. The KV-cache is
-    /// sized for it, and GPU attention supports at most 2048 tokens.
+    /// allocated for all of it up front.
     #[arg(long, default_value_t = ferrum_train::hf::DEFAULT_MAX_SEQ_LEN)]
     max_seq_len: usize,
 }

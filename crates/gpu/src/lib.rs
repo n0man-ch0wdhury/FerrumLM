@@ -157,8 +157,8 @@ struct WeightPipelines {
     embed: wgpu::ComputePipeline,
 }
 
-/// Longest context the attention kernel supports (its score row lives in workgroup memory).
-pub const MAX_ATTENTION_CONTEXT: usize = 2048;
+/// Largest `d_head` the attention kernel supports (one lane per output dimension).
+pub const MAX_ATTENTION_HEAD_DIM: usize = 256;
 
 /// An open GPU device with compiled FerrumLM kernels.
 pub struct GpuContext {
@@ -1017,8 +1017,8 @@ pub trait Kernels: KernelSink {
         n_kv_heads: usize,
         d_head: usize,
     ) -> Result<(), GpuError> {
-        if start_pos + n > MAX_ATTENTION_CONTEXT {
-            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", start_pos + n)));
+        if d_head > MAX_ATTENTION_HEAD_DIM {
+            return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
         let params = params8([
@@ -1806,44 +1806,56 @@ mod tests {
     #[test]
     fn attention_kernel_matches_reference() {
         let Some(ctx) = gpu() else { return };
-        let (hq, hkv, dh, start, n, t_max) = (4, 2, 8, 3, 2, 16);
-        let kvd = hkv * dh;
-        let q = pseudo(n * hq * dh, 30);
-        let k = pseudo(t_max * kvd, 31);
-        let v = pseudo(t_max * kvd, 32);
-        let (qb, kb, vb) = (ctx.upload(&q, "q").unwrap(), ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
-        let ob = ctx.zeros(n * hq * dh, "o").unwrap();
-        let mut batch = ctx.batch();
-        batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, n, start, hq, hkv, dh).unwrap();
-        batch.submit();
-        let mut want = vec![0.0; n * hq * dh];
-        for t in 0..n {
-            for h in 0..hq {
-                let kh = h / (hq / hkv);
-                let len = start + t + 1;
-                let qv = &q[(t * hq + h) * dh..][..dh];
-                let mut sc: Vec<f32> = (0..len)
-                    .map(|s| {
-                        qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>()
-                            / (dh as f32).sqrt()
-                    })
-                    .collect();
-                let mx = sc.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = sc
-                    .iter_mut()
-                    .map(|x| {
-                        *x = (*x - mx).exp();
-                        *x
-                    })
-                    .sum();
-                for d in 0..dh {
-                    want[(t * hq + h) * dh + d] = (0..len).map(|s| sc[s] / sum * v[s * kvd + kh * dh + d]).sum();
+        // (hq, hkv, dh, start_pos, n, scale of q): within one 256-key tile, across tiles,
+        // past the old 2048-token limit, and scores large enough that the running max moves
+        // by more than exp's range (the rescaling must keep it exact).
+        let cases = [
+            (4, 2, 8, 3, 2, 1.0),
+            (4, 1, 16, 250, 9, 1.0),
+            (6, 2, 64, 700, 3, 4.0),
+            (2, 2, 128, 4999, 2, 1.0),
+            (8, 4, 64, 2600, 1, 30.0),
+        ];
+        for (seed, (hq, hkv, dh, start, n, q_scale)) in cases.into_iter().enumerate() {
+            let t_max = start + n;
+            let kvd = hkv * dh;
+            let s = seed as u32 * 10;
+            let q: Vec<f32> = pseudo(n * hq * dh, 30 + s).iter().map(|x| x * q_scale).collect();
+            let k = pseudo(t_max * kvd, 31 + s);
+            let v = pseudo(t_max * kvd, 32 + s);
+            let (qb, kb, vb) =
+                (ctx.upload(&q, "q").unwrap(), ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
+            let ob = ctx.zeros(n * hq * dh, "o").unwrap();
+            let mut batch = ctx.batch();
+            batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, n, start, hq, hkv, dh).unwrap();
+            batch.submit();
+            let mut want = vec![0.0; n * hq * dh];
+            for t in 0..n {
+                for h in 0..hq {
+                    let kh = h / (hq / hkv);
+                    let len = start + t + 1;
+                    let qv = &q[(t * hq + h) * dh..][..dh];
+                    let sc: Vec<f64> = (0..len)
+                        .map(|s| {
+                            let dot: f64 =
+                                qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| (a * b) as f64).sum();
+                            dot / (dh as f64).sqrt()
+                        })
+                        .collect();
+                    let mx = sc.iter().copied().fold(f64::MIN, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+                    let sum: f64 = e.iter().sum();
+                    for d in 0..dh {
+                        let o: f64 = (0..len).map(|s| e[s] / sum * v[s * kvd + kh * dh + d] as f64).sum();
+                        want[(t * hq + h) * dh + d] = o as f32;
+                    }
                 }
             }
+            assert_close(&read_all(ctx, &ob), &want, 1e-4, &format!("attention case {seed}"));
         }
-        assert_close(&read_all(ctx, &ob), &want, 1e-4, "attention");
+        let (qb, ob) = (ctx.zeros(512, "q").unwrap(), ctx.zeros(512, "o").unwrap());
         let mut batch = ctx.batch();
-        assert!(batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, 1, MAX_ATTENTION_CONTEXT, hq, hkv, dh).is_err());
+        assert!(batch.attention(&qb, (&qb, 0), (&qb, 0), &ob, 1, 0, 1, 1, MAX_ATTENTION_HEAD_DIM + 2).is_err());
     }
 
     #[test]

@@ -51,7 +51,7 @@ depends on the path:
 * **Training matmuls** (`kernels::gemm`): that one operation runs on the CPU. The first
   such fallback in a process prints a warning.
 * **Inference engine construction** (`InferenceEngine::on_device`): if no GPU is usable,
-  the model's weights do not fit, or its context exceeds `MAX_ATTENTION_CONTEXT = 2048`,
+  the model's weights or KV-cache do not fit, or its `d_head` exceeds 256,
   the engine is built on the CPU and says so on stderr. `InferenceEngine::device()` reports
   where it really runs. A CPU request never opens the GPU.
 * **Inference forward passes**: a GPU error returned to the engine switches it to the CPU for

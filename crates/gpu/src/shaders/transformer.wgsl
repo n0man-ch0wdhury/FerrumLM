@@ -65,21 +65,25 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ----------------------------------------------------------------------------------------
-// attention: causal GQA over the KV-cache. Workgroup (h, t) handles query head h of new
-// token t (absolute position start_pos + t) against cache rows 0..=start_pos + t.
+// attention: causal GQA over the KV-cache, any context length. Workgroup (h, t) handles
+// query head h of new token t (absolute position start_pos + t) against cache rows
+// 0..=start_pos + t, in tiles of 256 keys with an online softmax (as in FlashAttention):
+// a running max m and sum l, the output rescaled by exp(m_old - m_new) whenever m grows,
+// so no score array the length of the context is ever stored. Lane d accumulates output
+// dimension d, hence d_head <= 256.
 // p0 = start_pos, p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off,
 // p6 = bits(1/sqrt(d_head))
 // Q: [n, H_q, d_head]; K/V caches: [T_max, H_kv, d_head]; OUT: [n, H_q, d_head]
 // ----------------------------------------------------------------------------------------
-
-const MAX_CTX: u32 = 2048u;
 
 @group(0) @binding(1) var<storage, read> at_q: array<f32>;
 @group(0) @binding(2) var<storage, read> at_k: array<f32>;
 @group(0) @binding(3) var<storage, read> at_v: array<f32>;
 @group(0) @binding(4) var<storage, read_write> at_out: array<f32>;
 
-var<workgroup> at_scores: array<f32, 2048>;
+const AT_TILE: u32 = 256u;
+var<workgroup> at_scores: array<f32, 256>;
+var<workgroup> at_qs: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
     let li = lane.li;
@@ -89,40 +93,46 @@ fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
     let dh = p.p3;
     let kvd = p.p2 * dh;
     let kh = h / (hq / p.p2);
-    let len = min(p.p0 + t + 1u, MAX_CTX);
+    let len = p.p0 + t + 1u;
     let q_base = (t * hq + h) * dh;
     let scale = bitcast<f32>(p.p6);
-
-    for (var s = li; s < len; s += 256u) {
-        let k_base = p.p4 + s * kvd + kh * dh;
-        var dot = 0.0;
-        for (var d = 0u; d < dh; d++) {
-            dot += at_q[q_base + d] * at_k[k_base + d];
-        }
-        at_scores[s] = dot * scale;
+    if (li < dh) {
+        at_qs[li] = at_q[q_base + li] * scale;
     }
     workgroupBarrier();
 
     var m = -3.0e38;
-    for (var s = li; s < len; s += 256u) {
-        m = max(m, at_scores[s]);
-    }
-    let mx = wg_max(m, lane);
-
-    var sum = 0.0;
-    for (var s = li; s < len; s += 256u) {
-        let e = exp(at_scores[s] - mx);
-        at_scores[s] = e;
-        sum += e;
-    }
-    let inv = 1.0 / wg_sum(sum, lane);
-
-    for (var d = li; d < dh; d += 256u) {
-        var acc = 0.0;
-        for (var s = 0u; s < len; s++) {
-            acc += at_scores[s] * at_v[p.p5 + s * kvd + kh * dh + d];
+    var l = 0.0;
+    var acc = 0.0;
+    for (var s0 = 0u; s0 < len; s0 += AT_TILE) {
+        let s = s0 + li;
+        var score = -3.0e38;
+        if (s < len) {
+            let k_base = p.p4 + s * kvd + kh * dh;
+            var dot = 0.0;
+            for (var d = 0u; d < dh; d++) {
+                dot += at_qs[d] * at_k[k_base + d];
+            }
+            score = dot;
         }
-        at_out[q_base + d] = acc * inv;
+        let m_new = max(m, wg_max(score, lane));
+        let pr = select(0.0, exp(score - m_new), s < len);
+        at_scores[li] = pr;
+        let c = exp(m - m_new);
+        l = l * c + wg_sum(pr, lane);
+        m = m_new;
+        if (li < dh) {
+            let n_tile = min(AT_TILE, len - s0);
+            var a = 0.0;
+            for (var j = 0u; j < n_tile; j++) {
+                a += at_scores[j] * at_v[p.p5 + (s0 + j) * kvd + kh * dh + li];
+            }
+            acc = acc * c + a;
+        }
+        workgroupBarrier();
+    }
+    if (li < dh) {
+        at_out[q_base + li] = acc / l;
     }
 }
 
