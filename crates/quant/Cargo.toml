@@ -1,0 +1,11 @@
+[package]
+name = "ferrum-quant"
+description = "Block-quantized formats (Q8_0, Q4_0): quantization, dequantization and integer dot products on the CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+half.workspace = true
+rayon.workspace = true

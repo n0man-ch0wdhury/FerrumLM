@@ -431,6 +431,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-quant"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rayon",
+]
+
+[[package]]
 name = "ferrum-tensor"
 version = "0.1.0"
 dependencies = [

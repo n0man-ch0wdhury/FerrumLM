@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tokenizer",
+    "crates/quant",
     "crates/gpu",
     "crates/tensor",
     "crates/model",
@@ -19,6 +20,7 @@ rust-version = "1.90"
 [workspace.dependencies]
 # Internal crates
 ferrum-tokenizer = { path = "crates/tokenizer" }
+ferrum-quant = { path = "crates/quant" }
 ferrum-gpu = { path = "crates/gpu" }
 ferrum-tensor = { path = "crates/tensor" }
 ferrum-model = { path = "crates/model" }
