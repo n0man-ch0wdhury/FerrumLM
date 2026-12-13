@@ -47,9 +47,11 @@ pub struct ServeConfig {
     pub model_name: String,
     /// If set, requests need `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
-    /// Requests that run at once, each with a KV-cache of its own. `None`: 4 on a GPU, or as many
-    /// as fit in its memory, and 1 on the CPU.
+    /// Requests that run at once. `None`: 4 on a GPU and 1 on the CPU.
     pub parallel: Option<usize>,
+    /// Tokens in the KV-cache that they share on a GPU, at least one context. `None`: a whole
+    /// context for each, or as many as fit in the GPU's memory.
+    pub kv_tokens: Option<usize>,
     /// Requests that may wait while others run.
     pub max_queue: usize,
     /// Chat template: `auto`, `none` or a template's name.
@@ -121,7 +123,7 @@ impl Server {
         ready: impl FnOnce(&InferenceEngine),
     ) -> anyhow::Result<()> {
         let config = &self.shared.config;
-        let mut worker = Worker::new(build, &config.chat_template, config.defaults, config.parallel)?;
+        let mut worker = Worker::new(build, &config.chat_template, config.defaults, config.parallel, config.kv_tokens)?;
         self.shared.limit.store(worker.parallel() + config.max_queue, Relaxed);
         if worker.template().is_none() {
             eprintln!("ferrum: no chat template, so only /v1/completions is available");

@@ -220,11 +220,16 @@ struct ServeArgs {
     /// Name the model is served under (default: the model directory's name).
     #[arg(long)]
     model_name: Option<String>,
-    /// Requests that run at once, sharing each decode step. Each has a KV-cache for the whole
-    /// context, which also keeps its conversation for the next turn. Default: 4 on a GPU, or
-    /// as many as fit in its memory, and 1 on the CPU, where running several gains no speed.
+    /// Requests that run at once, sharing each decode step. Default: 4 on a GPU, and 1 on the
+    /// CPU, where running several gains no speed.
     #[arg(long, value_name = "N")]
     parallel: Option<usize>,
+    /// Size of the KV-cache that these requests share on a GPU, in tokens: at least the
+    /// context. It also keeps finished conversations for their next turn. When it is full, the
+    /// newest requests wait. Default: the whole context for each request, or as many contexts
+    /// as fit in the GPU's memory.
+    #[arg(long, value_name = "TOKENS")]
+    kv_tokens: Option<usize>,
     /// Requests that may wait while others run; more are refused with status 503.
     #[arg(long, default_value_t = 16)]
     max_queue: usize,
@@ -687,6 +692,7 @@ fn serve(a: ServeArgs) -> Result<()> {
         model_name: model_name.clone(),
         api_key,
         parallel: a.parallel,
+        kv_tokens: a.kv_tokens,
         max_queue: a.max_queue,
         chat_template: a.chat_template.clone(),
         defaults: SamplingDefaults { temperature: a.temp, top_k: a.top_k, top_p: a.top_p },
@@ -705,9 +711,10 @@ fn serve(a: ServeArgs) -> Result<()> {
         |engine| {
             eprintln!("inference: {}", engine.device_description());
             eprintln!(
-                "serving {model_name} ({} context, up to {} requests at once) at http://{addr}/v1",
+                "serving {model_name} ({} context, up to {} requests at once, {} tokens of KV-cache) at http://{addr}/v1",
                 engine.max_seq_len(),
-                engine.sequences()
+                engine.sequences(),
+                engine.kv_capacity()
             );
         },
     )

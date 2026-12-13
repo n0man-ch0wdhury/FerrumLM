@@ -75,6 +75,11 @@ pub struct Worker<'a> {
     /// When each sequence was last given to a task, as a count of tasks (0: never).
     last_used: Vec<usize>,
     admitted: usize,
+    /// Tokens in the KV-cache that the sequences share.
+    kv_tokens: usize,
+    /// How often a running request had to give up its cache.
+    #[cfg(test)]
+    pub preempted: usize,
     /// Makes the next step panic.
     #[cfg(test)]
     pub panic_next: bool,
@@ -85,26 +90,30 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     /// Builds the engine. `template` is a name for [`ChatTemplate::select`]. `parallel` is the
-    /// number of requests to run at once; `None` takes [`DEFAULT_PARALLEL`] on a GPU, or as
-    /// many as fit in its memory, and 1 on the CPU, where running several gains nothing.
+    /// number of requests to run at once; `None` takes [`DEFAULT_PARALLEL`] on a GPU and 1 on
+    /// the CPU, where running several gains nothing. `kv_tokens` is the size of the KV-cache
+    /// they share; `None` takes a whole context for each, or as many as fit in the GPU's memory.
     pub fn new(
         mut build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a,
         template: &str,
         defaults: SamplingDefaults,
         parallel: Option<usize>,
+        kv_tokens: Option<usize>,
     ) -> anyhow::Result<Self> {
         let clock = SuspendClock::new();
         let mut engine = build()?;
-        let mut n = parallel.unwrap_or(if engine.device() == Device::Gpu { DEFAULT_PARALLEL } else { 1 });
+        let n = parallel.unwrap_or(if engine.device() == Device::Gpu { DEFAULT_PARALLEL } else { 1 });
+        let context = engine.max_seq_len();
+        let mut tokens = kv_tokens.unwrap_or(n * context);
         let engine = loop {
-            match engine.with_sequences(n) {
+            match engine.with_kv_pool(n, tokens) {
                 Ok(e) => break e,
-                Err(e) if parallel.is_none() && n > 1 => {
-                    eprintln!("ferrum: no room for {n} requests at once ({e}); trying {}", n / 2);
-                    n /= 2;
+                Err(e) if kv_tokens.is_none() && tokens > context => {
+                    eprintln!("ferrum: no room for a KV-cache of {tokens} tokens ({e}); trying {}", tokens - context);
+                    tokens -= context;
                     engine = build()?;
                 }
-                Err(e) => return Err(e.context(format!("making room for {n} requests at once"))),
+                Err(e) => return Err(e.context(format!("making a KV-cache of {tokens} tokens for {n} requests"))),
             }
         };
         Ok(Self {
@@ -116,6 +125,9 @@ impl<'a> Worker<'a> {
             tasks: (0..n).map(|_| None).collect(),
             last_used: vec![0; n],
             admitted: 0,
+            kv_tokens: tokens,
+            #[cfg(test)]
+            preempted: 0,
             #[cfg(test)]
             panic_next: false,
             #[cfg(test)]
@@ -138,7 +150,7 @@ impl<'a> Worker<'a> {
         if self.engine.is_none() {
             // Watch from before the upload, so that a suspend during it counts.
             let clock = SuspendClock::new();
-            self.engine = Some(((self.build)()?.with_sequences(self.tasks.len())?, clock));
+            self.engine = Some(((self.build)()?.with_kv_pool(self.tasks.len(), self.kv_tokens)?, clock));
         }
         Ok(&mut self.engine.as_mut().expect("just built").0)
     }
@@ -199,15 +211,27 @@ impl<'a> Worker<'a> {
         self.engine()?;
         let engine = &mut self.engine.as_mut().expect("just built").0;
 
-        // The sequences with one token left take it in one pass.
-        let mut batch = Vec::new();
         for (s, slot) in self.tasks.iter_mut().enumerate() {
             let Some(task) = slot else { continue };
             engine.select(s);
             if engine.pos() == task.tokens.len() && !task.sample(engine) {
                 *slot = None;
-                continue;
             }
+        }
+
+        // Those with room for their tokens go on, the oldest first. After one that must wait,
+        // the younger ones wait as well, so that they do not take what it waits for.
+        let mut order: Vec<usize> = (0..self.tasks.len()).filter(|&s| self.tasks[s].is_some()).collect();
+        order.sort_by_key(|&s| self.last_used[s]);
+        let ready = (0..order.len()).take_while(|&i| self.make_room(order[i], &order[i + 1..])).count();
+        order.truncate(ready);
+        let engine = &mut self.engine.as_mut().expect("just built").0;
+
+        // The sequences with one token left take it in one pass.
+        let mut batch = Vec::new();
+        for &s in &order {
+            let task = self.tasks[s].as_ref().expect("has a task");
+            engine.select(s);
             if engine.pos() + 1 == task.tokens.len() {
                 batch.push((s, task.tokens[engine.pos()]));
             }
@@ -218,10 +242,8 @@ impl<'a> Worker<'a> {
 
         // Prompts, the oldest first, so that each is finished as soon as possible.
         let mut room = if batch.is_empty() { PROMPT_TOKENS_PER_IDLE_STEP } else { PROMPT_TOKENS_PER_STEP };
-        let mut order: Vec<usize> = (0..self.tasks.len()).collect();
-        order.sort_by_key(|&s| self.last_used[s]);
         for s in order {
-            let Some(task) = &self.tasks[s] else { continue };
+            let task = self.tasks[s].as_ref().expect("has a task");
             engine.select(s);
             let left = &task.tokens[engine.pos()..];
             let n = left.len().min(room);
@@ -231,6 +253,44 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Takes the KV-cache pages for all tokens of the task on sequence `s`. If there are too few,
+    /// first the conversations of free sequences lose theirs, the one not used for the longest
+    /// time first, and then the `younger` tasks, the youngest first. Such a task processes its
+    /// tokens again once there is room. Returns `false`, and takes nothing from anyone, if
+    /// that is still not enough.
+    ///
+    /// The cache holds at least one whole context, so there is always room for the oldest
+    /// task, and every task gets to be the oldest.
+    fn make_room(&mut self, s: usize, younger: &[usize]) -> bool {
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let len = self.tasks[s].as_ref().expect("has a task").tokens.len();
+        engine.select(s);
+        if engine.reserve(len) {
+            return true;
+        }
+        let mut idle: Vec<usize> = (0..self.tasks.len()).filter(|&s| self.tasks[s].is_none()).collect();
+        idle.sort_by_key(|&s| self.last_used[s]);
+        let victims = idle.into_iter().chain(younger.iter().rev().copied()).filter(|&v| engine.kv_held(v) > 0);
+        let victims: Vec<usize> = victims.collect();
+        let most = engine.kv_free() + engine.kv_held(s) + victims.iter().map(|&v| engine.kv_held(v)).sum::<usize>();
+        if most < len {
+            return false;
+        }
+        for v in victims {
+            #[cfg(test)]
+            {
+                self.preempted += usize::from(self.tasks[v].is_some());
+            }
+            engine.select(v);
+            engine.rewind(0);
+            engine.select(s);
+            if engine.reserve(len) {
+                return true;
+            }
+        }
+        unreachable!("the victims' pages are enough")
     }
 
     /// Starts waiting requests on free sequences, in order.
