@@ -11,6 +11,7 @@
 
 pub mod chat;
 mod cpu_quant;
+mod draft_length;
 pub mod speculative;
 
 use ferrum_model::{

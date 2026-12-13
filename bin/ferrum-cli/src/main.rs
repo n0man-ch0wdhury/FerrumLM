@@ -179,11 +179,12 @@ struct ChatArgs {
     /// that --model checks several at a time. The output stays --model's.
     #[arg(long)]
     draft_model: Option<PathBuf>,
-    /// Tokens the draft model proposes per round (1 to 16). 3 suits the GPU, which checks
-    /// tokens in groups of 4, one more than were proposed. Prose after a long prompt does
-    /// better with 1.
-    #[arg(long, default_value_t = 3, requires = "draft_model")]
-    draft_tokens: usize,
+    /// Tokens the draft model proposes per round (1 to 16). Default: chosen while generating,
+    /// down to none where plain decoding is faster. This depends on measured times, so with a
+    /// temperature above 0 the same --seed can give another text each time; with a fixed number
+    /// it does not.
+    #[arg(long, requires = "draft_model", value_name = "N")]
+    draft_tokens: Option<usize>,
     /// Maximum number of new tokens.
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
@@ -665,11 +666,12 @@ fn chat(a: ChatArgs) -> Result<()> {
     if let Decoder::Speculative(s) = &decoder {
         let s = s.stats();
         eprintln!(
-            "[speculation: {} of {} drafted tokens accepted ({:.0}%) in {} rounds]",
+            "[speculation: {} of {} drafted tokens accepted ({:.0}%) in {} rounds, {} of them without the draft]",
             s.accepted,
             s.drafted,
             100.0 * s.acceptance(),
-            s.rounds
+            s.rounds,
+            s.plain_rounds
         );
     }
     Ok(())
