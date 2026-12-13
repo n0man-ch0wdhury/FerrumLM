@@ -175,6 +175,8 @@ struct KvPipelines {
     attention: wgpu::ComputePipeline,
     attention_tile: wgpu::ComputePipeline,
     attention_rows: wgpu::ComputePipeline,
+    attention_decode: wgpu::ComputePipeline,
+    attention_decode_rows: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
     kv_store_rows: wgpu::ComputePipeline,
 }
@@ -182,12 +184,18 @@ struct KvPipelines {
 /// Largest `d_head` the attention kernel supports (one lane per output dimension).
 pub const MAX_ATTENTION_HEAD_DIM: usize = 256;
 
-/// Query tokens per workgroup of the tiled attention kernel, and its largest `d_head`.
+/// Query tokens per workgroup of the tiled attention kernel.
 const ATTENTION_TILE: usize = 64;
+
+/// Whether the attention kernels that load four values at a time take heads of `d_head`
+/// values. Their lanes hold 16 groups of 4.
+fn narrow_heads(d_head: usize) -> bool {
+    d_head <= 64 && d_head.is_multiple_of(4)
+}
 
 /// Fewest new tokens for which the tiled kernel, whose cost is that of [`ATTENTION_TILE`]
 /// tokens, beats one workgroup per token (`examples/attention_bench.rs`).
-const ATTENTION_TILE_MIN_TOKENS: usize = 3;
+const ATTENTION_TILE_MIN_TOKENS: usize = 5;
 
 /// An open GPU device with compiled FerrumLM kernels.
 pub struct GpuContext {
@@ -433,11 +441,14 @@ impl GpuContext {
                 })
             };
             let tile = module("attention_tile", kv::tile_shader_source(format));
+            let decode = module("attention_decode", kv::decode_shader_source(format));
             let module = module("attention", kv::shader_source(format, reduce_prelude(self.subgroups)));
             KvPipelines {
                 attention: compute_pipeline(&self.device, &module, "attention"),
                 attention_tile: compute_pipeline(&self.device, &tile, "attention_tile"),
                 attention_rows: compute_pipeline(&self.device, &module, "attention_rows"),
+                attention_decode: compute_pipeline(&self.device, &decode, "attention_decode"),
+                attention_decode_rows: compute_pipeline(&self.device, &decode, "attention_decode_rows"),
                 kv_store: compute_pipeline(&self.device, &module, "kv_store"),
                 kv_store_rows: compute_pipeline(&self.device, &module, "kv_store_rows"),
             }
@@ -829,6 +840,10 @@ pub enum Kernel {
     AttentionTile(KvFormat),
     /// The same for tokens of different sequences, from a [`RowTable`].
     AttentionRows(KvFormat),
+    /// [`Kernel::Attention`] for heads of at most 64 values, a multiple of 4.
+    AttentionDecode(KvFormat),
+    /// [`Kernel::AttentionRows`] for such heads.
+    AttentionDecodeRows(KvFormat),
     /// New f32 key and value rows into a KV-cache in the given format.
     KvStore(KvFormat),
     /// The same with a cache row per token, from a [`RowTable`].
@@ -873,6 +888,8 @@ impl GpuContext {
             Kernel::RopeRows => &k.rope_rows,
             Kernel::Attention(f) => &self.kv_pipelines(f).attention,
             Kernel::AttentionTile(f) => &self.kv_pipelines(f).attention_tile,
+            Kernel::AttentionDecode(f) => &self.kv_pipelines(f).attention_decode,
+            Kernel::AttentionDecodeRows(f) => &self.kv_pipelines(f).attention_decode_rows,
             Kernel::AttentionRows(f) => &self.kv_pipelines(f).attention_rows,
             Kernel::KvStoreRows(f) => &self.kv_pipelines(f).kv_store_rows,
             Kernel::KvStore(f) => &self.kv_pipelines(f).kv_store,
@@ -1115,9 +1132,13 @@ pub trait Kernels: KernelSink {
             kv.row_words(n_kv_heads * d_head) as u32,
         ]);
         params[8] = n as u32;
-        let tiled = n >= ATTENTION_TILE_MIN_TOKENS && d_head <= ATTENTION_TILE && d_head.is_multiple_of(4);
-        let (kernel, rows) =
-            if tiled { (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE)) } else { (Kernel::Attention(kv), n) };
+        let (kernel, rows) = if !narrow_heads(d_head) {
+            (Kernel::Attention(kv), n)
+        } else if n < ATTENTION_TILE_MIN_TOKENS {
+            (Kernel::AttentionDecode(kv), n)
+        } else {
+            (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE))
+        };
         let groups = checked_groups(self.context(), kernel, (n_q_heads, rows, 1))?;
         self.emit(kernel, params, &[q, k_cache.0, v_cache.0, out], groups);
         Ok(())
@@ -1229,7 +1250,7 @@ pub trait Kernels: KernelSink {
             scale.to_bits(),
             kv.row_words(n_kv_heads * d_head) as u32,
         ]);
-        let kernel = Kernel::AttentionRows(kv);
+        let kernel = if narrow_heads(d_head) { Kernel::AttentionDecodeRows(kv) } else { Kernel::AttentionRows(kv) };
         let groups = checked_groups(self.context(), kernel, (n_q_heads, n, 1))?;
         self.emit(kernel, params, &[q, k_cache, v_cache, out, rows.0], groups);
         Ok(())
@@ -1634,6 +1655,7 @@ mod tests {
                 ));
             }
             sources.push((format!("attention_tile_{}", kv.name()), kv::tile_shader_source(kv)));
+            sources.push((format!("attention_decode_{}", kv.name()), kv::decode_shader_source(kv)));
         }
         for format in WeightFormat::ALL {
             for subgroups in [false, true] {
@@ -2074,6 +2096,13 @@ mod tests {
             (3, 1, 64, 127, 65, 1.0),
             // Head sizes it does not take.
             (2, 2, 96, 5, 70, 1.0),
+            (16, 16, 18, 600, 1, 1.0),
+            // The decode kernel: one key, splits without keys, a partial last tile, and a
+            // head that fills only 5 of its 16 groups.
+            (4, 2, 64, 0, 1, 1.0),
+            (4, 2, 64, 20, 1, 1.0),
+            (4, 1, 64, 4100, 2, 30.0),
+            (8, 8, 20, 511, 1, 4.0),
         ];
         for (seed, (hq, hkv, dh, start, n, q_scale)) in cases.into_iter().enumerate() {
             let t_max = start + n;
@@ -2113,7 +2142,13 @@ mod tests {
     #[test]
     fn row_table_kernels_match_one_sequence_at_a_time() {
         let Some(ctx) = gpu() else { return };
-        let (hq, hkv, dh, slot, off) = (4, 2, 32, 300, 5);
+        for dh in [32, 96] {
+            check_row_tables(ctx, dh);
+        }
+    }
+
+    fn check_row_tables(ctx: &GpuContext, dh: usize) {
+        let (hq, hkv, slot, off) = (4, 2, 300, 5);
         let kvd = hkv * dh;
         // (sequence, position) of each token: unequal lengths, one sequence empty before.
         let tokens = [(2, 299), (0, 0), (1, 70)];

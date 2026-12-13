@@ -1,5 +1,5 @@
 //! KV-cache formats on the GPU: the row layout of each, and the WGSL that reads and writes
-//! it, spliced into `attention.wgsl` and `attention_tile.wgsl`.
+//! it, spliced into the attention shaders.
 
 /// How the GPU's KV-cache stores keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -168,4 +168,9 @@ pub(crate) fn shader_source(format: KvFormat, prelude: &str) -> String {
 /// The shader of attention for passes of several tokens, for `format`.
 pub(crate) fn tile_shader_source(format: KvFormat) -> String {
     include_str!("shaders/attention_tile.wgsl").replace("//{{LOADERS}}", &loaders4(format))
+}
+
+/// The shader of attention for single tokens with narrow heads, for `format`.
+pub(crate) fn decode_shader_source(format: KvFormat) -> String {
+    include_str!("shaders/attention_decode.wgsl").replace("//{{LOADERS}}", &loaders4(format))
 }

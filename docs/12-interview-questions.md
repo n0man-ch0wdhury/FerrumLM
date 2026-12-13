@@ -711,6 +711,6 @@ be loaded again.
 
 **150. What would you build next in this engine, and why?**
 Good answers name a measured bottleneck. Examples: a paged KV-cache on the GPU,
-because every sequence now reserves the whole context. Faster decoding with a long context, because each
-token reads its whole history alone, and Llama drops from 53 to 24 tok/s at 4,096 tokens. Training entirely on the GPU, because PCIe
+because every sequence now reserves the whole context.
+Training entirely on the GPU, because PCIe
 transfers dominate a training step.

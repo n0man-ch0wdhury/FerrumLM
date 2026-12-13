@@ -44,7 +44,7 @@ speed did not change.
 
 **Prompts: 64 queries per workgroup.** With one workgroup per (head, token), every token of a
 prompt reads all the keys before it from video memory again, and only `d_head` of the 256
-lanes work on the values. Passes of 3 tokens or more therefore use `attention_tile.wgsl`,
+lanes work on the values. Passes of 5 tokens or more therefore use `attention_tile.wgsl`,
 which takes 64 query tokens at once. For each tile of 64 keys it computes
 
 ```text
@@ -64,8 +64,29 @@ queries. One layer's pass of 512 tokens over a 4,096-token context, with Llama 3
 | f16 | 278 ms | 14.8 ms |
 | q8 | 312 ms | 14.7 ms |
 
-The tiled kernel does the work of 64 queries however few there are, so decoding and passes of
-2 tokens keep the other one. So do heads wider than 64 or not a multiple of 4.
+The tiled kernel does the work of 64 queries however few there are, so it does not suit
+shorter passes.
+
+**Decoding.** A single token has no other queries to share its keys with, but it can use the
+lanes better. `attention_decode.wgsl` takes passes of up to 4 tokens, and batches of
+different sequences ([docs/13](13-batched-decoding.md)):
+
+* All 256 lanes work on the values too: each adds 4 output dimensions for 16 of the 256 keys,
+  where 64 lanes went through all 256 keys before.
+* Keys and values are loaded four at a time, which is one word in q8 and two in f16.
+* Each group of 16 lanes runs an online softmax over its own keys. They are put together once
+  at the end, rescaled to the largest `m`, instead of a maximum and a sum over the whole
+  workgroup in every tile.
+
+One layer's attention for one token at 4,096 positions:
+
+| KV format | Before | Now |
+| --- | --- | --- |
+| f32 | 1.64 ms | 0.53 ms |
+| f16 | 1.65 ms | 0.33 ms |
+| q8 | 1.63 ms | 0.33 ms |
+
+Heads wider than 64, or not a multiple of 4, keep the first kernel for everything.
 
 Long prompts run in chunks of 512 tokens, each attending to the cache rows the earlier ones
 wrote. In one pass, Llama 3.2 1B's FFN activation (8,192 wide) would exceed the 65,535
@@ -246,26 +267,40 @@ except for the last 64 tokens, which are decoded greedily. TTFT is the time to r
 
 | Context | KV format | KV-cache | TTFT, one token per workgroup | TTFT, tiled | Decode |
 | --- | --- | --- | --- | --- | --- |
-| 512 | f32 | 32 MiB | 1.00 s | 0.79 s | 52.8 tok/s |
-| 512 | q8 | 8.5 MiB | 0.93 s | 0.78 s | 51.5 tok/s |
-| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 34.9 tok/s |
-| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | 34.6 tok/s |
-| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 24.1 tok/s |
-| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 24.0 tok/s |
-| 8192 | f16 | 256 MiB | | 18.1 s | 14.6 tok/s |
-| 16384 | f16 | 512 MiB | | 44.5 s | 8.3 tok/s |
+| 512 | f32 | 32 MiB | 1.00 s | 0.79 s | 59.0 tok/s |
+| 512 | q8 | 8.5 MiB | 0.93 s | 0.78 s | |
+| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 51.7 tok/s |
+| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | |
+| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 44.4 tok/s |
+| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 46.6 tok/s |
+| 8192 | f16 | 256 MiB | | 18.1 s | |
+| 16384 | f16 | 512 MiB | | 44.5 s | 31.2 tok/s |
 
-(Means of two runs up to 4,096, one run above.) Qwen2.5-0.5B, q8 weights and an f16 cache, at
+(Means of two runs up to 4,096, one run above. Decode is with the kernel of §1 for single tokens,
+not measured again in every row.) Qwen2.5-0.5B, q8 weights and an f16 cache, at
 4,096: 15.1 s before, 3.42 s now.
 
-The KV format changes memory, not speed. At a 40,960-token context the f32 cache (2.5 GiB)
+The KV format hardly changes the prompt's time. At a 40,960-token context the f32 cache (2.5 GiB)
 does not fit beside the weights and loading fails with an out-of-memory error. The f16
 (1,280 MiB) and q8 (680 MiB) caches load and run.
 
 **Prompts.** From 2,048 to 4,096 tokens, TTFT now grows 2.2×, where it grew 3.2× with one
 workgroup per token: attention no longer dominates, and most of the rest is products with the
-weights, which grow linearly. Decode does still slow down with the context. A single token has
-no one to share its keys with, so it reads its whole history at every step.
+weights, which grow linearly.
+
+**Decode.** The kernel of §1 keeps more of the speed as the context grows (Llama 3.2 1B with q8
+weights; Qwen2.5 0.5B with f16 weights):
+
+| Model, context | KV format | Before | Now |
+| --- | --- | --- | --- |
+| Llama, 512 | f16 | 52 tok/s | 60 tok/s |
+| Llama, 2048 | f16 | 35 tok/s | 55 tok/s |
+| Llama, 4096 | f16 | 24 tok/s | 49 tok/s |
+| Llama, 16384 | f16 | 8.3 tok/s | 31 tok/s |
+| Qwen, 4096 | f16 | 22 tok/s | 62 tok/s |
+
+Every step still reads the whole history, so the bytes per value now count: at 4,096 tokens,
+Llama reaches 44 tok/s with an f32 cache, 49 with f16 and 47 with q8.
 
 **CPU, Qwen2.5-0.5B, `q4_0` weights:**
 

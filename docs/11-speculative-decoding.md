@@ -70,7 +70,7 @@ use it fully. Short prompts, such as the next turn of a chat, take the same path
 ## 4. Measurements
 
 Draft: SmolLM2-135M. Greedy, 200 tokens on the GPU and 120 on the CPU, `k = 3`. "Accepted" is
-the share of proposals kept. (Measured before prompts and checks got the tiled attention kernel of
+the share of proposals kept. (Measured before the faster attention kernels of
 [docs/09](09-quantization-and-long-context.md) §1.)
 
 | Target | Prompt | Plain | Speculative | Change | Accepted |
