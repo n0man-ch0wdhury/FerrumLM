@@ -11,6 +11,7 @@ ferrum-cli
  ├── tokenizer
  ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
+ ├── serve ──▶ infer
  └── infer ──▶ model ──▶ tensor ──▶ gpu
        ├────▶ kv ──▶ model, quant
        ├────▶ quant
@@ -28,7 +29,8 @@ ferrum-cli
 | `ferrum-kv`        | `model`, `quant`                    | `PageAllocator`, `SequenceCache`, `PagedKvCache`, `CacheError`              |
 | `ferrum-train`     | `model`, `tokenizer`, `safetensors` | `TextDataset`, `cross_entropy_loss`, `AdamW`, `clip_grad_norm`, `CosineScheduler`, `save_checkpoint`, `load_checkpoint`, `hf::load_hf_model` |
 | `ferrum-infer`     | `model`, `gpu`, `quant`, `kv`, `tokenizer`, `rand` | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
-| `ferrum-cli`       | all of the above, `clap`            | `train-tok`, `pretrain`, `chat`, `bench`                                    |
+| `ferrum-serve`     | `infer`, `tokenizer`, `tiny_http`   | `Server::{bind, run}`, `ServeConfig`                                        |
+| `ferrum-cli`       | all of the above, `clap`            | `train-tok`, `pretrain`, `chat`, `serve`, `bench`                           |
 
 `train` and `infer` also depend on `tokenizer`. `TextDataset` turns raw text into
 token streams, and `generate_stream` takes a prompt string and streams decoded text.

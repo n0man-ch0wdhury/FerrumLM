@@ -382,8 +382,9 @@ Known limits and next steps:
   plus its suspend/resume services), and it reports no error afterwards. In our runs, an
   engine that lived through a suspend returned the same value for every logit from then on:
   its perplexity became exactly the vocabulary size. A new engine uploads its weights again
-  and works. FerrumLM does not detect this yet, so restart after a suspend, and block sleep
-  during long runs (`systemd-inhibit --what=sleep:idle <command>`).
+  and works. `ferrum-cli serve` detects a suspend and loads the model again
+  ([docs/10](10-serving.md) §4). Nothing else does yet, so restart other commands after a
+  suspend, and block sleep during long runs (`systemd-inhibit --what=sleep:idle <command>`).
 * **Zero-allocation decode is CPU-only.** The GPU decode loop allocates a few small
   command objects per token (encoder, command buffer). The plan keeps everything else
   fixed.
