@@ -12,6 +12,8 @@ Qwen2.5 and Llama 3.2 from their Hugging Face files:
 | GPU            | `ferrum-gpu`        | wgpu device selection, WGSL SGEMM/GEMV, attention and norm kernels          |
 | Math           | `ferrum-tensor`     | Strided `f32` tensors, broadcasting, GPU/CPU matmul, reverse-mode autograd   |
 | Architecture   | `ferrum-model`      | RMSNorm, RoPE, Grouped-Query Attention, SwiGLU, `FerrumForCausalLM`          |
+| Quantization   | `ferrum-quant`      | `Q8_0`/`Q4_0` block formats, integer dot products (AVX2), quantized matmul   |
+| KV paging      | `ferrum-kv`         | Fixed page pool, per-sequence page tables, `Q8_0` pages, attention over pages |
 | Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O, Hugging Face Llama/Qwen2 import |
 | Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, sampling, chat templates |
 | Interface      | `ferrum-cli`        | `train-tok`, `tokenize`, `pretrain`, `eval`, `chat`, `bench`                 |
@@ -75,6 +77,8 @@ cargo run --release -p ferrum-cli -- chat \
 #    parity with the CPU, q8 for 8-bit weights (nearly lossless, faster), q4 for 4-bit
 #    (smallest and fastest, less accurate) or q4g16 (4-bit with twice the scales: a little
 #    larger and slower than q4, more accurate). See docs/07 §6.
+#    --cpu-weights q8_0|q4_0 runs a Hugging Face model on the CPU with quantized weights
+#    (3-5x faster, less memory); --kv-cache f16|q8 shrinks the KV-cache. See docs/09.
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
@@ -95,6 +99,8 @@ ferrum-cli
  ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
  └── infer ──▶ model ──▶ tensor ──▶ gpu
+       ├────▶ kv ──▶ model, quant
+       ├────▶ quant
        ├────▶ gpu
        └────▶ tokenizer
 ```
@@ -109,7 +115,8 @@ ferrum-cli
   id and one row of logits cross the bus.
 * **Inference path (CPU):** slice kernels over the same weights, with a static KV-cache
   sized `[max_seq_len, n_kv_heads, d_head]` per layer. After the first call, the decode
-  loop allocates nothing on the heap.
+  loop allocates nothing on the heap. `--cpu-weights` swaps in a runner over
+  block-quantized weights, and `--kv-cache q8` a paged 8-bit cache.
 * **Attention (training):** one fused causal GQA op with an analytical backward pass. It
   keeps only the `[B, H, T, T]` probabilities and needs no mask tensor or repeated K/V.
 * **Checkpoints:** `model.safetensors` plus `config.json`, with Llama-style tensor names.
@@ -197,6 +204,7 @@ lavapipe (with and without subgroups), a build on the minimum Rust (1.90), Windo
 6. [Inference & KV-Cache](docs/06-inference-kv-cache.md)
 7. [GPU Backend](docs/07-gpu-backend.md)
 8. [Running Pretrained Models](docs/08-pretrained-models.md)
+9. [Quantization & Long Context](docs/09-quantization-and-long-context.md)
 
 ## License
 

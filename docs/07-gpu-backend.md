@@ -150,7 +150,8 @@ decode kernels need.
 | `gemv` (decode, `m = 1`; `gemv.wgsl`) | 4 column threads × 8 columns each, 64 contiguous k-runs per workgroup, shared-memory reduction |
 | SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
 | `rope` | one invocation per rotated pair, in place |
-| `attention` | one workgroup per (query head, token): scores → `wg_max` → exp/`wg_sum` → weighted V, causal over cache rows `0..=pos` |
+| `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over cache rows `0..=pos` in tiles of 256 keys with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
+| `kv_store` (`attention.wgsl`) | new f32 K/V rows into an f16 or q8 cache |
 | `silu_mul`, `add_assign` | one invocation per element |
 
 **Fused decode kernels (`decode.wgsl`).** A single-token step does not use the table above
@@ -376,6 +377,13 @@ Known limits and next steps:
 * **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
   reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
   Vectorised global loads and subgroup operations are the next steps.
+* **System suspend wipes GPU memory on some drivers.** NVIDIA's Linux driver does not save
+  video memory across a suspend unless it is told to (`NVreg_PreserveVideoMemoryAllocations=1`
+  plus its suspend/resume services), and it reports no error afterwards. In our runs, an
+  engine that lived through a suspend returned the same value for every logit from then on:
+  its perplexity became exactly the vocabulary size. A new engine uploads its weights again
+  and works. FerrumLM does not detect this yet, so restart after a suspend, and block sleep
+  during long runs (`systemd-inhibit --what=sleep:idle <command>`).
 * **Zero-allocation decode is CPU-only.** The GPU decode loop allocates a few small
   command objects per token (encoder, command buffer). The plan keeps everything else
   fixed.

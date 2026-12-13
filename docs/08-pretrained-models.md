@@ -44,9 +44,11 @@ load, but its tokenizer is SentencePiece-style. Anything FerrumLM cannot run exa
 refused rather than loaded approximately, so a model that loads produces the reference
 model's output.
 
-The context is capped by `--max-seq-len` (default 2048). Hugging Face models often declare
-8k or more, but the KV-cache is allocated for the whole context, and the GPU attention
-kernel holds a score row in workgroup memory and supports at most 2048 positions.
+The context is `--max-seq-len` (default 2048, capped at the model's own). Hugging Face
+models often declare 32k or more, but the KV-cache is allocated for the whole context up
+front, so it is chosen rather than taken from the model. Attention itself has no length
+limit; `--kv-cache f16` or `q8` makes long contexts two or four times cheaper
+([docs/09](09-quantization-and-long-context.md)).
 
 ## 2. Weights (`ferrum_train::hf::HfCheckpoint`)
 
