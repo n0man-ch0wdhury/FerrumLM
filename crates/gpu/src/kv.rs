@@ -1,5 +1,5 @@
 //! KV-cache formats on the GPU: the row layout of each, and the WGSL that reads and writes
-//! it, spliced into `attention.wgsl`.
+//! it, spliced into `attention.wgsl` and `attention_tile.wgsl`.
 
 /// How the GPU's KV-cache stores keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -90,6 +90,29 @@ fn loaders(format: KvFormat) -> String {
     f.replace("NAME", "k").replace("BUF", "at_k") + &f.replace("NAME", "v").replace("BUF", "at_v")
 }
 
+/// `load4_k`/`load4_v` for `format`: values `e..e + 4` of the row starting at word `row`, for
+/// `e` a multiple of 4 (one q8 word, two f16 words).
+fn loaders4(format: KvFormat) -> String {
+    let body = match format {
+        KvFormat::F32 => {
+            "let i = row + e;
+    return bitcast<vec4<f32>>(vec4<u32>(BUF[i], BUF[i + 1u], BUF[i + 2u], BUF[i + 3u]));"
+        }
+        KvFormat::F16 => {
+            "let i = row + (e >> 1u);
+    return vec4<f32>(unpack2x16float(BUF[i]), unpack2x16float(BUF[i + 1u]));"
+        }
+        KvFormat::Q8 => {
+            "let w = vec4<i32>(bitcast<i32>(BUF[row + (e >> 2u)]));
+    let q = (w << vec4<u32>(24u, 16u, 8u, 0u)) >> vec4<u32>(24u);
+    let d = unpack2x16float(BUF[row + kvd / 4u + (e >> 6u)])[(e >> 5u) & 1u];
+    return vec4<f32>(q) * d;"
+        }
+    };
+    let f = format!("fn load4_NAME(row: u32, e: u32, kvd: u32) -> vec4<f32> {{\n    {body}\n}}\n");
+    f.replace("NAME", "k").replace("BUF", "at_k") + &f.replace("NAME", "v").replace("BUF", "at_v")
+}
+
 /// `store_k`/`store_v` for `format`: writes unit `u` of the f32 row at `src` into the cache
 /// row at word `dst`.
 fn storers(format: KvFormat) -> String {
@@ -140,4 +163,9 @@ pub(crate) fn shader_source(format: KvFormat, prelude: &str) -> String {
         .replace("//{{LOADERS}}", &loaders(format))
         .replace("//{{STORERS}}", &storers(format));
     format!("{prelude}{src}")
+}
+
+/// The shader of attention for passes of several tokens, for `format`.
+pub(crate) fn tile_shader_source(format: KvFormat) -> String {
+    include_str!("shaders/attention_tile.wgsl").replace("//{{LOADERS}}", &loaders4(format))
 }

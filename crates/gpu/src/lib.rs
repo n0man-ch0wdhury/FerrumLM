@@ -169,14 +169,22 @@ struct WeightPipelines {
 }
 
 /// The kernels that read or write the KV-cache, compiled for one [`KvFormat`]
-/// (`attention.wgsl`).
+/// (`attention.wgsl`, `attention_tile.wgsl`).
 struct KvPipelines {
     attention: wgpu::ComputePipeline,
+    attention_tile: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
 }
 
 /// Largest `d_head` the attention kernel supports (one lane per output dimension).
 pub const MAX_ATTENTION_HEAD_DIM: usize = 256;
+
+/// Query tokens per workgroup of the tiled attention kernel, and its largest `d_head`.
+const ATTENTION_TILE: usize = 64;
+
+/// Fewest new tokens for which the tiled kernel, whose cost is that of [`ATTENTION_TILE`]
+/// tokens, beats one workgroup per token (`examples/attention_bench.rs`).
+const ATTENTION_TILE_MIN_TOKENS: usize = 3;
 
 /// An open GPU device with compiled FerrumLM kernels.
 pub struct GpuContext {
@@ -414,12 +422,17 @@ impl GpuContext {
 
     fn kv_pipelines(&self, format: KvFormat) -> &KvPipelines {
         self.kv_kernels[format.index()].get_or_init(|| {
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&format!("attention_{}", format.name())),
-                source: wgpu::ShaderSource::Wgsl(kv::shader_source(format, reduce_prelude(self.subgroups)).into()),
-            });
+            let module = |label: &str, source: String| {
+                self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&format!("{label}_{}", format.name())),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            };
+            let tile = module("attention_tile", kv::tile_shader_source(format));
+            let module = module("attention", kv::shader_source(format, reduce_prelude(self.subgroups)));
             KvPipelines {
                 attention: compute_pipeline(&self.device, &module, "attention"),
+                attention_tile: compute_pipeline(&self.device, &tile, "attention_tile"),
                 kv_store: compute_pipeline(&self.device, &module, "kv_store"),
             }
         })
@@ -804,6 +817,8 @@ pub enum Kernel {
     Rope,
     /// Causal GQA over a KV-cache in the given format.
     Attention(KvFormat),
+    /// The same for several tokens at once, 64 of them sharing each key and value read.
+    AttentionTile(KvFormat),
     /// New f32 key and value rows into a KV-cache in the given format.
     KvStore(KvFormat),
     /// SwiGLU gating `a = silu(a) · b`.
@@ -844,6 +859,7 @@ impl GpuContext {
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
             Kernel::Attention(f) => &self.kv_pipelines(f).attention,
+            Kernel::AttentionTile(f) => &self.kv_pipelines(f).attention_tile,
             Kernel::KvStore(f) => &self.kv_pipelines(f).kv_store,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
@@ -1067,7 +1083,7 @@ pub trait Kernels: KernelSink {
             return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
-        let params = params8([
+        let mut params = params8([
             start_pos as u32,
             n_q_heads as u32,
             n_kv_heads as u32,
@@ -1077,8 +1093,11 @@ pub trait Kernels: KernelSink {
             scale.to_bits(),
             kv.row_words(n_kv_heads * d_head) as u32,
         ]);
-        let kernel = Kernel::Attention(kv);
-        let groups = checked_groups(self.context(), kernel, (n_q_heads, n, 1))?;
+        params[8] = n as u32;
+        let tiled = n >= ATTENTION_TILE_MIN_TOKENS && d_head <= ATTENTION_TILE && d_head.is_multiple_of(4);
+        let (kernel, rows) =
+            if tiled { (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE)) } else { (Kernel::Attention(kv), n) };
+        let groups = checked_groups(self.context(), kernel, (n_q_heads, rows, 1))?;
         self.emit(kernel, params, &[q, k_cache.0, v_cache.0, out], groups);
         Ok(())
     }
@@ -1508,6 +1527,7 @@ mod tests {
                     kv::shader_source(kv, reduce_prelude(subgroups)),
                 ));
             }
+            sources.push((format!("attention_tile_{}", kv.name()), kv::tile_shader_source(kv)));
         }
         for format in WeightFormat::ALL {
             for subgroups in [false, true] {
@@ -1939,6 +1959,15 @@ mod tests {
             (2, 2, 128, 4999, 2, 1.0),
             (8, 4, 64, 2600, 1, 30.0),
             (3, 3, 96, 40, 5, 1.0),
+            // The tiled kernel: several blocks of queries, the last one partial, from an empty
+            // cache and from a used one; head sizes that fill a slice of 16 only partly.
+            (4, 2, 64, 0, 200, 1.0),
+            (4, 2, 64, 1000, 130, 30.0),
+            (8, 8, 20, 61, 70, 4.0),
+            (2, 2, 16, 0, 64, 1.0),
+            (3, 1, 64, 127, 65, 1.0),
+            // Head sizes it does not take.
+            (2, 2, 96, 5, 70, 1.0),
         ];
         for (seed, (hq, hkv, dh, start, n, q_scale)) in cases.into_iter().enumerate() {
             let t_max = start + n;
