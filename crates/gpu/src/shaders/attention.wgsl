@@ -6,6 +6,10 @@
 //   f16: two values per word
 //   q8:  kv_dim / 4 words of 8-bit integers (4 per word, value i in byte i % 4), then
 //        ceil(kv_dim / 64) words of f16 scales (two 32-value blocks per word)
+//
+// Rows are found through `kv_tokens`, which holds (position, cache row, page table, unused)
+// for each new token, and `kv_pages`, the page tables: positions 256·i..256·i + 256 of the
+// sequence whose table is at t are the cache rows from 256·kv_pages[t + i].
 
 struct Params {
     p0: u32, p1: u32, p2: u32, p3: u32,
@@ -16,20 +20,22 @@ struct Params {
 
 // ----------------------------------------------------------------------------------------
 // attention: causal GQA over the KV-cache, any context length. Workgroup (h, t) handles
-// query head h of new token t (absolute position start_pos + t) against cache rows
-// 0..=start_pos + t, in tiles of 256 keys with an online softmax (as in FlashAttention):
+// query head h of new token t against every position of its sequence up to its own, in
+// tiles of 256 keys, one page of the cache each, with an online softmax (as in FlashAttention):
 // a running max m and sum l, the output rescaled by exp(m_old - m_new) whenever m grows,
 // so no score array the length of the context is ever stored. Lane d accumulates output
 // dimension d, hence d_head <= 256.
-// p0 = start_pos, p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off
+// p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off
 // (words), p6 = bits(1/sqrt(d_head)), p7 = row_words
-// Q: [n, H_q, d_head] f32; K/V caches: [T_max, row_words]; OUT: [n, H_q, d_head] f32
+// Q: [n, H_q, d_head] f32; K/V caches: [rows, row_words]; OUT: [n, H_q, d_head] f32
 // ----------------------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read> at_q: array<f32>;
 @group(0) @binding(2) var<storage, read> at_k: array<u32>;
 @group(0) @binding(3) var<storage, read> at_v: array<u32>;
 @group(0) @binding(4) var<storage, read_write> at_out: array<f32>;
+@group(0) @binding(5) var<storage, read> kv_tokens: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read> kv_pages: array<u32>;
 
 //{{LOADERS}}
 
@@ -39,30 +45,16 @@ var<workgroup> at_qs: array<f32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
 fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
-    attend(lane, wg.x, wg.y, p.p0 + wg.y + 1u, 0u);
-}
-
-// attention_rows: the same for tokens of different sequences. Token t is at position
-// at_rows[t].x, stored in cache row at_rows[t].y (counted from k_off/v_off), with the rest of
-// its sequence in the rows before that. p0 is unused.
-@group(0) @binding(5) var<storage, read> at_rows: array<vec2<u32>>;
-
-@compute @workgroup_size(256, 1, 1)
-fn attention_rows(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
-    let row = at_rows[wg.y];
-    attend(lane, wg.x, wg.y, row.x + 1u, row.y - row.x);
-}
-
-// Query head h of new token t against the `len` cache rows from row `first`.
-fn attend(lane: Lane, h: u32, t: u32, len: u32, first: u32) {
     let li = lane.li;
+    let h = wg.x;
+    let t = wg.y;
+    let len = kv_tokens[t].x + 1u;
+    let pages = kv_tokens[t].z;
     let hq = p.p1;
     let dh = p.p3;
     let kvd = p.p2 * dh;
     let rw = p.p7;
     let head = (h / (hq / p.p2)) * dh;
-    let k_off = p.p4 + first * rw;
-    let v_off = p.p5 + first * rw;
     let q_base = (t * hq + h) * dh;
     let scale = bitcast<f32>(p.p6);
     if (li < dh) {
@@ -75,9 +67,10 @@ fn attend(lane: Lane, h: u32, t: u32, len: u32, first: u32) {
     var acc = 0.0;
     for (var s0 = 0u; s0 < len; s0 += AT_TILE) {
         let s = s0 + li;
+        let page = kv_pages[pages + s0 / AT_TILE] * AT_TILE;
         var score = -3.0e38;
         if (s < len) {
-            let row = k_off + s * rw;
+            let row = p.p4 + (page + li) * rw;
             var dot = 0.0;
             for (var d = 0u; d < dh; d++) {
                 dot += at_qs[d] * load_k(row, head + d, kvd);
@@ -94,7 +87,7 @@ fn attend(lane: Lane, h: u32, t: u32, len: u32, first: u32) {
             let n_tile = min(AT_TILE, len - s0);
             var a = 0.0;
             for (var j = 0u; j < n_tile; j++) {
-                a += at_scores[j] * load_v(v_off + (s0 + j) * rw, head + li, kvd);
+                a += at_scores[j] * load_v(p.p5 + (page + j) * rw, head + li, kvd);
             }
             acc = acc * c + a;
         }
@@ -106,10 +99,11 @@ fn attend(lane: Lane, h: u32, t: u32, len: u32, first: u32) {
 }
 
 // ----------------------------------------------------------------------------------------
-// kv_store: converts n new f32 rows of keys and values into cache rows, in the format.
+// kv_store: converts n new f32 rows of keys and values into the cache rows that kv_tokens
+// gives them, in the format.
 // One invocation per (row, unit), where a unit is what one invocation writes alone: a
 // value (f32), a pair (f16), or two 32-value blocks sharing a scale word (q8).
-// p0 = n, p1 = kv_dim, p2 = destination word offset of the first row, p3 = row_words,
+// p0 = n, p1 = kv_dim, p2 = word offset of cache row 0, p3 = row_words,
 // p4 = units per row
 // ----------------------------------------------------------------------------------------
 
@@ -122,31 +116,14 @@ fn attend(lane: Lane, h: u32, t: u32, len: u32, first: u32) {
 
 @compute @workgroup_size(64, 1, 1)
 fn kv_store(@builtin(global_invocation_id) g: vec3<u32>) {
-    let i = g.x;
-    let units = p.p4;
-    if (i >= p.p0 * units) {
-        return;
-    }
-    let r = i / units;
-    let u = i % units;
-    store_unit(r, p.p2 + r * p.p3, u);
-}
-
-fn store_unit(r: u32, dst: u32, u: u32) {
-    let src = r * p.p1;
-    store_k(src, dst, u, p.p1);
-    store_v(src, dst, u, p.p1);
-}
-
-// kv_store_rows: the same with new row r going to cache row ks_rows[r].y (counted from p2).
-@group(0) @binding(5) var<storage, read> ks_rows: array<vec2<u32>>;
-
-@compute @workgroup_size(64, 1, 1)
-fn kv_store_rows(@builtin(global_invocation_id) g: vec3<u32>) {
     let units = p.p4;
     if (g.x >= p.p0 * units) {
         return;
     }
     let r = g.x / units;
-    store_unit(r, p.p2 + ks_rows[r].y * p.p3, g.x % units);
+    let u = g.x % units;
+    let src = r * p.p1;
+    let dst = p.p2 + kv_tokens[r].y * p.p3;
+    store_k(src, dst, u, p.p1);
+    store_v(src, dst, u, p.p1);
 }

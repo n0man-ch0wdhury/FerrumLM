@@ -36,37 +36,26 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
 }
 
 // ----------------------------------------------------------------------------------------
-// rope: rotates pairs (x_2i, x_2i+1) of X laid out [n, heads, 2·half] in place.
-// p0 = n·heads·half (pair count), p1 = heads, p2 = half, p3 = start_pos,
+// rope: rotates pairs (x_2i, x_2i+1) of X laid out [n, heads, 2·half] in place, token t by
+// the angles of position kv_tokens[t].x.
+// p0 = n·heads·half (pair count), p1 = heads, p2 = half,
 // p4 = x_off, p5 = cos_off, p6 = sin_off (tables [max_seq, half] inside T)
 // ----------------------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> rp_x: array<f32>;
 @group(0) @binding(2) var<storage, read> rp_t: array<f32>;
+@group(0) @binding(3) var<storage, read> kv_tokens: array<vec4<u32>>;
 
 @compute @workgroup_size(256, 1, 1)
 fn rope(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x < p.p0) {
-        rotate(gid.x, p.p3 + gid.x / p.p2 / p.p1);
+    let idx = gid.x;
+    if (idx >= p.p0) {
+        return;
     }
-}
-
-// rope_rows: the same with token t at position rp_rows[t].x. p3 is unused.
-@group(0) @binding(3) var<storage, read> rp_rows: array<vec2<u32>>;
-
-@compute @workgroup_size(256, 1, 1)
-fn rope_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x < p.p0) {
-        rotate(gid.x, rp_rows[gid.x / p.p2 / p.p1].x);
-    }
-}
-
-// Rotates pair idx, of a token at position pos.
-fn rotate(idx: u32, pos: u32) {
     let half = p.p2;
     let i = idx % half;
     let row = idx / half;
-    let table = pos * half + i;
+    let table = kv_tokens[row / p.p1].x * half + i;
     let c = rp_t[p.p5 + table];
     let s = rp_t[p.p6 + table];
     let base = p.p4 + row * 2u * half + 2u * i;
