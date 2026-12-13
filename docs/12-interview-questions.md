@@ -529,14 +529,19 @@ not an approximation.
 A contiguous cache reserves the full context for every sequence, used or not. Pages of fixed
 size are handed out as sequences grow, through a page table per sequence, as in an operating
 system. Many sequences can then share the memory, and waste is at most one partial page each.
+([docs/09](09-quantization-and-long-context.md) §4)
 
 **115. Page size: what is the trade-off?**
 Small pages waste less at the end of a sequence but need more table entries and more jumps.
-Large pages are the reverse. Here a page holds 16 tokens.
+Large pages are the reverse. Here a page holds 16 tokens on the CPU. On the GPU it holds 256, the
+keys that an attention kernel reads per tile, so that it looks up one page per tile and not one
+per key.
 
 **116. The pool has no free page. What should `reserve` do?**
 Return an error and change nothing. If it handed out some of the pages first, the caller would
-have to clean up. The scheduler can then wait, evict a sequence or refuse the request.
+have to clean up. The scheduler can then wait, evict a sequence or refuse the request. The server
+here drops idle conversations first, then the youngest request, which is computed again later.
+The oldest always gets its pages, so there is no deadlock.
 
 **117. Why did 8-bit KV-caching hurt Qwen2.5 but not Llama?**
 Qwen has biases on its key projection, and in the first two layers a few reach 130 to 147
@@ -547,7 +552,7 @@ rounded to steps of about 1. Perplexity rose from 20.44 to 20.95, while f16 lost
 With continuous batching: at every step, run one token for each active sequence in one batch,
 and let sequences join and leave between steps. Each needs its own part of the KV-cache, and
 prompts must run in small chunks so that they do not stall the others. Here, four chats together
-went from 60 to 178 tok/s on Llama 1B, because one pass reads the weights once for all of them.
+went from 61 to 185 tok/s on Llama 1B, because one pass reads the weights once for all of them.
 
 **119. Prefill took 8 s for 2,048 tokens and 26 s for 4,096. What does that tell you?**
 The time grew 3.2 times for twice the tokens. Linear work would give 2, quadratic 4, so
@@ -710,7 +715,6 @@ GPU engine, and the generation continues. Without a copy of the weights on the h
 be loaded again.
 
 **150. What would you build next in this engine, and why?**
-Good answers name a measured bottleneck. Examples: a paged KV-cache on the GPU,
-because every sequence now reserves the whole context.
-Training entirely on the GPU, because PCIe
-transfers dominate a training step.
+Good answers name a measured bottleneck. Examples: training entirely on the GPU, because
+PCIe transfers dominate a training step. Sharing KV-cache pages between requests that begin with
+the same system prompt, because each now computes and stores its own copy.

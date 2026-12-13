@@ -185,7 +185,7 @@ jobs.
 
 | Format | Bytes / value | CPU | GPU |
 | --- | --- | --- | --- |
-| `f32` (default) | 4 | contiguous rows | contiguous rows |
+| `f32` (default) | 4 | contiguous rows | one value per word |
 | `f16` | 2 | (kept as f32) | two values per word |
 | `q8` | 1.0625 | `Q8_0` pages (`ferrum_kv`) | `Q8_0` rows |
 
@@ -204,10 +204,10 @@ q8:   [q3 q2 q1 q0][q7 q6 q5 q4] … [d1|d0][d3|d2] …
 The attention kernel is generated per format (`attention.wgsl`, with each format's
 `load_k`/`load_v` from `kv.rs`), as are the weight kernels per weight format.
 
-The projections produce K and V in f32. An f32 cache receives them directly, so the
-default path has no extra step. For f16 and q8, they go to a small f32 buffer, are rotated
-there, and `kv_store` converts them into the cache, one invocation per pair of values (f16)
-or per pair of blocks sharing a scale word (q8).
+The projections produce K and V in f32. They go to a small f32 buffer, are rotated
+there, and `kv_store` puts them into their cache rows in the cache's format, one invocation per
+value (f32), pair of values (f16) or pair of blocks sharing a scale word (q8). Only the fused
+kernels of a single token write straight into an f32 cache.
 
 The CPU's paged `Q8_0` and the GPU's q8 rows quantize the same way, and their logits agree
 to 10⁻³ of the largest logit.
@@ -222,7 +222,7 @@ such biases and lose almost nothing. Use f16 for Qwen.
 parameter: at a long context an f32 cache may not fit where a q8 one does, so it must not be
 allocated first and then replaced.
 
-### Pages (`ferrum-kv`)
+### Pages on the CPU (`ferrum-kv`)
 
 A contiguous cache reserves `max_seq_len` positions per sequence whether they are used or
 not. `ferrum-kv` instead allocates a fixed **pool of pages** of 16 positions once, and
@@ -244,18 +244,46 @@ PagedKvCache  { storage: [page][layer][K|V][slot][blocks] in Q8_0 }
   (as in §1) advances over its visible slots. No score row and no f32 copy of the cache
   exist.
 
-The CPU engine uses one sequence with a pool of `⌈max_seq_len / 16⌉` pages, so the format
-saves memory, not pages. The pool is built for several sequences sharing it, which a server
-with concurrent requests would use. The GPU cache is not paged: the runner serves one
-sequence, and indirection would cost a lookup per key without saving memory.
+The CPU engine gives each sequence a pool of its own with `⌈max_seq_len / 16⌉` pages, so there
+the format saves memory, and the pages do not.
+
+### Pages on the GPU
+
+The GPU's cache is always paged, in every format, and all sequences of an engine share one pool
+(`InferenceEngine::with_kv_pool`). It uses the same `PageAllocator`, with pages of **256**
+positions:
+
+```text
+k_cache, v_cache   [layer][page][slot 0..256][row_words]
+kv_pages           [sequence][logical page] → page
+tokens             (position, cache row, page table) of each token in the pass
+```
+
+* **Why 256.** The attention kernels read 256 keys per tile, or 64 (`attention_tile`). With pages
+  of that size a tile never spans two, so a kernel looks up one page per tile instead of one per
+  key. A sequence wastes at most 255 positions. The lookups cost about 1% of the decode speed at
+  4,096 tokens, and nothing measurable for prompts and batches.
+* **One path.** `rope`, `kv_store` and the attention kernels take each token's place from
+  `tokens`. Tokens of one sequence and of several are the same to them, so batches need no kernels
+  of their own ([docs/13](13-batched-decoding.md)).
+* **Running out.** `reserve(len)` takes all pages that a sequence needs, or none and returns
+  `false`. Whoever runs several sequences decides what to do then;
+  [docs/10](10-serving.md) §2 describes the server's way. With one sequence, or a whole context
+  for each, it cannot happen.
 
 Tests (`crates/kv`):
 - **Wrap-around:** a 4-page pool filled by two interleaved sequences. The 65th position is
   refused, one sequence is freed, and 32 more positions fit, with every row reading back
   exactly as quantized.
 - **Truncation:** frees whole pages only.
-- **Paged attention:** equals contiguous attention over the same rows, across page
+- **Paged attention (CPU):** equals contiguous attention over the same rows, across page
   boundaries, with the sequence's pages out of order.
+
+Tests for the GPU (`crates/gpu`, `crates/infer`):
+- **Kernels:** attention matches an `f64` reference with the pages handed out from last to first
+  and interleaved between sequences, in every format.
+- **Pool:** three sequences grow in turns until the pool is empty. One is refused a page and gets
+  it after another rewinds. All logits match those of an engine with only that sequence.
 
 ## 5. Measurements
 

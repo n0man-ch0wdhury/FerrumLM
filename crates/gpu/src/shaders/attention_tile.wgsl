@@ -10,21 +10,27 @@
 // row takes its online softmax step: the running max m and sum l, with the output rescaled by
 // exp(m_old - m_new). Keys after a query's own position are masked.
 //
+// The tokens are consecutive ones of a single sequence. A tile lies within one page of the
+// cache, as a page holds four.
+//
 // `load4_k`/`load4_v` come from kv.rs: four adjacent values of a cache row.
 // Workgroup memory: 12 KiB, within the 16 KiB every WebGPU device has.
 
 struct Params {
-    start_pos: u32, n_q_heads: u32, n_kv_heads: u32, d_head: u32,
+    unused: u32, n_q_heads: u32, n_kv_heads: u32, d_head: u32,
     k_off: u32, v_off: u32, scale: f32, row_words: u32,
     n: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
-// Q: [n, H_q, d_head] f32; K/V caches: [T_max, row_words]; OUT: [n, H_q, d_head] f32
+// Q: [n, H_q, d_head] f32; K/V caches: [rows, row_words]; OUT: [n, H_q, d_head] f32
 @group(0) @binding(1) var<storage, read> at_q: array<f32>;
 @group(0) @binding(2) var<storage, read> at_k: array<u32>;
 @group(0) @binding(3) var<storage, read> at_v: array<u32>;
 @group(0) @binding(4) var<storage, read_write> at_out: array<f32>;
+// Where the first token and the pages of its sequence are; see attention.wgsl.
+@group(0) @binding(5) var<storage, read> kv_tokens: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read> kv_pages: array<u32>;
 
 //{{LOADERS}}
 
@@ -67,8 +73,10 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let kvd = p.n_kv_heads * dh;
     let head = (h / (p.n_q_heads / p.n_kv_heads)) * dh;
     // Positions of this lane's four queries, and the keys the last query of the block sees.
-    let pos = vec4<u32>(p.start_pos + t0 + y * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
-    let len = p.start_pos + min(t0 + ROWS, p.n);
+    let start_pos = kv_tokens[0].x;
+    let pages = kv_tokens[0].z;
+    let pos = vec4<u32>(start_pos + t0 + y * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
+    let len = start_pos + min(t0 + ROWS, p.n);
 
     var m = vec4<f32>(NONE);
     var l = vec4<f32>(0.0);
@@ -78,6 +86,7 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var o2 = vec4<f32>(0.0);
     var o3 = vec4<f32>(0.0);
     for (var s0 = 0u; s0 < len; s0 += ROWS) {
+        let tile = kv_pages[pages + s0 / 256u] * 256u + s0 % 256u;
         // Scores: s_j holds key s0 + 4x + j against the four queries.
         var s_0 = vec4<f32>(0.0);
         var s_1 = vec4<f32>(0.0);
@@ -94,7 +103,7 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                     qv = vec4<f32>(at_q[i], at_q[i + 1u], at_q[i + 2u], at_q[i + 3u]) * p.scale;
                 }
                 if (s0 + row < len) {
-                    kv = load4_k(p.k_off + (s0 + row) * p.row_words, head + g * 4u, kvd);
+                    kv = load4_k(p.k_off + (tile + row) * p.row_words, head + g * 4u, kvd);
                 }
             }
             left[li] = qv;
@@ -150,10 +159,9 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                 left[(k + 2u) * 16u + y] = s_2;
                 left[(k + 3u) * 16u + y] = s_3;
             }
-            let s = s0 + k0 + y;
             var vv = vec4<f32>(0.0);
-            if (s < len && x < groups) {
-                vv = load4_v(p.v_off + s * p.row_words, head + x * 4u, kvd);
+            if (s0 + k0 + y < len && x < groups) {
+                vv = load4_v(p.v_off + (tile + k0 + y) * p.row_words, head + x * 4u, kvd);
             }
             right[li] = vv;
             workgroupBarrier();

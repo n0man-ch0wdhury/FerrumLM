@@ -44,6 +44,7 @@ fn config() -> ServeConfig {
         model_name: "tiny".into(),
         api_key: None,
         parallel: None,
+        kv_tokens: None,
         max_queue: 4,
         chat_template: "auto".into(),
         defaults: SamplingDefaults { temperature: 0.0, top_k: 0, top_p: 1.0 },
@@ -289,7 +290,7 @@ fn request(prompt: &str, max_tokens: usize) -> GenRequest {
 }
 
 fn worker<'a>(build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a, parallel: usize) -> Worker<'a> {
-    Worker::new(build, "auto", config().defaults, Some(parallel)).unwrap()
+    Worker::new(build, "auto", config().defaults, Some(parallel), None).unwrap()
 }
 
 /// Queues `request` and returns where its events arrive.
@@ -480,4 +481,51 @@ fn concurrent_clients_get_the_answers_they_would_get_alone() {
             assert_eq!(got, want);
         },
     );
+}
+
+/// Requests that together need more KV-cache than there is all finish, with the output they
+/// have when there is enough.
+#[test]
+fn requests_share_a_small_kv_cache() {
+    if !ferrum_tensor::device::gpu_for_test("the shared KV-cache check") {
+        return;
+    }
+    let build = || {
+        let cfg = ModelConfig { vocab_size: 258, max_seq_len: 1024, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg, 5).unwrap();
+        Ok(InferenceEngine::on_device(model, tokenizer(), Sampler::greedy(), Device::Gpu))
+    };
+    let run = |kv_tokens| {
+        let mut w = Worker::new(build, "auto", config().defaults, Some(3), kv_tokens).unwrap();
+        // An idle conversation, whose cache goes first.
+        let idle = submit(&mut w, request(&"z".repeat(300), 1));
+        finish(&mut w);
+        drop(idle);
+        let requests = [(240, 300), (200, 400), (500, 100), (900, 60), (20, 30)];
+        let events: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, &(prompt, n))| submit(&mut w, request(&"abcdefg"[i..i + 2].repeat(prompt / 2), n)))
+            .collect();
+        let mut steps = 0;
+        while !w.is_idle() {
+            w.step();
+            steps += 1;
+            assert!(steps < 5000, "the requests do not finish");
+        }
+        let texts: Vec<_> = events
+            .iter()
+            .map(|e| {
+                let (text, last) = read(e);
+                let Some(Event::Finished(_, usage)) = last else { panic!("{last:?}") };
+                (text, usage.completion)
+            })
+            .collect();
+        (texts, w.preempted)
+    };
+    let (want, none) = run(None);
+    assert_eq!(none, 0);
+    let (got, preempted) = run(Some(1024));
+    assert!(preempted > 0, "the cache was never full");
+    assert_eq!(got, want);
 }

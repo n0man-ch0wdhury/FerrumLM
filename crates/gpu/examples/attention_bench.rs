@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use ferrum_gpu::{GpuContext, Kernels, KvFormat};
+use ferrum_gpu::{kv_token, GpuContext, Kernels, KvFormat, KvMap, KV_PAGE};
 
 fn main() {
     let ctx = match GpuContext::new() {
@@ -21,10 +21,15 @@ fn main() {
             for n in [1, 2, 4, 8, 16, 32, 64, 512] {
                 let q = ctx.upload(&vec![0.5; n * hq * dh], "q").unwrap();
                 let out = ctx.zeros(n * hq * dh, "out").unwrap();
+                let tokens: Vec<u32> = (len - n..len).flat_map(|pos| kv_token(pos, pos, 0)).collect();
+                let tokens = ctx.upload_u32(&tokens, "tokens").unwrap();
+                let pages: Vec<u32> = (0..len.div_ceil(KV_PAGE) as u32).collect();
+                let pages = ctx.upload_u32(&pages, "pages").unwrap();
+                let map = KvMap { tokens: &tokens, pages: &pages };
                 let run = |iters: usize| {
                     let mut batch = ctx.batch();
                     for _ in 0..iters {
-                        batch.attention(&q, (&k, 0), (&v, 0), &out, n, len - n, hq, hkv, dh, kv).unwrap();
+                        batch.attention(&q, &k, &v, 0, &out, n, true, hq, hkv, dh, kv, map).unwrap();
                     }
                     let t = Instant::now();
                     batch.submit();

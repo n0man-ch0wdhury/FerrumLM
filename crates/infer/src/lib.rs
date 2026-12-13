@@ -19,9 +19,10 @@ use ferrum_model::{
 use std::time::Instant;
 
 use ferrum_gpu::{
-    DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, MatmulDims, NormQkvRope, NormSwiglu,
-    RowTable, FUSED_DECODE_COLUMNS, MAX_ATTENTION_HEAD_DIM,
+    kv_token, DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, KvMap, MatmulDims,
+    NormQkvRope, NormSwiglu, FUSED_DECODE_COLUMNS, KV_PAGE, MAX_ATTENTION_HEAD_DIM,
 };
+use ferrum_kv::{PageAllocator, PageId};
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use rand::rngs::StdRng;
@@ -364,8 +365,8 @@ struct LayerOffsets {
 struct GpuActivations {
     cap: usize,
     ids: GpuBuffer,
-    /// [`RowTable`] of a batched pass.
-    rows: GpuBuffer,
+    /// [`KvMap::tokens`]: where each token goes in the KV-cache.
+    tokens: GpuBuffer,
     x: GpuBuffer,
     xn: GpuBuffer,
     q: GpuBuffer,
@@ -384,7 +385,7 @@ impl GpuActivations {
         Ok(Self {
             cap,
             ids: ctx.zeros(cap, "ids")?,
-            rows: ctx.zeros(2 * cap, "rows")?,
+            tokens: ctx.zeros(4 * cap, "tokens")?,
             x: ctx.zeros(cap * d, "x")?,
             xn: ctx.zeros(cap * d, "xn")?,
             q: ctx.zeros(cap * q, "q")?,
@@ -440,24 +441,82 @@ const GPU_PREFILL_CHUNK: usize = 512;
 /// shape: single-token decoding, and the short verification passes of speculative decoding.
 const GPU_REPLAYED_TOKENS: usize = 17;
 
-/// What one GPU pass runs. Also identifies its plan, as passes that differ only in
-/// `start_pos` and `sequence` take the same buffers and dispatches.
+/// What one GPU pass runs. Where its tokens go in the KV-cache is in the activations' token
+/// table, and the fused kernels for one token also take it as parameters.
 #[derive(Clone, Copy)]
-enum Pass {
-    /// `n` tokens of one sequence from `start_pos` on, with the logits of the last `rows`.
-    Sequence { n: usize, rows: usize, sequence: usize, start_pos: usize },
-    /// One token of each of `n` sequences, all with logits. Where each goes is in the
-    /// activations' row table, so nothing else changes from one step to the next.
-    Batch { n: usize },
+struct Pass {
+    /// Tokens.
+    n: usize,
+    /// How many of them, from the last, get their logits.
+    rows: usize,
+    /// Whether they are consecutive tokens of one sequence, or one of each of several.
+    consecutive: bool,
+    /// Position and cache row of the first.
+    first: (usize, usize),
 }
 
 impl Pass {
-    /// `(tokens, rows of logits, batched)`.
+    /// Identifies the pass's plan: the same for passes with the same buffers and dispatches.
     fn shape(self) -> (usize, usize, bool) {
-        match self {
-            Pass::Sequence { n, rows, .. } => (n, rows, false),
-            Pass::Batch { n } => (n, n, true),
+        (self.n, self.rows, self.consecutive)
+    }
+}
+
+/// The pages of the GPU's KV-cache, and which sequence has them.
+///
+/// The cache is a pool of pages of [`KV_PAGE`] positions. A sequence takes one when it grows
+/// into it and gives it back when it is truncated, so it uses the memory of its length and not
+/// that of the whole context.
+struct KvPages {
+    free: PageAllocator,
+    /// The pages of each sequence, in the order of their positions.
+    tables: Vec<Vec<PageId>>,
+    /// [`KvMap::pages`]: `stride` entries per sequence, enough for the whole context.
+    buffer: GpuBuffer,
+    stride: usize,
+}
+
+impl KvPages {
+    fn new(ctx: &GpuContext, max_seq_len: usize, sequences: usize, pages: usize) -> Result<Self, GpuError> {
+        let stride = max_seq_len.div_ceil(KV_PAGE);
+        Ok(Self {
+            free: PageAllocator::new(pages),
+            tables: vec![Vec::with_capacity(stride); sequences],
+            buffer: ctx.zeros(sequences * stride, "kv_pages")?,
+            stride,
+        })
+    }
+
+    /// Takes the pages that `sequence` still needs for positions `0..len`. Takes none and
+    /// returns `false` if there are not enough.
+    fn reserve(&mut self, ctx: &GpuContext, sequence: usize, len: usize) -> bool {
+        let table = &mut self.tables[sequence];
+        let held = table.len();
+        let Some(more) = len.div_ceil(KV_PAGE).checked_sub(held).filter(|&n| n > 0) else { return true };
+        if self.free.alloc_n(more, table).is_err() {
+            return false;
         }
+        let new: Vec<u32> = table[held..].iter().map(|p| p.0).collect();
+        ctx.write_u32(&self.buffer, sequence * self.stride + held, &new);
+        true
+    }
+
+    /// Gives back the pages that `sequence` does not need for positions `0..len`.
+    fn truncate(&mut self, sequence: usize, len: usize) {
+        let table = &mut self.tables[sequence];
+        for page in table.drain(len.div_ceil(KV_PAGE).min(table.len())..) {
+            self.free.release(page);
+        }
+    }
+
+    /// The cache row of a position that has its page.
+    fn row(&self, sequence: usize, pos: usize) -> usize {
+        self.tables[sequence][pos / KV_PAGE].0 as usize * KV_PAGE + pos % KV_PAGE
+    }
+
+    /// The [`KvMap::tokens`] entry of a position that has its page.
+    fn token(&self, sequence: usize, pos: usize) -> [u32; 4] {
+        kv_token(pos, self.row(sequence, pos), sequence * self.stride)
     }
 }
 
@@ -484,12 +543,11 @@ struct GpuRunner {
     cos: usize,
     sin: usize,
     layers: Vec<LayerOffsets>,
-    /// `[L, sequences, T_max, row]` with rows of [`KvFormat::row_words`] words.
+    /// `[L, pages · KV_PAGE, row]` with rows of [`KvFormat::row_words`] words.
     k_cache: GpuBuffer,
     v_cache: GpuBuffer,
     kv_format: KvFormat,
-    /// Sequences the cache holds, each with `max_seq_len` positions of its own.
-    sequences: usize,
+    kv_pages: KvPages,
     /// `[rows, V]`, grown to the most rows asked for so far.
     logits: GpuBuffer,
     act: GpuActivations,
@@ -522,6 +580,7 @@ impl GpuRunner {
         max_bytes: usize,
     ) -> anyhow::Result<Self> {
         let cfg = source.config().clone();
+        let cfg_context = cfg.max_seq_len;
         if cfg.d_head() > MAX_ATTENTION_HEAD_DIM {
             return Err(GpuError::TooLarge(format!("d_head {} > {MAX_ATTENTION_HEAD_DIM}", cfg.d_head())).into());
         }
@@ -614,7 +673,7 @@ impl GpuRunner {
             k_cache: ctx.zeros(0, "k_cache")?,
             v_cache: ctx.zeros(0, "v_cache")?,
             kv_format: kv,
-            sequences: 1,
+            kv_pages: KvPages::new(ctx, cfg.max_seq_len, 1, 0)?,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             plans: Vec::new(),
@@ -629,24 +688,25 @@ impl GpuRunner {
             layers,
             cfg,
         }
-        .with_kv_cache(kv, 1)?)
+        .with_kv_cache(kv, 1, cfg_context)?)
     }
 
-    /// Allocates the KV-cache in `format` for `sequences` sequences, dropping the old one
-    /// first (its contents are lost).
-    fn with_kv_cache(mut self, format: KvFormat, sequences: usize) -> Result<Self, GpuError> {
+    /// Allocates the KV-cache in `format` for `sequences` sequences with `positions` in total
+    /// (rounded up to whole pages), dropping the old one first (its contents are lost).
+    fn with_kv_cache(mut self, format: KvFormat, sequences: usize, positions: usize) -> Result<Self, GpuError> {
         let kvd = self.cfg.kv_dim();
         if !format.supports(kvd) {
             return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kvd} values", format.name())));
         }
-        let len = self.cfg.n_layers * sequences * self.cfg.max_seq_len * format.row_words(kvd);
+        let pages = positions.div_ceil(KV_PAGE);
+        let len = self.cfg.n_layers * pages * KV_PAGE * format.row_words(kvd);
         self.plans.clear(); // their bind groups would keep the old buffers alive
         self.k_cache = self.ctx.zeros(0, "k_cache")?;
         self.v_cache = self.ctx.zeros(0, "v_cache")?;
         self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
         self.v_cache = self.ctx.zeros(len, &format!("v_cache_{}", format.name()))?;
         self.kv_format = format;
-        self.sequences = sequences;
+        self.kv_pages = KvPages::new(self.ctx, self.cfg.max_seq_len, sequences, pages)?;
         Ok(self)
     }
 
@@ -654,17 +714,13 @@ impl GpuRunner {
         (self.k_cache.bytes() + self.v_cache.bytes()) as usize
     }
 
-    /// Records `pass` into `sink`. With an f32 cache, the K and V of a single sequence are
-    /// projected straight into their cache rows; otherwise into `k_new` and `v_new`, which
-    /// `kv_store` then converts into the cache.
+    /// Records `pass` into `sink`. K and V are projected into `k_new` and `v_new`, from where
+    /// `kv_store` puts them into their cache rows. Only the fused kernels write those of a
+    /// single token straight into an f32 cache.
     fn record<S: KernelSink + ?Sized>(&self, sink: &mut S, pass: Pass) -> Result<(), GpuError> {
-        let (n, rows, batched) = pass.shape();
-        let (sequence, start_pos) = match pass {
-            Pass::Sequence { sequence, start_pos, .. } => (sequence, start_pos),
-            Pass::Batch { .. } => (0, 0), // in the table instead
-        };
+        let Pass { n, rows, consecutive, first: (pos, row) } = pass;
         let c = &self.cfg;
-        let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
+        let (d, qd, kvd, f) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim);
         let kv = self.kv_format;
         let rw = kv.row_words(kvd);
         let (hq, hkv, dh, eps) = (c.n_q_heads, c.n_kv_heads, c.d_head(), c.norm_eps);
@@ -673,8 +729,10 @@ impl GpuRunner {
         let format = self.precision;
         // A single token (decode) takes the fused kernels: 4 dispatches per layer instead of 13.
         // They need even widths and offsets, which every preset has; see `GpuRunner::new`.
-        let fused = n == 1 && !batched && self.fused_decode;
-        let table = RowTable(&a.rows);
+        let fused = n == 1 && self.fused_decode;
+        let direct = fused && kv == KvFormat::F32;
+        let map = KvMap { tokens: &a.tokens, pages: &self.kv_pages.buffer };
+        let layer_rows = self.kv_pages.free.total() * KV_PAGE;
         // `out (+)= x[n, k] · W[k, m]` with W at element `w_off` of the projection buffer.
         let matmul =
             |sink: &mut S, k: usize, m: usize, x: &GpuBuffer, w: (&GpuBuffer, usize), out: (&GpuBuffer, usize), acc| {
@@ -689,15 +747,10 @@ impl GpuRunner {
         sink.embed(&a.ids, (&self.proj[eb], eo), &a.x, n, d, c.vocab_size, head_format(format))?;
         for (l, o) in self.layers.iter().enumerate() {
             let pb = &self.proj[o.proj];
-            // A batch's table counts cache rows from the layer's first sequence.
-            let cache_off = (l * self.sequences + sequence) * t_max * rw;
-            let row_off = cache_off + start_pos * rw;
+            let cache_off = l * layer_rows * rw;
             // Where this step's K and V rows go first.
-            let (k_dst, v_dst, new_off) = if kv == KvFormat::F32 && !batched {
-                (&self.k_cache, &self.v_cache, row_off)
-            } else {
-                (&a.k_new, &a.v_new, 0)
-            };
+            let (k_dst, v_dst, new_off) =
+                if direct { (&self.k_cache, &self.v_cache, cache_off + row * rw) } else { (&a.k_new, &a.v_new, 0) };
             if fused {
                 let shape = NormQkvRope {
                     d,
@@ -713,38 +766,28 @@ impl GpuRunner {
                     v_row_off: new_off,
                     cos_off: self.cos,
                     sin_off: self.sin,
-                    pos: start_pos,
+                    pos,
                     bias_off: o.qkv_bias,
                 };
                 sink.norm_qkv_rope(&a.x, w, pb, format, &a.q, k_dst, v_dst, &shape)?;
             } else {
                 sink.rms_norm((&a.x, 0), (w, o.attn_norm), (&a.xn, 0), n, d, eps)?;
                 project(sink, d, qd, &a.xn, (pb, o.wq), (&a.q, 0))?;
-                project(sink, d, kvd, &a.xn, (pb, o.wk), (k_dst, new_off))?;
-                project(sink, d, kvd, &a.xn, (pb, o.wv), (v_dst, new_off))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wk), (k_dst, 0))?;
+                project(sink, d, kvd, &a.xn, (pb, o.wv), (v_dst, 0))?;
                 if let Some(b) = o.qkv_bias {
                     sink.add_bias((&a.q, 0), (w, b), n, qd)?;
-                    sink.add_bias((k_dst, new_off), (w, b + qd), n, kvd)?;
-                    sink.add_bias((v_dst, new_off), (w, b + qd + kvd), n, kvd)?;
+                    sink.add_bias((k_dst, 0), (w, b + qd), n, kvd)?;
+                    sink.add_bias((v_dst, 0), (w, b + qd + kvd), n, kvd)?;
                 }
-                if batched {
-                    sink.rope_rows(&a.q, w, self.cos, self.sin, n, hq, dh, table)?;
-                    sink.rope_rows(k_dst, w, self.cos, self.sin, n, hkv, dh, table)?;
-                } else {
-                    sink.rope((&a.q, 0), w, self.cos, self.sin, n, hq, dh, start_pos)?;
-                    sink.rope((k_dst, new_off), w, self.cos, self.sin, n, hkv, dh, start_pos)?;
-                }
+                sink.rope(&a.q, w, self.cos, self.sin, n, hq, dh, map)?;
+                sink.rope(k_dst, w, self.cos, self.sin, n, hkv, dh, map)?;
             }
             let (kc, vc) = (&self.k_cache, &self.v_cache);
-            if batched {
-                sink.kv_store_rows(&a.k_new, &a.v_new, kc, vc, cache_off, n, kvd, kv, table)?;
-                sink.attention_rows(&a.q, kc, vc, cache_off, &a.att, n, hq, hkv, dh, kv, table)?;
-            } else {
-                if kv != KvFormat::F32 {
-                    sink.kv_store(&a.k_new, &a.v_new, kc, vc, row_off, n, kvd, kv)?;
-                }
-                sink.attention(&a.q, (kc, cache_off), (vc, cache_off), &a.att, n, start_pos, hq, hkv, dh, kv)?;
+            if !direct {
+                sink.kv_store(k_dst, v_dst, kc, vc, cache_off, n, kvd, kv, map)?;
             }
+            sink.attention(&a.q, kc, vc, cache_off, &a.att, n, consecutive, hq, hkv, dh, kv, map)?;
             residual(sink, qd, d, &a.att, (pb, o.wo))?;
             if fused {
                 let shape = NormSwiglu { d, ffn: f, norm_off: o.ffn_norm, w_gate_off: o.w_gate, w_up_off: o.w_up, eps };
@@ -782,16 +825,20 @@ impl GpuRunner {
         // The logits come from the last chunk alone.
         assert!(rows == 1 || n <= GPU_PREFILL_CHUNK, "{rows} rows of logits from a pass of {n} tokens");
         self.prepare(n.min(GPU_PREFILL_CHUNK), logits_out.len())?;
+        let enough = self.kv_pages.reserve(self.ctx, sequence, start_pos + n);
+        assert!(enough, "the KV-cache has no pages left for sequence {sequence}; `reserve` tells in advance");
+        let first = |pos| (pos, self.kv_pages.row(sequence, pos));
         if n <= GPU_REPLAYED_TOKENS {
-            self.ctx.write_u32(&self.act.ids, 0, tokens);
-            self.replay(Pass::Sequence { n, rows, sequence, start_pos })?;
+            let pass = Pass { n, rows, consecutive: true, first: first(start_pos) };
+            self.place(tokens.iter().enumerate().map(|(i, &id)| (sequence, start_pos + i, id)));
+            self.replay(pass)?;
         } else {
             // One-off plans: a single compute pass and one parameter buffer per chunk. Each
             // chunk attends to the cache rows the earlier ones wrote.
             for (i, chunk) in tokens.chunks(GPU_PREFILL_CHUNK).enumerate() {
-                self.ctx.write_u32(&self.act.ids, 0, chunk);
                 let start_pos = start_pos + i * GPU_PREFILL_CHUNK;
-                let pass = Pass::Sequence { n: chunk.len(), rows, sequence, start_pos };
+                self.place(chunk.iter().enumerate().map(|(i, &id)| (sequence, start_pos + i, id)));
+                let pass = Pass { n: chunk.len(), rows, consecutive: true, first: first(start_pos) };
                 GpuPlan::build(self.ctx, |b| self.record(b, pass))?.run(self.ctx);
             }
         }
@@ -801,14 +848,23 @@ impl GpuRunner {
     /// Runs one token of each of several sequences in one pass, `(sequence, position, token)`,
     /// and writes their logits, one row each.
     fn forward_batch(&mut self, steps: &[(usize, usize, u32)], logits_out: &mut [f32]) -> Result<(), GpuError> {
-        let t_max = self.cfg.max_seq_len;
         self.prepare(steps.len(), logits_out.len())?;
-        let ids: Vec<u32> = steps.iter().map(|s| s.2).collect();
-        let rows: Vec<u32> = steps.iter().flat_map(|&(seq, pos, _)| [pos as u32, (seq * t_max + pos) as u32]).collect();
-        self.ctx.write_u32(&self.act.ids, 0, &ids);
-        self.ctx.write_u32(&self.act.rows, 0, &rows);
-        self.replay(Pass::Batch { n: steps.len() })?;
+        for &(sequence, pos, _) in steps {
+            let enough = self.kv_pages.reserve(self.ctx, sequence, pos + 1);
+            assert!(enough, "the KV-cache has no pages left for sequence {sequence}; `reserve` tells in advance");
+        }
+        self.place(steps.iter().copied());
+        let n = steps.len();
+        self.replay(Pass { n, rows: n, consecutive: false, first: (0, 0) })?;
         self.ctx.read(&self.logits, 0, logits_out)
+    }
+
+    /// Uploads the tokens of the next pass, `(sequence, position, id)`, and where they go.
+    fn place(&self, tokens: impl Iterator<Item = (usize, usize, u32)>) {
+        let (ids, at): (Vec<u32>, Vec<[u32; 4]>) =
+            tokens.map(|(sequence, pos, id)| (id, self.kv_pages.token(sequence, pos))).unzip();
+        self.ctx.write_u32(&self.act.ids, 0, &ids);
+        self.ctx.write_u32(&self.act.tokens, 0, at.as_flattened());
     }
 
     /// Grows the buffers for a pass of `n` tokens with `logits` values of output.
@@ -834,8 +890,9 @@ impl GpuRunner {
         let plan = match self.plans.iter().position(|(s, _)| *s == shape) {
             Some(i) => {
                 let mut plan = self.plans.swap_remove(i).1;
-                // A batch's parameters never change: its table holds what does.
-                if !shape.2 {
+                // Only the fused kernels have parameters that change; the token table holds the
+                // rest.
+                if pass.n == 1 {
                     plan.update(self.ctx, |u| self.record(u, pass))?;
                 }
                 plan
@@ -1096,17 +1153,32 @@ impl InferenceEngine {
     /// paged `ferrum_kv` cache. Fails if the GPU cannot hold the new cache or the format
     /// does not suit the model (q8 needs `H_kv·d_head` to be a multiple of 32).
     pub fn with_kv_format(self, format: KvFormat) -> anyhow::Result<Self> {
-        let n = self.sequences.len();
-        self.with_kv_cache(format, n)
+        let (n, positions) = (self.sequences.len(), self.kv_capacity());
+        self.with_kv_cache(format, n, positions)
     }
 
-    /// Holds `n` sequences instead of one, each with a KV-cache for the whole context, so the
-    /// cache takes `n` times the memory. Like [`Self::with_kv_format`], this forgets
-    /// everything cached and fails if the GPU cannot hold the new cache. Selects sequence 0.
+    /// Holds `n` sequences instead of one, each with room for the whole context. Like
+    /// [`Self::with_kv_format`], this forgets everything cached and fails if the GPU cannot
+    /// hold the new cache. Selects sequence 0.
     pub fn with_sequences(self, n: usize) -> anyhow::Result<Self> {
+        let positions = n * self.config.max_seq_len;
+        self.with_kv_pool(n, positions)
+    }
+
+    /// [`Self::with_sequences`] with a KV-cache for `positions` tokens in total, at least one
+    /// whole context, which the sequences share as they grow. When they need more than that,
+    /// [`Self::reserve`] says so, and [`Self::rewind`]ing a sequence makes room.
+    ///
+    /// This is for the GPU. On the CPU each sequence has a cache for the whole context, of
+    /// which the system only backs the used part with memory, and `positions` is ignored.
+    pub fn with_kv_pool(self, n: usize, positions: usize) -> anyhow::Result<Self> {
+        let context = self.config.max_seq_len;
         anyhow::ensure!((1..=MAX_SEQUENCES).contains(&n), "{n} sequences (from 1 to {MAX_SEQUENCES})");
+        anyhow::ensure!(positions >= context, "a KV-cache of {positions} tokens is less than the context of {context}");
         let format = self.kv_format();
-        let mut engine = self.with_kv_cache(format, n)?;
+        // Each sequence may leave part of its last page empty.
+        let positions = if positions >= n * context { n * context.next_multiple_of(KV_PAGE) } else { positions };
+        let mut engine = self.with_kv_cache(format, n, positions)?;
         if let Backend::Gpu(runner) = &mut engine.backend {
             // The buffers of the largest passes too, so that a lack of memory shows now and not
             // in the middle of a request.
@@ -1116,7 +1188,7 @@ impl InferenceEngine {
         Ok(engine)
     }
 
-    fn with_kv_cache(mut self, format: KvFormat, n: usize) -> anyhow::Result<Self> {
+    fn with_kv_cache(mut self, format: KvFormat, n: usize, positions: usize) -> anyhow::Result<Self> {
         if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
             anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
         }
@@ -1124,7 +1196,7 @@ impl InferenceEngine {
         self.backend = match self.backend {
             Backend::Cpu { scratch, .. } => Backend::Cpu { caches: caches(&self.config), scratch },
             Backend::QuantCpu { runner, .. } => Backend::QuantCpu { runner, caches: caches(&self.config) },
-            Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_cache(format, n)?)),
+            Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_cache(format, n, positions)?)),
         };
         self.sequences = (0..n).map(|_| Sequence::new(&self.config)).collect();
         self.selected = 0;
@@ -1134,6 +1206,44 @@ impl InferenceEngine {
     /// Number of sequences the engine holds.
     pub fn sequences(&self) -> usize {
         self.sequences.len()
+    }
+
+    /// Tokens the KV-cache has room for, over all sequences.
+    pub fn kv_capacity(&self) -> usize {
+        match &self.backend {
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => self.sequences.len() * self.config.max_seq_len,
+            Backend::Gpu(r) => r.kv_pages.free.total() * KV_PAGE,
+        }
+    }
+
+    /// Tokens the KV-cache still has room for, in whole pages that no sequence holds.
+    pub fn kv_free(&self) -> usize {
+        match &self.backend {
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => {
+                self.kv_capacity() - self.sequences.iter().map(|s| s.history.len()).sum::<usize>()
+            }
+            Backend::Gpu(r) => r.kv_pages.free.free() * KV_PAGE,
+        }
+    }
+
+    /// Tokens that the pages of `sequence` have room for: what rewinding it to 0 would free.
+    pub fn kv_held(&self, sequence: usize) -> usize {
+        match &self.backend {
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => self.sequences[sequence].history.len(),
+            Backend::Gpu(r) => r.kv_pages.tables[sequence].len() * KV_PAGE,
+        }
+    }
+
+    /// Makes sure that the selected sequence can grow to `len` tokens, at most the context,
+    /// without running out of KV-cache. Returns `false`, and changes nothing, if the other
+    /// sequences hold too much of it ([`Self::with_kv_pool`]). Running tokens without asking
+    /// panics in that case.
+    pub fn reserve(&mut self, len: usize) -> bool {
+        assert!(len <= self.max_seq_len(), "{len} tokens exceed the context of {}", self.max_seq_len());
+        match &mut self.backend {
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => true,
+            Backend::Gpu(r) => r.kv_pages.reserve(r.ctx, self.selected, len),
+        }
     }
 
     /// Makes `sequence` the one that the other methods work on. The rest stay cached.
@@ -1168,7 +1278,7 @@ impl InferenceEngine {
             }
             Backend::Gpu(r) => {
                 let positions: usize = self.sequences.iter().map(|s| s.history.len()).sum();
-                r.kv_cache_bytes() / (r.sequences * self.config.max_seq_len) * positions
+                r.kv_cache_bytes() / (r.kv_pages.free.total() * KV_PAGE) * positions
             }
         }
     }
@@ -1188,10 +1298,12 @@ impl InferenceEngine {
     /// writes the logits of the last `logits.len() / V` positions.
     fn run_into(&mut self, tokens: &[u32], start_pos: usize, logits: &mut [f32]) {
         self.check_ids(tokens);
+        if start_pos < self.pos() {
+            self.truncate_to(start_pos); // not otherwise: it would undo `reserve`
+        }
         let seq = self.selected;
         let history = &mut self.sequences[seq].history;
-        debug_assert!(history.len() >= start_pos);
-        history.truncate(start_pos);
+        debug_assert!(history.len() == start_pos);
         history.extend_from_slice(tokens);
 
         let failed = match &mut self.backend {
@@ -1246,7 +1358,8 @@ impl InferenceEngine {
     /// The result is that of separate steps up to rounding: the GPU sums in another order.
     ///
     /// # Panics
-    /// If a sequence appears twice or its context is full.
+    /// If a sequence appears twice, its context is full, or the KV-cache is
+    /// ([`Self::reserve`]).
     pub fn decode_batch(&mut self, steps: &[(usize, u32)]) {
         // In order of their sequence, as `fall_back_to_cpu` returns them.
         let mut steps = steps.to_vec();
@@ -1286,6 +1399,14 @@ impl InferenceEngine {
             self.run(&[token], self.pos());
         }
         self.select(selected);
+    }
+
+    /// Forgets the selected sequence's tokens from `len` on, and frees their pages.
+    fn truncate_to(&mut self, len: usize) {
+        self.sequences[self.selected].history.truncate(len);
+        if let Backend::Gpu(r) = &mut self.backend {
+            r.kv_pages.truncate(self.selected, len);
+        }
     }
 
     fn check_ids(&self, tokens: &[u32]) {
@@ -1351,7 +1472,7 @@ impl InferenceEngine {
     /// belong to a position that may be gone.
     pub fn rewind(&mut self, len: usize) {
         assert!(len <= self.pos(), "cannot rewind from {} to {len}", self.pos());
-        self.sequences[self.selected].history.truncate(len);
+        self.truncate_to(len);
     }
 
     /// The logits of the last position that ran.
@@ -1715,7 +1836,9 @@ mod tests {
         let again = engine.prefill(&ids[..prompt_len]);
         assert_close(&again, prompt_len - 1);
         assert_eq!(engine.pos(), prompt_len);
-        assert_eq!(engine.kv_cache_bytes(), cfg.kv_cache_bytes());
+        // The GPU's cache consists of whole pages.
+        let positions = if device == Device::Gpu { cfg.max_seq_len.next_multiple_of(KV_PAGE) } else { cfg.max_seq_len };
+        assert_eq!(engine.kv_cache_bytes(), cfg.kv_cache_bytes() / cfg.max_seq_len * positions);
     }
 
     #[test]
@@ -1826,6 +1949,73 @@ mod tests {
                 check_batches(&|| engine(Device::Gpu, weights, kv), tolerance, None, &what);
             }
             check_batches(&|| engine(Device::Gpu, GpuWeights::F32, KvFormat::F32), 1e-4, Some(2), "failing gpu");
+        }
+    }
+
+    /// Three sequences take turns growing over several pages of a pool that cannot hold them
+    /// all, so their pages interleave. One gives its pages back, and the others go on in them.
+    #[test]
+    fn sequences_share_a_pool_of_pages() {
+        if !device::gpu_for_test("the paged KV-cache check") {
+            return;
+        }
+        let cfg = ModelConfig { max_seq_len: 4 * KV_PAGE, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg.clone(), 8).unwrap();
+        for (weights, kv, tolerance) in [(GpuWeights::F32, KvFormat::F32, 1e-4), (GpuWeights::F16, KvFormat::F16, 2e-3)]
+        {
+            let build = || {
+                let tok = ByteLevelBpeTokenizer::new();
+                InferenceEngine::on_device_with(model.clone(), tok, Sampler::greedy(), Device::Gpu, weights)
+                    .with_kv_format(kv)
+                    .unwrap()
+            };
+            let mut alone = build();
+            let mut e = build().with_kv_pool(3, 6 * KV_PAGE).unwrap();
+            assert_eq!((e.kv_capacity(), e.kv_free()), (6 * KV_PAGE, 6 * KV_PAGE));
+            assert_eq!(e.kv_cache_bytes(), alone.kv_cache_bytes() / 4 * 6);
+            let mut texts = vec![Vec::new(); 3];
+            let mut grow = |e: &mut InferenceEngine, texts: &mut Vec<Vec<u32>>, s: usize, n: usize| {
+                let more: Vec<u32> = (0..n).map(|i| ((s * 101 + (texts[s].len() + i) * 37) % 512) as u32).collect();
+                e.select(s);
+                e.extend(&more);
+                texts[s].extend(more);
+                let want = alone.prefill(&texts[s]);
+                let worst = e.logits().iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(worst < tolerance, "{}: sequence {s} at {}: max |Δ| = {worst}", kv.name(), texts[s].len());
+            };
+            // 250 tokens, a prompt and single tokens over the page boundary, and a long pass.
+            for s in 0..3 {
+                grow(&mut e, &mut texts, s, 250);
+            }
+            for _ in 0..7 {
+                let steps = [(0, 5), (1, 6), (2, 7)];
+                e.decode_batch(&steps);
+                steps.iter().for_each(|&(s, t)| texts[s].push(t));
+            }
+            assert_eq!(e.kv_free(), 0);
+            grow(&mut e, &mut texts, 1, 200);
+            grow(&mut e, &mut texts, 0, 1);
+            // Sequence 0 needs a third page, which there is only once sequence 2 gives one back.
+            assert!(!e.reserve(2 * KV_PAGE + 1));
+            assert!(e.reserve(2 * KV_PAGE));
+            e.select(2);
+            e.rewind(100);
+            texts[2].truncate(100);
+            assert_eq!((e.kv_free(), e.kv_held(2)), (KV_PAGE, KV_PAGE));
+            e.select(0);
+            assert!(e.reserve(2 * KV_PAGE + 1));
+            assert_eq!(e.kv_free(), 0);
+            grow(&mut e, &mut texts, 0, 1);
+            assert_eq!(e.kv_held(0), 3 * KV_PAGE, "reserved pages stay");
+            grow(&mut e, &mut texts, 0, 300);
+            grow(&mut e, &mut texts, 2, 60);
+            // A new prompt frees everything the sequence had.
+            e.select(0);
+            e.prefill(&[1, 2, 3]);
+            assert_eq!((e.kv_free(), e.kv_held(0)), (2 * KV_PAGE, KV_PAGE));
+            grow(&mut e, &mut texts, 1, 400);
+            grow(&mut e, &mut texts, 2, 1);
+            assert!(e.with_kv_pool(3, 4 * KV_PAGE - 1).is_err(), "less than one context");
         }
     }
 

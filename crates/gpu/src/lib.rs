@@ -148,7 +148,6 @@ struct HostPool {
 struct Pipelines {
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
-    rope_rows: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
     add_bias: wgpu::ComputePipeline,
@@ -174,11 +173,8 @@ struct WeightPipelines {
 struct KvPipelines {
     attention: wgpu::ComputePipeline,
     attention_tile: wgpu::ComputePipeline,
-    attention_rows: wgpu::ComputePipeline,
     attention_decode: wgpu::ComputePipeline,
-    attention_decode_rows: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
-    kv_store_rows: wgpu::ComputePipeline,
 }
 
 /// Largest `d_head` the attention kernel supports (one lane per output dimension).
@@ -371,7 +367,6 @@ impl GpuContext {
         let kernels = Pipelines {
             rms_norm: pipeline("rms_norm"),
             rope: pipeline("rope"),
-            rope_rows: pipeline("rope_rows"),
             silu_mul: pipeline("silu_mul"),
             add_assign: pipeline("add_assign"),
             add_bias: pipeline("add_bias"),
@@ -446,11 +441,8 @@ impl GpuContext {
             KvPipelines {
                 attention: compute_pipeline(&self.device, &module, "attention"),
                 attention_tile: compute_pipeline(&self.device, &tile, "attention_tile"),
-                attention_rows: compute_pipeline(&self.device, &module, "attention_rows"),
                 attention_decode: compute_pipeline(&self.device, &decode, "attention_decode"),
-                attention_decode_rows: compute_pipeline(&self.device, &decode, "attention_decode_rows"),
                 kv_store: compute_pipeline(&self.device, &module, "kv_store"),
-                kv_store_rows: compute_pipeline(&self.device, &module, "kv_store_rows"),
             }
         })
     }
@@ -832,22 +824,14 @@ pub enum Kernel {
     RmsNorm,
     /// Rotary position embedding (in place).
     Rope,
-    /// The same with a position per token, from a [`RowTable`].
-    RopeRows,
     /// Causal GQA over a KV-cache in the given format.
     Attention(KvFormat),
     /// The same for several tokens at once, 64 of them sharing each key and value read.
     AttentionTile(KvFormat),
-    /// The same for tokens of different sequences, from a [`RowTable`].
-    AttentionRows(KvFormat),
     /// [`Kernel::Attention`] for heads of at most 64 values, a multiple of 4.
     AttentionDecode(KvFormat),
-    /// [`Kernel::AttentionRows`] for such heads.
-    AttentionDecodeRows(KvFormat),
     /// New f32 key and value rows into a KV-cache in the given format.
     KvStore(KvFormat),
-    /// The same with a cache row per token, from a [`RowTable`].
-    KvStoreRows(KvFormat),
     /// SwiGLU gating `a = silu(a) · b`.
     SiluMul,
     /// Residual add `a += b`.
@@ -885,13 +869,9 @@ impl GpuContext {
             Kernel::NormSwiglu(f) => &self.weight_pipelines(f).norm_swiglu,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
-            Kernel::RopeRows => &k.rope_rows,
             Kernel::Attention(f) => &self.kv_pipelines(f).attention,
             Kernel::AttentionTile(f) => &self.kv_pipelines(f).attention_tile,
             Kernel::AttentionDecode(f) => &self.kv_pipelines(f).attention_decode,
-            Kernel::AttentionDecodeRows(f) => &self.kv_pipelines(f).attention_decode_rows,
-            Kernel::AttentionRows(f) => &self.kv_pipelines(f).attention_rows,
-            Kernel::KvStoreRows(f) => &self.kv_pipelines(f).kv_store_rows,
             Kernel::KvStore(f) => &self.kv_pipelines(f).kv_store,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
@@ -936,11 +916,25 @@ pub trait KernelSink {
     fn emit(&mut self, kernel: Kernel, params: KernelParams, buffers: &[&GpuBuffer], groups: (u32, u32, u32));
 }
 
-/// Where the tokens of one pass go when they belong to different sequences: for token `t`, the
-/// words `2t` (its position, for RoPE and the length of its history) and `2t + 1` (the cache
-/// row its key and value take, with the rest of its sequence in the rows just before it).
+/// Positions per page of the KV-cache: a tile of the attention kernels, or several, so that a
+/// tile never spans two pages.
+pub const KV_PAGE: usize = 256;
+
+/// Where the tokens of a pass, and the sequences they belong to, are in a paged KV-cache.
 #[derive(Clone, Copy)]
-pub struct RowTable<'a>(pub &'a GpuBuffer);
+pub struct KvMap<'a> {
+    /// A [`kv_token`] for each token of the pass.
+    pub tokens: &'a GpuBuffer,
+    /// The sequences' page tables: entry `i` of one is the page of the cache, [`KV_PAGE`] rows,
+    /// that holds the sequence's positions from `i · KV_PAGE`.
+    pub pages: &'a GpuBuffer,
+}
+
+/// An entry of [`KvMap::tokens`]: the token's position, the cache row for its key and value,
+/// and the index in [`KvMap::pages`] of its sequence's page table.
+pub fn kv_token(position: usize, row: usize, page_table: usize) -> [u32; 4] {
+    [position as u32, row as u32, page_table as u32, 0]
+}
 
 /// Workgroups needed to cover `n` invocations of a 256-wide 1-D kernel.
 fn groups_256(n: usize) -> usize {
@@ -1070,110 +1064,10 @@ pub trait Kernels: KernelSink {
         Ok(())
     }
 
-    /// In-place RoPE on `x[x_off..]` laid out `[n, heads, d_head]`, positions from `start_pos`.
-    /// `tables` holds `cos` at `cos_off` and `sin` at `sin_off`, each `[max_seq, d_head / 2]`.
+    /// In-place RoPE on `x`, laid out `[n, heads, d_head]`, with each token's position from
+    /// `map`.
     #[allow(clippy::too_many_arguments)]
     fn rope(
-        &mut self,
-        x: (&GpuBuffer, usize),
-        tables: &GpuBuffer,
-        cos_off: usize,
-        sin_off: usize,
-        n: usize,
-        heads: usize,
-        d_head: usize,
-        start_pos: usize,
-    ) -> Result<(), GpuError> {
-        let pairs = n * heads * (d_head / 2);
-        let params = params8([
-            pairs as u32,
-            heads as u32,
-            (d_head / 2) as u32,
-            start_pos as u32,
-            x.1 as u32,
-            cos_off as u32,
-            sin_off as u32,
-            0,
-        ]);
-        let groups = checked_groups(self.context(), Kernel::Rope, (groups_256(pairs), 1, 1))?;
-        self.emit(Kernel::Rope, params, &[x.0, tables], groups);
-        Ok(())
-    }
-
-    /// Causal GQA for `n` new tokens at positions `start_pos..`: `q` is `[n, H_q, d_head]`,
-    /// the caches hold rows of `H_kv·d_head` values in `kv` format from word `k_off`/`v_off`,
-    /// `out` is `[n, H_q, d_head]`.
-    #[allow(clippy::too_many_arguments)]
-    fn attention(
-        &mut self,
-        q: &GpuBuffer,
-        k_cache: (&GpuBuffer, usize),
-        v_cache: (&GpuBuffer, usize),
-        out: &GpuBuffer,
-        n: usize,
-        start_pos: usize,
-        n_q_heads: usize,
-        n_kv_heads: usize,
-        d_head: usize,
-        kv: KvFormat,
-    ) -> Result<(), GpuError> {
-        if d_head > MAX_ATTENTION_HEAD_DIM {
-            return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
-        }
-        let scale = 1.0 / (d_head as f32).sqrt();
-        let mut params = params8([
-            start_pos as u32,
-            n_q_heads as u32,
-            n_kv_heads as u32,
-            d_head as u32,
-            k_cache.1 as u32,
-            v_cache.1 as u32,
-            scale.to_bits(),
-            kv.row_words(n_kv_heads * d_head) as u32,
-        ]);
-        params[8] = n as u32;
-        let (kernel, rows) = if !narrow_heads(d_head) {
-            (Kernel::Attention(kv), n)
-        } else if n < ATTENTION_TILE_MIN_TOKENS {
-            (Kernel::AttentionDecode(kv), n)
-        } else {
-            (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE))
-        };
-        let groups = checked_groups(self.context(), kernel, (n_q_heads, rows, 1))?;
-        self.emit(kernel, params, &[q, k_cache.0, v_cache.0, out], groups);
-        Ok(())
-    }
-
-    /// Converts `n` new rows of keys and values (`[n, kv_dim]` f32 each) into cache rows in
-    /// `kv` format, the first at word `row_off` of the caches (rows are
-    /// [`KvFormat::row_words`] apart).
-    #[allow(clippy::too_many_arguments)]
-    fn kv_store(
-        &mut self,
-        k: &GpuBuffer,
-        v: &GpuBuffer,
-        k_cache: &GpuBuffer,
-        v_cache: &GpuBuffer,
-        row_off: usize,
-        n: usize,
-        kv_dim: usize,
-        kv: KvFormat,
-    ) -> Result<(), GpuError> {
-        if !kv.supports(kv_dim) {
-            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kv_dim} values", kv.name())));
-        }
-        let units = kv.units(kv_dim);
-        let params =
-            params8([n as u32, kv_dim as u32, row_off as u32, kv.row_words(kv_dim) as u32, units as u32, 0, 0, 0]);
-        let kernel = Kernel::KvStore(kv);
-        let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
-        self.emit(kernel, params, &[k, v, k_cache, v_cache], groups);
-        Ok(())
-    }
-
-    /// [`Self::rope`] on all of `x` with token `t` at the position `rows` gives.
-    #[allow(clippy::too_many_arguments)]
-    fn rope_rows(
         &mut self,
         x: &GpuBuffer,
         tables: &GpuBuffer,
@@ -1182,47 +1076,22 @@ pub trait Kernels: KernelSink {
         n: usize,
         heads: usize,
         d_head: usize,
-        rows: RowTable,
+        map: KvMap,
     ) -> Result<(), GpuError> {
         let pairs = n * heads * (d_head / 2);
         let (heads, half) = (heads as u32, (d_head / 2) as u32);
         let params = params8([pairs as u32, heads, half, 0, 0, cos_off as u32, sin_off as u32, 0]);
-        let groups = checked_groups(self.context(), Kernel::RopeRows, (groups_256(pairs), 1, 1))?;
-        self.emit(Kernel::RopeRows, params, &[x, tables, rows.0], groups);
+        let groups = checked_groups(self.context(), Kernel::Rope, (groups_256(pairs), 1, 1))?;
+        self.emit(Kernel::Rope, params, &[x, tables, map.tokens], groups);
         Ok(())
     }
 
-    /// [`Self::kv_store`] with token `t` going to the cache row `rows` gives, counted from
-    /// word `off` of the caches.
+    /// Causal GQA for `n` new tokens, each against its sequence up to its own position, found
+    /// through `map`: `q` and `out` are `[n, H_q, d_head]`, and the caches hold rows of
+    /// `H_kv·d_head` values in `kv` format from word `off` on. With `consecutive`, the tokens
+    /// are consecutive ones of one sequence, which can share what they read.
     #[allow(clippy::too_many_arguments)]
-    fn kv_store_rows(
-        &mut self,
-        k: &GpuBuffer,
-        v: &GpuBuffer,
-        k_cache: &GpuBuffer,
-        v_cache: &GpuBuffer,
-        off: usize,
-        n: usize,
-        kv_dim: usize,
-        kv: KvFormat,
-        rows: RowTable,
-    ) -> Result<(), GpuError> {
-        if !kv.supports(kv_dim) {
-            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kv_dim} values", kv.name())));
-        }
-        let units = kv.units(kv_dim);
-        let params = params8([n as u32, kv_dim as u32, off as u32, kv.row_words(kv_dim) as u32, units as u32, 0, 0, 0]);
-        let kernel = Kernel::KvStoreRows(kv);
-        let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
-        self.emit(kernel, params, &[k, v, k_cache, v_cache, rows.0], groups);
-        Ok(())
-    }
-
-    /// [`Self::attention`] for `n` tokens of different sequences: each attends to its own
-    /// sequence's cache rows up to its own, as `rows` gives them, counted from word `off` of
-    /// the caches.
-    #[allow(clippy::too_many_arguments)]
-    fn attention_rows(
+    fn attention(
         &mut self,
         q: &GpuBuffer,
         k_cache: &GpuBuffer,
@@ -1230,17 +1099,18 @@ pub trait Kernels: KernelSink {
         off: usize,
         out: &GpuBuffer,
         n: usize,
+        consecutive: bool,
         n_q_heads: usize,
         n_kv_heads: usize,
         d_head: usize,
         kv: KvFormat,
-        rows: RowTable,
+        map: KvMap,
     ) -> Result<(), GpuError> {
         if d_head > MAX_ATTENTION_HEAD_DIM {
             return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
-        let params = params8([
+        let mut params = params8([
             0,
             n_q_heads as u32,
             n_kv_heads as u32,
@@ -1250,9 +1120,43 @@ pub trait Kernels: KernelSink {
             scale.to_bits(),
             kv.row_words(n_kv_heads * d_head) as u32,
         ]);
-        let kernel = if narrow_heads(d_head) { Kernel::AttentionDecodeRows(kv) } else { Kernel::AttentionRows(kv) };
-        let groups = checked_groups(self.context(), kernel, (n_q_heads, n, 1))?;
-        self.emit(kernel, params, &[q, k_cache, v_cache, out, rows.0], groups);
+        params[8] = n as u32;
+        let (kernel, rows) = if !narrow_heads(d_head) {
+            (Kernel::Attention(kv), n)
+        } else if consecutive && n >= ATTENTION_TILE_MIN_TOKENS {
+            (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE))
+        } else {
+            (Kernel::AttentionDecode(kv), n)
+        };
+        let groups = checked_groups(self.context(), kernel, (n_q_heads, rows, 1))?;
+        self.emit(kernel, params, &[q, k_cache, v_cache, out, map.tokens, map.pages], groups);
+        Ok(())
+    }
+
+    /// Converts `n` new rows of keys and values (`[n, kv_dim]` f32 each) into the cache rows
+    /// that `map` gives them, in `kv` format. Row 0 of the caches is at word `off`, and rows
+    /// are [`KvFormat::row_words`] apart.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store(
+        &mut self,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        off: usize,
+        n: usize,
+        kv_dim: usize,
+        kv: KvFormat,
+        map: KvMap,
+    ) -> Result<(), GpuError> {
+        if !kv.supports(kv_dim) {
+            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kv_dim} values", kv.name())));
+        }
+        let units = kv.units(kv_dim);
+        let params = params8([n as u32, kv_dim as u32, off as u32, kv.row_words(kv_dim) as u32, units as u32, 0, 0, 0]);
+        let kernel = Kernel::KvStore(kv);
+        let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
+        self.emit(kernel, params, &[k, v, k_cache, v_cache, map.tokens], groups);
         Ok(())
     }
 
@@ -1892,7 +1796,10 @@ mod tests {
         assert!(matches!(batch.add_assign(&a, &b, too_long), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.embed(&a, (&b, 0), &a, max + 1, 256, 1, WeightFormat::F32), Err(GpuError::TooLarge(_))));
         assert!(matches!(batch.rms_norm((&a, 0), (&b, 0), (&a, 0), max + 1, 4, 1e-5), Err(GpuError::TooLarge(_))));
-        assert!(matches!(batch.rope((&a, 0), &b, 0, 0, max + 1, 1, 512, 0), Err(GpuError::TooLarge(_))));
+        assert!(matches!(
+            batch.rope(&a, &b, 0, 0, max + 1, 1, 512, KvMap { tokens: &a, pages: &a }),
+            Err(GpuError::TooLarge(_))
+        ));
         let gemv = MatmulDims::single(1, 1, (max + 1) * GEMV_COLS, false, false, false);
         assert!(matches!(batch.matmul(&gemv, (&a, 0), (&b, 0), (&a, 0)), Err(GpuError::TooLarge(_))));
         // The same kernels within the limit are accepted.
@@ -1975,7 +1882,9 @@ mod tests {
         let q = pseudo(n * heads * dh, 22);
         let qb = ctx.upload(&q, "q").unwrap();
         let mut batch = ctx.batch();
-        batch.rope((&qb, 0), &tb, 0, 16 * half, n, heads, dh, start).unwrap();
+        let tokens: Vec<u32> = (0..n).flat_map(|t| kv_token(start + t, 0, 0)).collect();
+        let tokens = ctx.upload_u32(&tokens, "tokens").unwrap();
+        batch.rope(&qb, &tb, 0, 16 * half, n, heads, dh, KvMap { tokens: &tokens, pages: &tokens }).unwrap();
         batch.submit();
         let mut want = q.clone();
         for t in 0..n {
@@ -2072,6 +1981,60 @@ mod tests {
         want
     }
 
+    /// Where sequences of the given lengths are in a cache whose pages are handed out from the
+    /// last to the first, taking turns, so that no sequence is contiguous or in order.
+    struct Scattered {
+        /// Page tables of `stride` entries each.
+        tables: Vec<u32>,
+        stride: usize,
+        rows: usize,
+    }
+
+    impl Scattered {
+        fn new(lengths: &[usize]) -> Self {
+            let pages: Vec<usize> = lengths.iter().map(|l| l.div_ceil(KV_PAGE)).collect();
+            let stride = pages.iter().copied().max().unwrap();
+            let total: usize = pages.iter().sum();
+            let mut tables = vec![u32::MAX; lengths.len() * stride];
+            let mut next = total as u32;
+            for i in 0..stride {
+                for (s, _) in pages.iter().enumerate().filter(|(_, &n)| i < n) {
+                    next -= 1;
+                    tables[s * stride + i] = next;
+                }
+            }
+            Self { tables, stride, rows: total * KV_PAGE }
+        }
+
+        fn row(&self, seq: usize, pos: usize) -> usize {
+            self.tables[seq * self.stride + pos / KV_PAGE] as usize * KV_PAGE + pos % KV_PAGE
+        }
+
+        /// [`KvMap::tokens`] for `(sequence, position)` pairs.
+        fn tokens(&self, ctx: &GpuContext, at: impl IntoIterator<Item = (usize, usize)>) -> GpuBuffer {
+            let words: Vec<u32> =
+                at.into_iter().flat_map(|(s, pos)| kv_token(pos, self.row(s, pos), s * self.stride)).collect();
+            ctx.upload_u32(&words, "tokens").unwrap()
+        }
+    }
+
+    /// The first `len` rows of a sequence, decoded.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_rows(
+        ctx: &GpuContext,
+        cache: &GpuBuffer,
+        off: usize,
+        at: &Scattered,
+        seq: usize,
+        len: usize,
+        kvd: usize,
+        kv: KvFormat,
+    ) -> Vec<f32> {
+        let rw = kv.row_words(kvd);
+        let words: Vec<u32> = read_all(ctx, cache).iter().map(|x| x.to_bits()).collect();
+        (0..len).flat_map(|pos| kv.decode_row(&words[off + at.row(seq, pos) * rw..][..rw], kvd)).collect()
+    }
+
     #[test]
     fn attention_kernel_matches_reference() {
         let Some(ctx) = gpu() else { return };
@@ -2107,6 +2070,10 @@ mod tests {
         for (seed, (hq, hkv, dh, start, n, q_scale)) in cases.into_iter().enumerate() {
             let t_max = start + n;
             let kvd = hkv * dh;
+            let at = Scattered::new(&[t_max]);
+            let pages = ctx.upload_u32(&at.tables, "pages").unwrap();
+            let all = at.tokens(ctx, (0..t_max).map(|pos| (0, pos)));
+            let new = at.tokens(ctx, (start..t_max).map(|pos| (0, pos)));
             let s = seed as u32 * 10;
             let q: Vec<f32> = pseudo(n * hq * dh, 30 + s).iter().map(|x| x * q_scale).collect();
             let (k, v) = (pseudo(t_max * kvd, 31 + s), pseudo(t_max * kvd, 32 + s));
@@ -2116,17 +2083,18 @@ mod tests {
                 let rw = kv.row_words(kvd);
                 // A few words before the first row, so offsets are exercised.
                 let off = 3;
-                let (kc, vc) = (ctx.zeros(off + t_max * rw, "kc").unwrap(), ctx.zeros(off + t_max * rw, "vc").unwrap());
+                let (kc, vc) =
+                    (ctx.zeros(off + at.rows * rw, "kc").unwrap(), ctx.zeros(off + at.rows * rw, "vc").unwrap());
                 let ob = ctx.zeros(n * hq * dh, "o").unwrap();
                 let mut batch = ctx.batch();
-                batch.kv_store(&kb, &vb, &kc, &vc, off, t_max, kvd, kv).unwrap();
-                batch.attention(&qb, (&kc, off), (&vc, off), &ob, n, start, hq, hkv, dh, kv).unwrap();
+                let map = |tokens| KvMap { tokens, pages: &pages };
+                batch.kv_store(&kb, &vb, &kc, &vc, off, t_max, kvd, kv, map(&all)).unwrap();
+                batch.attention(&qb, &kc, &vc, off, &ob, n, true, hq, hkv, dh, kv, map(&new)).unwrap();
                 batch.submit();
-                let decode = |b: &GpuBuffer| -> Vec<f32> {
-                    let words: Vec<u32> = read_all(ctx, b).iter().map(|x| x.to_bits()).collect();
-                    words[off..].chunks(rw).flat_map(|r| kv.decode_row(r, kvd)).collect()
-                };
-                let (kd, vd) = (decode(&kc), decode(&vc));
+                let (kd, vd) = (
+                    decode_rows(ctx, &kc, off, &at, 0, t_max, kvd, kv),
+                    decode_rows(ctx, &vc, off, &at, 0, t_max, kvd, kv),
+                );
                 let want = reference_attention(&q, &kd, &vd, start, n, hq, hkv, dh);
                 assert_close(&read_all(ctx, &ob), &want, 1e-4, &format!("attention case {seed} {kv:?}"));
             }
@@ -2134,65 +2102,80 @@ mod tests {
         let (qb, ob) = (ctx.zeros(512, "q").unwrap(), ctx.zeros(512, "o").unwrap());
         let mut batch = ctx.batch();
         let dh = MAX_ATTENTION_HEAD_DIM + 2;
-        assert!(batch.attention(&qb, (&qb, 0), (&qb, 0), &ob, 1, 0, 1, 1, dh, KvFormat::F32).is_err());
+        let map = KvMap { tokens: &qb, pages: &qb };
+        assert!(batch.attention(&qb, &qb, &qb, 0, &ob, 1, true, 1, 1, dh, KvFormat::F32, map).is_err());
     }
 
-    /// The `_rows` kernels on tokens of three sequences equal the ordinary ones run on each
-    /// token alone, bit for bit: the same arithmetic with positions and rows from the table.
+    /// A token of each of several sequences in one pass: rotated by its own position, stored in
+    /// its own row with no other row touched, and attending to its own sequence.
     #[test]
-    fn row_table_kernels_match_one_sequence_at_a_time() {
+    fn tokens_of_different_sequences_share_a_pass() {
         let Some(ctx) = gpu() else { return };
-        for dh in [32, 96] {
-            check_row_tables(ctx, dh);
-        }
-    }
-
-    fn check_row_tables(ctx: &GpuContext, dh: usize) {
-        let (hq, hkv, slot, off) = (4, 2, 300, 5);
-        let kvd = hkv * dh;
-        // (sequence, position) of each token: unequal lengths, one sequence empty before.
-        let tokens = [(2, 299), (0, 0), (1, 70)];
+        let (hq, hkv, off) = (4, 2, 5);
+        // (sequence, position) of each token: unequal lengths, one sequence empty before, and
+        // five of them, which must not be taken for consecutive tokens.
+        let tokens = [(2, 599), (0, 0), (1, 256), (4, 70), (3, 255)];
+        let lengths: Vec<usize> = (0..5).map(|s| tokens.iter().find(|t| t.0 == s).unwrap().1 + 1).collect();
+        let at = Scattered::new(&lengths);
+        let pages = ctx.upload_u32(&at.tables, "pages").unwrap();
+        let history_at: Vec<_> = (0..5).flat_map(|s| (0..lengths[s]).map(move |pos| (s, pos))).collect();
         let n = tokens.len();
-        let table: Vec<u32> = tokens.iter().flat_map(|&(s, pos)| [pos as u32, (s * slot + pos) as u32]).collect();
-        let rows = ctx.upload_u32(&table, "rows").unwrap();
-        let rope_t = ctx.upload(&pseudo(2 * slot * dh / 2, 50), "tables").unwrap();
-        let sin = slot * dh / 2;
-        let history = [pseudo(3 * slot * kvd, 51), pseudo(3 * slot * kvd, 52)].map(|h| ctx.upload(&h, "h").unwrap());
-        let (q, k, v) = (pseudo(n * hq * dh, 53), pseudo(n * kvd, 54), pseudo(n * kvd, 55));
-        for kv in KvFormat::ALL {
-            let rw = kv.row_words(kvd);
-            let cache = || ctx.zeros(off + 3 * slot * rw, "cache").unwrap();
+        // Both the kernel for narrow heads and the one for the others.
+        for dh in [32, 96] {
+            let kvd = hkv * dh;
+            let (all, new) = (at.tokens(ctx, history_at.iter().copied()), at.tokens(ctx, tokens));
+            let map = |tokens| KvMap { tokens, pages: &pages };
+            let half = dh / 2;
+            let angles: Vec<f32> = pseudo(600 * half, 50).iter().map(|x| x * 3.0).collect();
+            let rope: Vec<f32> = angles.iter().map(|a| a.cos()).chain(angles.iter().map(|a| a.sin())).collect();
+            let rope_b = ctx.upload(&rope, "rope").unwrap();
+            let rotate = |x: &[f32], heads: usize| -> Vec<f32> {
+                let mut y = x.to_vec();
+                for (i, pair) in y.chunks_mut(2).enumerate() {
+                    let a = angles[tokens[i / half / heads].1 * half + i % half];
+                    let (p, q) = (pair[0], pair[1]);
+                    (pair[0], pair[1]) = (p * a.cos() - q * a.sin(), p * a.sin() + q * a.cos());
+                }
+                y
+            };
+            let rows = history_at.len();
+            let (q, k, v) = (pseudo(n * hq * dh, 53), pseudo(n * kvd, 54), pseudo(n * kvd, 55));
             let up = |x: &[f32]| ctx.upload(x, "x").unwrap();
-            let (kc, vc, qb, kb, vb) = (cache(), cache(), up(&q), up(&k), up(&v));
-            let out = ctx.zeros(n * hq * dh, "out").unwrap();
-            let mut b = ctx.batch();
-            b.kv_store(&history[0], &history[1], &kc, &vc, off, 3 * slot, kvd, kv).unwrap();
-            b.rope_rows(&qb, &rope_t, 0, sin, n, hq, dh, RowTable(&rows)).unwrap();
-            b.rope_rows(&kb, &rope_t, 0, sin, n, hkv, dh, RowTable(&rows)).unwrap();
-            b.kv_store_rows(&kb, &vb, &kc, &vc, off, n, kvd, kv, RowTable(&rows)).unwrap();
-            b.attention_rows(&qb, &kc, &vc, off, &out, n, hq, hkv, dh, kv, RowTable(&rows)).unwrap();
-            b.submit();
-            let got = read_all(ctx, &out);
-
-            let (kc1, vc1) = (cache(), cache());
-            let mut b = ctx.batch();
-            b.kv_store(&history[0], &history[1], &kc1, &vc1, off, 3 * slot, kvd, kv).unwrap();
-            b.submit();
-            for (t, &(s, pos)) in tokens.iter().enumerate() {
-                let row = |x: &[f32], w: usize| up(&x[t * w..(t + 1) * w]);
-                let (q1, k1, v1) = (row(&q, hq * dh), row(&k, kvd), row(&v, kvd));
-                let o1 = ctx.zeros(hq * dh, "o1").unwrap();
-                let first = off + s * slot * rw;
+            let (hk, hv) = (up(&pseudo(rows * kvd, 51)), up(&pseudo(rows * kvd, 52)));
+            for kv in KvFormat::ALL {
+                let cache = || ctx.zeros(off + at.rows * kv.row_words(kvd), "cache").unwrap();
+                let (kc, vc, qb, kb, vb) = (cache(), cache(), up(&q), up(&k), up(&v));
+                let out = ctx.zeros(n * hq * dh, "out").unwrap();
+                let read = |s: usize| {
+                    let rows = |c| decode_rows(ctx, c, off, &at, s, lengths[s], kvd, kv);
+                    (rows(&kc), rows(&vc))
+                };
                 let mut b = ctx.batch();
-                b.rope((&q1, 0), &rope_t, 0, sin, 1, hq, dh, pos).unwrap();
-                b.rope((&k1, 0), &rope_t, 0, sin, 1, hkv, dh, pos).unwrap();
-                b.kv_store(&k1, &v1, &kc1, &vc1, first + pos * rw, 1, kvd, kv).unwrap();
-                b.attention(&q1, (&kc1, first), (&vc1, first), &o1, 1, pos, hq, hkv, dh, kv).unwrap();
+                b.kv_store(&hk, &hv, &kc, &vc, off, rows, kvd, kv, map(&all)).unwrap();
                 b.submit();
-                assert_eq!(got[t * hq * dh..(t + 1) * hq * dh], read_all(ctx, &o1), "token {t} {kv:?}");
+                let before: Vec<_> = (0..5).map(read).collect();
+                let mut b = ctx.batch();
+                b.rope(&qb, &rope_b, 0, 600 * half, n, hq, dh, map(&new)).unwrap();
+                b.rope(&kb, &rope_b, 0, 600 * half, n, hkv, dh, map(&new)).unwrap();
+                b.kv_store(&kb, &vb, &kc, &vc, off, n, kvd, kv, map(&new)).unwrap();
+                b.attention(&qb, &kc, &vc, off, &out, n, false, hq, hkv, dh, kv, map(&new)).unwrap();
+                b.submit();
+                let (got, q, k) = (read_all(ctx, &out), rotate(&q, hq), rotate(&k, hkv));
+                for (t, &(s, pos)) in tokens.iter().enumerate() {
+                    let what = format!("sequence {s}, d_head {dh}, {kv:?}");
+                    let (kd, vd) = read(s);
+                    assert_eq!(
+                        (&kd[..pos * kvd], &vd[..pos * kvd]),
+                        (&before[s].0[..pos * kvd], &before[s].1[..pos * kvd])
+                    );
+                    // q8 rounds to 1/254 of the largest value of a block, which is below 1.5.
+                    let tolerance = if kv == KvFormat::Q8 { 7e-3 } else { 2e-3 };
+                    assert_close(&kd[pos * kvd..], &k[t * kvd..][..kvd], tolerance, &what);
+                    assert_close(&vd[pos * kvd..], &v[t * kvd..][..kvd], tolerance, &what);
+                    let want = reference_attention(&q[t * hq * dh..][..hq * dh], &kd, &vd, pos, 1, hq, hkv, dh);
+                    assert_close(&got[t * hq * dh..][..hq * dh], &want, 1e-4, &what);
+                }
             }
-            let bits = |b: &GpuBuffer| read_all(ctx, b).iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert!(bits(&kc) == bits(&kc1) && bits(&vc) == bits(&vc1), "caches differ {kv:?}");
         }
     }
 
@@ -2206,11 +2189,14 @@ mod tests {
         k[40] = 9.0; // an outlier coarsens only its own block
         let v: Vec<f32> = pseudo(n * kvd, 4).iter().map(|x| x * 1e-3).collect();
         let (kb, vb) = (ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
+        let at = Scattered { tables: vec![0], stride: 1, rows: n };
+        let tokens = at.tokens(ctx, (0..n).map(|pos| (0, pos)));
+        let map = KvMap { tokens: &tokens, pages: &tokens };
         for kv in KvFormat::ALL {
             let rw = kv.row_words(kvd);
             let (kc, vc) = (ctx.zeros(n * rw, "kc").unwrap(), ctx.zeros(n * rw, "vc").unwrap());
             let mut batch = ctx.batch();
-            batch.kv_store(&kb, &vb, &kc, &vc, 0, n, kvd, kv).unwrap();
+            batch.kv_store(&kb, &vb, &kc, &vc, 0, n, kvd, kv, map).unwrap();
             batch.submit();
             for (src, buf) in [(&k, &kc), (&v, &vc)] {
                 let words: Vec<u32> = read_all(ctx, buf).iter().map(|x| x.to_bits()).collect();
@@ -2230,7 +2216,7 @@ mod tests {
             }
         }
         let mut batch = ctx.batch();
-        assert!(batch.kv_store(&kb, &vb, &kb, &vb, 0, 1, 33, KvFormat::Q8).is_err());
+        assert!(batch.kv_store(&kb, &vb, &kb, &vb, 0, 1, 33, KvFormat::Q8, map).is_err());
     }
 
     #[test]
