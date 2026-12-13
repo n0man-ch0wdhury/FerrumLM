@@ -153,6 +153,10 @@ pub mod kernels {
             gemv_row(k, n, &a[..k], b, b_trans, &mut c[..n], accumulate);
             return;
         }
+        if m <= GEMV_ROWS_MAX && !a_trans && !b_trans && k * n >= GEMV_ROWS_MIN_WEIGHTS {
+            gemv_rows(m, k, n, a, b, c, accumulate);
+            return;
+        }
         let (rsa, csa) = if a_trans { (1, m as isize) } else { (k as isize, 1) };
         let (rsb, csb) = if b_trans { (1, k as isize) } else { (n as isize, 1) };
         let beta = if accumulate { 1.0 } else { 0.0 };
@@ -175,6 +179,27 @@ pub mod kernels {
                 n as isize,
                 1,
             );
+        }
+    }
+
+    /// Most rows that [`gemv_rows`] takes.
+    const GEMV_ROWS_MAX: usize = 8;
+
+    /// Fewest elements of `B` for [`gemv_rows`]: SGEMM is as good while `B` fits in the cache.
+    const GEMV_ROWS_MIN_WEIGHTS: usize = 1 << 16;
+
+    /// `C = A · B` for a few rows. Streams `B` from memory once and uses each of its rows for
+    /// every row of `A`. SGEMM would first copy all of `B` into its packed layout, which
+    /// costs more than the product itself when there are so few rows to share it.
+    fn gemv_rows(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32], accumulate: bool) {
+        if !accumulate {
+            c[..m * n].fill(0.0);
+        }
+        for (p, row) in b.chunks_exact(n).take(k).enumerate() {
+            for (i, ci) in c.chunks_exact_mut(n).take(m).enumerate() {
+                let x = a[i * k + p];
+                ci.iter_mut().zip(row).for_each(|(cj, &w)| *cj += x * w);
+            }
         }
     }
 
@@ -1731,6 +1756,23 @@ mod tests {
                     check_gemm_shape(m, 7, 3);
                 }
             });
+        }
+    }
+
+    /// A few rows times a large matrix takes its own path on the CPU.
+    #[test]
+    fn few_rows_times_a_large_matrix_matches_naive() {
+        let (k, n) = (261, 303);
+        let x = |len, seed| gradcheck::pseudo_random(len, seed);
+        let b = x(k * n, 71);
+        for m in [2, 4, 8, 9] {
+            let a = x(m * k, 70);
+            let want = naive_matmul(m, k, n, &a, &b);
+            let mut c = vec![f32::NAN; m * n];
+            kernels::gemm_cpu(m, k, n, &a, false, &b, false, &mut c, false);
+            assert!(c.iter().zip(&want).all(|(c, w)| (c - w).abs() < 1e-3), "m = {m}");
+            kernels::gemm_cpu(m, k, n, &a, false, &b, false, &mut c, true);
+            assert!(c.iter().zip(&want).all(|(c, w)| (c - 2.0 * w).abs() < 2e-3), "m = {m}, accumulating");
         }
     }
 

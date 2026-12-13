@@ -149,7 +149,7 @@ impl QuantCpuRunner {
     }
 
     /// Runs `tokens` at positions `start_pos..`, storing their keys and values in `cache`,
-    /// and writes the last position's logits. Allocates only when the batch outgrows the
+    /// and writes the logits of the last `logits.len() / V` positions. Allocates only when the batch outgrows the
     /// scratch buffers (a prompt longer than any before).
     pub(crate) fn forward(&mut self, tokens: &[u32], start_pos: usize, cache: &mut KvCache, logits: &mut [f32]) {
         let n = tokens.len();
@@ -189,14 +189,13 @@ impl QuantCpuRunner {
             gate.iter_mut().zip(up.iter()).for_each(|(g, &u)| *g = silu(*g) * u);
             layer.w_down.matmul_with(gate, n, x, true, &mut s.xq);
         }
-        let last = &x[(n - 1) * d..][..d];
-        let xl = &mut xn[..d];
-        rms_norm_rows(last, &self.norm, cfg.norm_eps, xl);
-        let logits = &mut logits[..cfg.vocab_size];
+        let rows = logits.len() / cfg.vocab_size;
+        let xl = &mut xn[..rows * d];
+        rms_norm_rows(&x[(n - rows) * d..], &self.norm, cfg.norm_eps, xl);
         match &self.lm_head {
-            Some(head) => head.matmul_with(xl, 1, logits, false, &mut s.xq),
+            Some(head) => head.matmul_with(xl, rows, logits, false, &mut s.xq),
             // Tied: the embedding rows are the head's rows.
-            None => self.embed.matmul_with(xl, 1, logits, false, &mut s.xq),
+            None => self.embed.matmul_with(xl, rows, logits, false, &mut s.xq),
         }
     }
 }

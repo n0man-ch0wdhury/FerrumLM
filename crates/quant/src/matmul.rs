@@ -47,6 +47,10 @@ pub struct QMatrix {
 /// spread a 576-wide layer over a dozen threads).
 const COLUMNS_PER_TASK: usize = 32;
 
+/// Activation rows that go through the weights together: few enough for their quantized
+/// values to stay in the L1 or L2 cache.
+const ROWS_PER_PASS: usize = 16;
+
 /// Below this many multiply-adds per row, a matmul runs on the calling thread: spreading a
 /// few microseconds of work over the thread pool costs more than it saves. (It also keeps
 /// small models' decode free of rayon's job-queue allocations.)
@@ -183,6 +187,25 @@ impl QMatrix {
                 *y = if accumulate { *y + v } else { v };
             }
         };
+        if m > 1 && m * k * n >= PARALLEL_MIN_MACS {
+            // Each task takes some output columns of several rows, so that a weight row is read
+            // from memory once for all of them.
+            for (xs, o) in xq.chunks(ROWS_PER_PASS * per_row).zip(out.chunks_mut(ROWS_PER_PASS * n)) {
+                let mut tasks: Vec<Vec<&mut [f32]>> = (0..n.div_ceil(COLUMNS_PER_TASK)).map(|_| Vec::new()).collect();
+                for row in o.chunks_mut(n) {
+                    row.chunks_mut(COLUMNS_PER_TASK).zip(&mut tasks).for_each(|(cols, t)| t.push(cols));
+                }
+                tasks.into_par_iter().enumerate().for_each(|(c, mut rows)| {
+                    for i in 0..rows[0].len() {
+                        for (cols, xr) in rows.iter_mut().zip(xs.chunks(per_row)) {
+                            let v = dot(c * COLUMNS_PER_TASK + i, xr);
+                            cols[i] = if accumulate { cols[i] + v } else { v };
+                        }
+                    }
+                });
+            }
+            return;
+        }
         for (xr, o) in xq.chunks(per_row).zip(out.chunks_mut(n)) {
             if k * n < PARALLEL_MIN_MACS {
                 o.chunks_mut(COLUMNS_PER_TASK).enumerate().for_each(|(c, cols)| columns(c, cols, xr));
@@ -237,6 +260,23 @@ mod tests {
                 q.matmul(&x, m, &mut twice, true);
                 assert!(twice.iter().zip(&got).all(|(t, g)| (t - 2.0 * g).abs() <= 1e-5 * g.abs().max(1.0)));
             }
+        }
+    }
+
+    /// Rows go through the weights together; the result must not depend on that.
+    #[test]
+    fn many_rows_equal_row_by_row() {
+        let (m, k, n) = (ROWS_PER_PASS + 3, 256, 5 * COLUMNS_PER_TASK + 7);
+        assert!(m * k * n >= PARALLEL_MIN_MACS);
+        let q = QMatrix::from_kn(&normal(k * n, 0.02, 3), k, n, QFormat::Q4_0);
+        let x = normal(m * k, 1.0, 4);
+        for accumulate in [false, true] {
+            let (mut together, mut apart) = (vec![0.5; m * n], vec![0.5; m * n]);
+            q.matmul(&x, m, &mut together, accumulate);
+            for (x, out) in x.chunks(k).zip(apart.chunks_mut(n)) {
+                q.matmul(x, 1, out, accumulate);
+            }
+            assert_eq!(together, apart);
         }
     }
 

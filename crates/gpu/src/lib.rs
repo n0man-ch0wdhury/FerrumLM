@@ -118,6 +118,14 @@ impl MatmulDims {
 /// Output columns per GEMV workgroup (`CT · 8` in `gemv.wgsl`).
 const GEMV_COLS: usize = 32;
 
+/// Rows per workgroup of the few-row product (`RT` in `gemv_rows.wgsl`).
+const GEMV_ROWS: usize = 4;
+
+/// Products of 2 up to this many rows take the few-row kernel rather than the tiled one,
+/// which always does the work of 64 rows. (Measured with `examples/rows_bench.rs`: the tiled
+/// kernel catches up at about 17 rows in f16, and later in q8 and q4.)
+const GEMV_ROWS_MAX: usize = 16;
+
 /// Output columns per fused decode workgroup (`CT · 8` in `decode.wgsl`).
 const FUSED_DECODE_GROUP_COLUMNS: usize = 32;
 
@@ -151,6 +159,8 @@ struct WeightPipelines {
     matmul: wgpu::ComputePipeline,
     /// Single-row product (`gemv.wgsl`).
     gemv: wgpu::ComputePipeline,
+    /// Product of a few rows (`gemv_rows.wgsl`).
+    gemv_rows: wgpu::ComputePipeline,
     /// Fused decode kernels (`decode.wgsl`).
     norm_qkv_rope: wgpu::ComputePipeline,
     norm_swiglu: wgpu::ComputePipeline,
@@ -263,20 +273,22 @@ fn reduce_prelude(subgroups: bool) -> &'static str {
 }
 
 /// WGSL sources (label, code) of the weight-reading modules for `format`: the tiled matmul,
-/// the GEMV and the fused decode kernels.
-fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 4] {
+/// the single-row and few-row GEMVs and the fused decode kernels.
+fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 5] {
     let name = format.name();
     // The tiled matmul also serves training with transposed and batched operands, so its
     // f32/f16 loads go through the strides.
     let matmul =
         weights::specialize(include_str!("shaders/matmul.wgsl"), format, "B", "base + r * p.b_rs + c * p.b_cs");
     let gemv = weights::specialize(include_str!("shaders/gemv.wgsl"), format, "wp", "base + r * n + c");
+    let gemv_rows = weights::specialize(include_str!("shaders/gemv_rows.wgsl"), format, "wp", "base + r * n + c");
     let decode_src = format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/decode.wgsl"));
     let decode = weights::specialize(&decode_src, format, "wp", "base + r * n + c");
     let embed = weights::specialize(include_str!("shaders/embed.wgsl"), format, "wp", "base + r * n + c");
     [
         (format!("matmul_{name}"), matmul),
         (format!("gemv_{name}"), gemv),
+        (format!("gemv_rows_{name}"), gemv_rows),
         (format!("decode_{name}"), decode),
         (format!("embed_{name}"), embed),
     ]
@@ -387,11 +399,12 @@ impl GpuContext {
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 })
             };
-            let [matmul, gemv, decode, embed] =
+            let [matmul, gemv, gemv_rows, decode, embed] =
                 weight_shader_sources(format, self.subgroups).map(|(label, source)| module(&label, source));
             WeightPipelines {
                 matmul: compute_pipeline(&self.device, &matmul, "main"),
                 gemv: compute_pipeline(&self.device, &gemv, "gemv"),
+                gemv_rows: compute_pipeline(&self.device, &gemv_rows, "gemv_rows"),
                 norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
                 norm_swiglu: compute_pipeline(&self.device, &decode, "norm_swiglu"),
                 embed: compute_pipeline(&self.device, &embed, "embed"),
@@ -783,6 +796,8 @@ pub enum Kernel {
     Matmul(WeightFormat),
     /// Single-row matrix product with the weights in the given format.
     Gemv(WeightFormat),
+    /// Product of a few rows with the weights in the given format.
+    GemvRows(WeightFormat),
     /// Row-wise RMSNorm.
     RmsNorm,
     /// Rotary position embedding (in place).
@@ -823,6 +838,7 @@ impl GpuContext {
         match kernel {
             Kernel::Matmul(f) => &self.weight_pipelines(f).matmul,
             Kernel::Gemv(f) => &self.weight_pipelines(f).gemv,
+            Kernel::GemvRows(f) => &self.weight_pipelines(f).gemv_rows,
             Kernel::NormQkvRope(f) => &self.weight_pipelines(f).norm_qkv_rope,
             Kernel::NormSwiglu(f) => &self.weight_pipelines(f).norm_swiglu,
             Kernel::RmsNorm => &k.rms_norm,
@@ -960,7 +976,8 @@ pub trait Kernels: KernelSink {
                 format.name()
             )));
         }
-        if dims.m == 1 && dims.batch == 1 && !dims.b_trans {
+        let few_rows = dims.m > 1 && dims.m <= GEMV_ROWS_MAX && !dims.a_trans;
+        if (dims.m == 1 || few_rows) && dims.batch == 1 && !dims.b_trans {
             let params = params8([
                 dims.k as u32,
                 dims.n as u32,
@@ -968,11 +985,12 @@ pub trait Kernels: KernelSink {
                 b.1 as u32,
                 c.1 as u32,
                 dims.accumulate as u32,
-                0,
+                dims.m as u32,
                 0,
             ]);
-            let gemv = Kernel::Gemv(format);
-            let groups = checked_groups(self.context(), gemv, (dims.n.div_ceil(GEMV_COLS), 1, 1))?;
+            let gemv = if few_rows { Kernel::GemvRows(format) } else { Kernel::Gemv(format) };
+            let groups = (dims.n.div_ceil(GEMV_COLS), dims.m.div_ceil(GEMV_ROWS), 1);
+            let groups = checked_groups(self.context(), gemv, groups)?;
             self.emit(gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
@@ -1501,11 +1519,13 @@ mod tests {
         // The dispatch sizes assume each shader's column threads × 8 columns.
         for (shader, cols) in [
             (include_str!("shaders/gemv.wgsl"), GEMV_COLS),
+            (include_str!("shaders/gemv_rows.wgsl"), GEMV_COLS),
             (include_str!("shaders/decode.wgsl"), FUSED_DECODE_GROUP_COLUMNS),
         ] {
             assert!(shader.contains(&format!("const CT: u32 = {}u;", cols / 8)));
             assert!(shader.contains(&format!("const KS: u32 = {}u; // 256 / CT", 256 / (cols / 8))));
         }
+        assert!(include_str!("shaders/gemv_rows.wgsl").contains(&format!("const RT: u32 = {GEMV_ROWS}u;")));
         for (label, source) in sources {
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&source)));
@@ -1541,11 +1561,11 @@ mod tests {
     #[test]
     fn weight_format_matmuls_match_f32_math_on_decoded_weights() {
         let Some(ctx) = gpu() else { return };
-        // m = 1 takes the GEMV kernel, m > 1 the tiled one. Ragged shapes cover partial
+        // m = 1 takes the GEMV kernel, a few rows theirs, and more the tiled one. Ragged shapes cover partial
         // quantization groups, padded rows and both halves of a packed f16 word; a matrix
         // encoded after another exercises non-zero offsets.
         for format in WeightFormat::ALL {
-            for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (70, 129, 65)] {
+            for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (4, 384, 1024), (70, 129, 65)] {
                 let a = pseudo(m * k, 1);
                 let b = pseudo(k * n, 2);
                 let mut words = Vec::new();

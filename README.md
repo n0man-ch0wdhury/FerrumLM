@@ -89,6 +89,8 @@ cargo run --release -p ferrum-cli -- chat \
 #    larger and slower than q4, more accurate). See docs/07 §6.
 #    --cpu-weights q8_0|q4_0 runs a Hugging Face model on the CPU with quantized weights
 #    (3-5x faster, less memory); --kv-cache f16|q8 shrinks the KV-cache. See docs/09.
+#    --draft-model DIR speeds up a large model with a small one that shares its vocabulary
+#    (15-76% faster for SmolLM2-1.7B on an RTX 2050), with the same output. See docs/11.
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128
@@ -217,6 +219,7 @@ lavapipe (with and without subgroups), a build on the minimum Rust (1.90), Windo
 8. [Running Pretrained Models](docs/08-pretrained-models.md)
 9. [Quantization & Long Context](docs/09-quantization-and-long-context.md)
 10. [Serving over HTTP](docs/10-serving.md)
+11. [Speculative Decoding](docs/11-speculative-decoding.md)
 
 ## License
 
