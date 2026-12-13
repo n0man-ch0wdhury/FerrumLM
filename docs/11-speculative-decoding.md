@@ -64,8 +64,34 @@ One `[2048, 8192]` product on the RTX 2050 (`cargo run --release -p ferrum-gpu -
 | 16 | 1.56 ms | 0.91 ms | 0.71 ms |
 | up to 64, tiled | about 1.75 ms | about 1.8 ms | about 1.8 ms |
 
-The GPU uses `gemv_rows` for 2 to 16 rows. Since it works in groups of 4, `k = 3` and `k = 7`
-use it fully. Short prompts, such as the next turn of a chat, take the same path.
+Since `gemv_rows` works in groups of 4, `k = 3` and `k = 7` use it fully.
+
+**Where to switch.** Short prompts, such as the next message of a chat, take the same path. The
+time of `gemv_rows` grows with the rows and that of a tile does not, so one of them wins up to some
+number of rows. `gemv_rows` reads the weights once per 4 rows, so this number depends on their size:
+
+| Weights | Up to this many rows | Rows left over after full tiles |
+| --- | --- | --- |
+| f32 | 12 | 8 |
+| f16 | 20 | 8 |
+| q8 | 32 | 24 |
+| q4, q4g16 | 44 | 36 |
+
+A product of 65 rows is one tile and one row, which go to the kernel that suits each. The second
+limit is lower, because a second tile costs less than the first. Before, the limit was 16 rows for
+every format, and 65 rows took two tiles.
+
+A whole pass after an empty cache, before and now:
+
+| Tokens | Qwen2.5 0.5B, f16 | Llama 3.2 1B, q8 | SmolLM2 1.7B, q8 |
+| --- | --- | --- | --- |
+| 16 | 33 ms | 56 ms | 85 ms |
+| 17 | 77 → 39 ms | 140 → 70 ms | 211 → 108 ms |
+| 24 | 78 ms | 141 → 89 ms | 212 → 135 ms |
+| 32 | 79 ms | 142 → 120 ms | 214 → 186 ms |
+| 64 | 86 ms | 150 ms | 226 ms |
+| 65 | 107 → 96 ms | 237 → 164 ms | 376 → 245 ms |
+| 200 | | 451 → 382 ms | 740 → 622 ms |
 
 ## 4. Measurements
 

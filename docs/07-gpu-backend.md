@@ -149,7 +149,8 @@ decode kernels need.
 | `embed` (`embed.wgsl`) | one invocation per output element, reading a column of the `[d, V]` table |
 | `rms_norm` | one 256-wide workgroup per row, `wg_sum` reduction |
 | `gemv` (decode, `m = 1`; `gemv.wgsl`) | 4 column threads × 8 columns each, 64 contiguous k-runs per workgroup, shared-memory reduction |
-| SGEMM (prefill, `m > 1`) | `matmul.wgsl` |
+| `gemv_rows` (a few rows, `gemv_rows.wgsl`) | as `gemv` for 4 rows at once; up to 12 to 44 rows, depending on the weights, and for rows left over by full tiles ([docs/11](11-speculative-decoding.md) §3) |
+| SGEMM (prefill, more rows) | `matmul.wgsl`, tiles of 64 rows |
 | `rope` | one invocation per rotated pair, in place; each token's position comes from `tokens` |
 | `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over positions `0..=pos` in tiles of 256 keys, a page each, with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
 | `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 5 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 64 keys ([docs/09](09-quantization-and-long-context.md) §1) |
