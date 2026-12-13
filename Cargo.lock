@@ -413,6 +413,7 @@ dependencies = [
  "ferrum-gpu",
  "ferrum-kv",
  "ferrum-model",
+ "ferrum-quant",
  "ferrum-tensor",
  "ferrum-tokenizer",
  "half",

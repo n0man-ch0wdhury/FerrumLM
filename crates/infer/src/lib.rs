@@ -10,6 +10,7 @@
 //! See `docs/06-inference-kv-cache.md`.
 
 pub mod chat;
+mod cpu_quant;
 
 use ferrum_model::{
     attend_contiguous, AttnShape, FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource,
@@ -302,6 +303,7 @@ impl Sampler {
 /// See `docs/07-gpu-backend.md` for measurements.
 pub use ferrum_gpu::KvFormat;
 pub use ferrum_gpu::WeightFormat as GpuWeights;
+pub use ferrum_quant::QFormat as CpuWeights;
 
 /// Format of the output head and the embedding table for projections in `format`. With
 /// 4-bit projections (`Q4`, `Q4G16`) they stay 8-bit: it is one large matrix whose errors land directly on every logit, and
@@ -724,6 +726,8 @@ enum Backend {
     Cpu { cache: KvCache, scratch: Box<InferenceScratch> },
     /// Device-resident weights, activations and KV-cache.
     Gpu(Box<GpuRunner>),
+    /// Block-quantized weights on the CPU, with no host f32 model.
+    QuantCpu { runner: Box<cpu_quant::QuantCpuRunner>, cache: KvCache },
 }
 
 /// Owns the model, the backend state (KV-cache and buffers), a logits buffer and a sampler.
@@ -822,6 +826,25 @@ impl InferenceEngine {
         Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::Gpu(Box::new(runner))))
     }
 
+    /// Builds a CPU engine whose projection weights are block-quantized ([`CpuWeights`]:
+    /// `Q4_0` or `Q8_0`; embeddings and the output head in `Q8_0`), reading `source` one
+    /// tensor at a time so the f32 model never exists in memory. Matmuls quantize their
+    /// activations to `Q8_0` and multiply integers. Needs `d_model`, `H_q·d_head` and
+    /// `ffn_dim` to be multiples of 32. Like [`Self::on_gpu_from`], the engine has no host
+    /// model ([`Self::model`] is `None`).
+    pub fn on_cpu_from(
+        source: &dyn WeightSource,
+        tokenizer: ByteLevelBpeTokenizer,
+        mut sampler: Sampler,
+        weights: CpuWeights,
+    ) -> anyhow::Result<Self> {
+        let cfg = source.config().clone();
+        sampler.reserve(cfg.vocab_size);
+        let runner = cpu_quant::QuantCpuRunner::new(source, weights)?;
+        let cache = KvCache::new(&cfg);
+        Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::QuantCpu { runner: Box::new(runner), cache }))
+    }
+
     fn assemble(
         model: Option<FerrumForCausalLM>,
         config: ModelConfig,
@@ -847,7 +870,7 @@ impl InferenceEngine {
     /// The device the forward passes actually run on.
     pub fn device(&self) -> Device {
         match self.backend {
-            Backend::Cpu { .. } => Device::Cpu,
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => Device::Cpu,
             Backend::Gpu(_) => Device::Gpu,
         }
     }
@@ -856,6 +879,11 @@ impl InferenceEngine {
     pub fn device_description(&self) -> String {
         match &self.backend {
             Backend::Cpu { .. } => "CPU".to_string(),
+            Backend::QuantCpu { runner, .. } => format!(
+                "CPU, {} weights (q8_0 embeddings and head), {:.0} MiB",
+                runner.format.name(),
+                runner.weight_bytes() as f64 / (1 << 20) as f64
+            ),
             Backend::Gpu(r) => {
                 let (format, head) = (r.precision, head_format(r.precision));
                 match format {
@@ -911,6 +939,12 @@ impl InferenceEngine {
                 }
                 Backend::Cpu { cache: KvCache::with_format(&self.config, format), scratch }
             }
+            Backend::QuantCpu { runner, .. } => {
+                if format == KvFormat::Q8 && !format.supports(self.config.kv_dim()) {
+                    anyhow::bail!("q8 KV-cache rows of {} values (needs a multiple of 32)", self.config.kv_dim());
+                }
+                Backend::QuantCpu { runner, cache: KvCache::with_format(&self.config, format) }
+            }
             Backend::Gpu(runner) => Backend::Gpu(Box::new(runner.with_kv_format(format)?)),
         };
         self.pos = 0;
@@ -921,7 +955,7 @@ impl InferenceEngine {
     /// How the KV-cache stores keys and values.
     pub fn kv_format(&self) -> KvFormat {
         match &self.backend {
-            Backend::Cpu { cache, .. } => cache.format(),
+            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.format(),
             Backend::Gpu(r) => r.kv_format,
         }
     }
@@ -929,7 +963,7 @@ impl InferenceEngine {
     /// Bytes allocated for the KV-cache.
     pub fn kv_cache_bytes(&self) -> usize {
         match &self.backend {
-            Backend::Cpu { cache, .. } => cache.memory_bytes(),
+            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.memory_bytes(),
             Backend::Gpu(r) => r.kv_cache_bytes(),
         }
     }
@@ -937,7 +971,7 @@ impl InferenceEngine {
     /// Bytes of the KV-cache holding valid positions.
     pub fn kv_used_bytes(&self) -> usize {
         match &self.backend {
-            Backend::Cpu { cache, .. } => cache.used_bytes(),
+            Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.used_bytes(),
             Backend::Gpu(r) => r.kv_cache_bytes() / self.config.max_seq_len * self.pos,
         }
     }
@@ -966,6 +1000,12 @@ impl InferenceEngine {
                 Self::run_cpu(model, cache, scratch, logits, tokens, start_pos);
                 None
             }
+            Backend::QuantCpu { runner, cache } => {
+                cache.truncate(start_pos);
+                runner.forward(tokens, start_pos, cache, logits);
+                cache.advance(tokens.len());
+                None
+            }
             Backend::Gpu(runner) => runner.forward(tokens, start_pos, logits).err(),
         };
         if let Some(e) = gpu_error {
@@ -976,7 +1016,7 @@ impl InferenceEngine {
             let cfg = &model.config;
             let format = match backend {
                 Backend::Gpu(r) => r.kv_format,
-                Backend::Cpu { cache, .. } => cache.format(),
+                Backend::Cpu { cache, .. } | Backend::QuantCpu { cache, .. } => cache.format(),
             };
             let mut cache = KvCache::with_format(cfg, format);
             let mut scratch = Box::new(InferenceScratch::new(cfg, history.len()));
@@ -1564,6 +1604,74 @@ mod tests {
             GpuWeights::F32,
         );
         assert!(e.with_kv_format(KvFormat::Q8).is_err(), "24-value rows cannot be blocked");
+    }
+
+    #[test]
+    fn quantized_cpu_weights_track_the_f32_engine() {
+        for qkv_bias in [false, true] {
+            let cfg = ModelConfig { qkv_bias, ..ModelConfig::tiny_test() };
+            let model = FerrumForCausalLM::new(cfg.clone(), 99).unwrap();
+            let ids: Vec<u32> = (0..30).map(|i| ((i * 37 + 11) % cfg.vocab_size) as u32).collect();
+            let mut f32_engine = InferenceEngine::on_device_with(
+                model.clone(),
+                ByteLevelBpeTokenizer::new(),
+                Sampler::greedy(),
+                Device::Cpu,
+                GpuWeights::F32,
+            );
+            let want = run_steps(&mut f32_engine, &ids, 12);
+            let scale = want.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+            for (format, kv, tol) in [
+                (CpuWeights::Q8_0, KvFormat::F32, 0.02),
+                (CpuWeights::Q8_0, KvFormat::Q8, 0.02),
+                (CpuWeights::Q4_0, KvFormat::F32, 0.08),
+            ] {
+                let mut e =
+                    InferenceEngine::on_cpu_from(&model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), format)
+                        .unwrap()
+                        .with_kv_format(kv)
+                        .unwrap();
+                assert!(e.model().is_none());
+                assert_eq!(e.device(), Device::Cpu);
+                let got = run_steps(&mut e, &ids, 12);
+                let diff = max_diff(&got, &want) / scale;
+                assert!(diff < tol, "bias={qkv_bias} {format:?} {kv:?}: {diff}");
+                assert_eq!(run_steps(&mut e, &ids, 12), got, "a second sequence repeats the first");
+            }
+        }
+        let odd = ModelConfig { d_model: 48, n_q_heads: 3, n_kv_heads: 1, ..ModelConfig::tiny_test() };
+        let m = FerrumForCausalLM::new(odd, 1).unwrap();
+        assert!(InferenceEngine::on_cpu_from(&m, ByteLevelBpeTokenizer::new(), Sampler::greedy(), CpuWeights::Q4_0)
+            .is_err());
+    }
+
+    #[test]
+    fn quantized_cpu_decode_performs_zero_heap_allocations() {
+        let model = FerrumForCausalLM::new(ModelConfig::tiny_test(), 8).unwrap();
+        for kv in [KvFormat::F32, KvFormat::Q8] {
+            let mut engine = InferenceEngine::on_cpu_from(
+                &model,
+                ByteLevelBpeTokenizer::new(),
+                Sampler::new(0.9, 20, 0.9, 1),
+                CpuWeights::Q4_0,
+            )
+            .unwrap()
+            .with_kv_format(kv)
+            .unwrap();
+            engine.prefill_into(&[1, 2, 3, 4, 5]);
+            // One step first: the matmuls' quantized-activation buffer reaches its size.
+            let next = engine.sample_current();
+            engine.decode_step_into(next, 5);
+            ALLOCS.with(|n| n.set(0));
+            ARMED.with(|a| a.set(true));
+            for _ in 0..50 {
+                let next = engine.sample_current();
+                let pos = engine.pos();
+                engine.decode_step_into(next, pos);
+            }
+            ARMED.with(|a| a.set(false));
+            assert_eq!(ALLOCS.with(Cell::get), 0, "{kv:?}: quantized decode allocated on the heap");
+        }
     }
 
     /// A context past the old 2048-token limit of the GPU attention kernel, GPU against CPU.
