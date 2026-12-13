@@ -36,17 +36,55 @@ was asked for. Fields the server does not know are ignored.
 Without `max_tokens`, output may fill the context. A prompt that leaves no room for output is
 refused with the code `context_length_exceeded`, where `chat` would cut its start off.
 
-## 2. One engine, one thread
+## 2. Several requests at once
 
 ```text
-connection thread ──Job {request, events}──▶ queue ──▶ engine thread (Server::run)
+connection threads ──Job {request, events}──▶ queue ──▶ engine thread (Server::run)
         ▲                                                   │
         └──────── Started, Text…, Finished | Failed ────────┘
 ```
 
-The engine holds one sequence, so requests run one at a time, in order. Each connection has a
-thread that parses the request, queues it, and writes the response. Up to `--max-queue`
-requests wait. Any more get a 503 at once, which OpenAI's clients retry.
+Each connection has a thread that parses the request, queues it, and writes the response. One
+thread owns the engine, which holds `--parallel` sequences ([docs/13](13-batched-decoding.md)).
+This is continuous batching: the thread repeats one step, and requests join and leave between
+steps.
+
+```text
+step:  start waiting requests on free sequences
+       sample a token for every request whose logits are ready, and send its text
+       run the new tokens of all of them in one GPU pass
+       process up to 64 tokens of the prompts of the others (512 if nothing is generating)
+```
+
+A request's state is its tokens. Those that the engine has not cached yet are what is left to
+run: many are a prompt, one is a token to decode, none means that there are logits to sample.
+
+* **Prompts in small parts.** A prompt of 2,000 tokens takes seconds, in which nothing else
+  would move. In parts of 64, the size of the kernels' tiles, the others continue, slower. The
+  oldest prompt goes first.
+* **How many.** `--parallel` defaults to 4 on the GPU, as more mostly divide the same
+  throughput. Each reserves a KV-cache for the whole context. If the default does not fit the
+  GPU, the server tries 2, then 1. On the CPU the default is 1, because several gain no speed
+  there.
+* **Queue.** Up to `--max-queue` more requests wait. Any beyond get a 503 at once, which
+  OpenAI's clients retry.
+
+Measured on an RTX 2050 with an f16 KV-cache and a context of 4,096, four chats of 150 tokens
+sent together:
+
+| Model | `--parallel 1` | `--parallel 4` | Last chat's first token |
+| --- | --- | --- | --- |
+| Qwen2.5 0.5B, f16 | 81 tok/s | 222 tok/s | 5.6 s → 0.13 s |
+| Llama 3.2 1B, q8 | 60 tok/s | 178 tok/s | 7.5 s → 0.38 s |
+
+While a prompt of about 2,000 tokens was processed, a running chat went on at about 9 (Qwen) and
+6 tok/s (Llama), and never paused for more than 0.12 and 0.18 s.
+
+A greedy request can give another text than it did before. Whether its prompt was cached, and
+which requests ran beside it, decide which kernels compute it, and their rounding differs. One
+of our chats changed at its 93rd token, where the two best logits were 20.1237 and 20.1229.
+
+Other details:
 
 * **Streaming.** tiny_http collects 8 KB before it sends a chunk, which would hold back
   hundreds of tokens. The server writes the event stream to the connection itself and
@@ -61,7 +99,7 @@ requests wait. Any more get a 503 at once, which OpenAI's clients retry.
 
 ## 3. Reusing the conversation
 
-A chat client sends the whole conversation with every turn. `prefill_reusing` compares the
+A chat client sends the whole conversation with every turn. The server compares the
 new prompt with the tokens already in the KV-cache, keeps the rows of their common prefix and
 runs the rest. `usage.prompt_tokens_details.cached_tokens` reports how many were kept.
 
@@ -72,20 +110,23 @@ Measured with Qwen2.5-0.5B (f16 weights, f16 KV-cache) on an RTX 2050:
 | First turn | 2,583 tokens | 3 | 2.9 s |
 | Second turn | 2,624 tokens | 2,608 | 0.9 s |
 
-There is one cache, so clients that alternate between conversations lose most of this.
-Keeping several conversations is what `ferrum-kv`'s page pool
-([docs/09](09-quantization-and-long-context.md) §4) is meant for.
+Each sequence keeps its tokens after a request, so up to `--parallel` conversations stay cached.
+A new request takes the free sequence that shares the most with its prompt, if that is at least
+half of what the sequence holds. Otherwise it takes the one that has been idle the longest.
+Without that limit, the few tokens every chat begins with would be enough for a new
+conversation to replace a long one.
 
 ## 4. Failures
 
 * **System suspend.** NVIDIA's Linux driver loses GPU memory when the system is suspended, and
   the model then returns garbage without an error ([docs/07](07-gpu-backend.md) §6). Before
-  each prompt and each sampled token, the server compares the time since boot, which includes
+  each step, the server compares the time since boot, which includes
   suspends, with the monotonic clock, which does not. After a suspend it loads the model again,
-  runs the tokens so far and continues. A test fakes the suspend and checks that the output
+  runs the tokens so far of every request and continues. A test fakes the suspend and checks that the output
   does not change. It works on Linux only.
 * **Panics.** The engine panics when the GPU fails and there is no host copy of the weights.
-  The server catches it, answers with a 500 and builds a new engine for the next request.
+  The server catches it, answers the requests that were running with a 500 and builds a new
+  engine for those that wait.
 
 ## 5. Security
 

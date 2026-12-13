@@ -545,9 +545,9 @@ rounded to steps of about 1. Perplexity rose from 20.44 to 20.95, while f16 lost
 
 **118. How would you serve many requests at once?**
 With continuous batching: at every step, run one token for each active sequence in one batch,
-and let sequences join and leave between steps. It needs a KV-cache shared by sequences, such as
-a paged one, and a scheduler that mixes prefill chunks with decoding. This engine does not do it
-yet and runs one request at a time.
+and let sequences join and leave between steps. Each needs its own part of the KV-cache, and
+prompts must run in small chunks so that they do not stall the others. Here, four chats together
+went from 60 to 178 tok/s on Llama 1B, because one pass reads the weights once for all of them.
 
 **119. Prefill took 8 s for 2,048 tokens and 26 s for 4,096. What does that tell you?**
 The time grew 3.2 times for twice the tokens. Linear work would give 2, quadratic 4, so
@@ -710,7 +710,7 @@ GPU engine, and the generation continues. Without a copy of the weights on the h
 be loaded again.
 
 **150. What would you build next in this engine, and why?**
-Good answers name a measured bottleneck. Examples: continuous batching on the paged cache,
-because the server runs one request at a time. Faster decoding with a long context, because each
+Good answers name a measured bottleneck. Examples: a paged KV-cache on the GPU,
+because every sequence now reserves the whole context. Faster decoding with a long context, because each
 token reads its whole history alone, and Llama drops from 53 to 24 tok/s at 4,096 tokens. Training entirely on the GPU, because PCIe
 transfers dominate a training step.
