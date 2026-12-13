@@ -30,7 +30,9 @@ So a round yields 1 to `k + 1` tokens, all decided by the target model.
 **Greedy.** A proposal is accepted if it is the target's most likely token, so the text is the
 same as without a draft. Rounding is the one exception: a pass over several tokens uses other
 kernels than a pass over one, so two logits that are equal up to rounding could be ordered
-differently. In the measurements below, every text was identical.
+differently. In the measurements below, 13 of 14 texts were identical. The other one changes at
+token 175, where the two best logits were 26.1781 and 26.1777. The kernels' rounding moves logits by
+up to 0.02 there.
 
 **Sampled.** Let `p` be the target's distribution and `q` the draft's, both after temperature,
 top-k and top-p. A proposal `x` drawn from `q` is accepted with probability
@@ -95,33 +97,59 @@ A whole pass after an empty cache, before and now:
 
 ## 4. Measurements
 
-Draft: SmolLM2-135M. Greedy, 200 tokens on the GPU and 120 on the CPU, `k = 3`. "Accepted" is
-the share of proposals kept. (Measured before the faster attention kernels of
-[docs/09](09-quantization-and-long-context.md) §1.)
+Draft: SmolLM2-135M. Greedy. "Accepted" is the share of proposals kept at `k = 3`.
+
+### GPU
+
+RTX 2050, f16 KV-cache, 200 tokens. The long prompts have 3,100 to 3,600 tokens. Speeds in tok/s,
+without the time for the prompt:
+
+| Target | Prompt | Plain | `k = 1` | `k = 2` | `k = 3` | `k = 7` | Accepted |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1.7B, q8 | story | 49 | 55 | **61** | **61** | 33 | 42% |
+| 1.7B, q8 | code | 48 | 64 | 81 | **90** | 76 | 83% |
+| 1.7B, q8 | long, story | 35 | **39** | 38 | 34 | 23 | 55% |
+| 1.7B, q8 | long, code | 37 | 46 | 48 | **49** | 42 | 86% |
+| 360M, f16 | story | **110** | 91 | 90 | 86 | 56 | 49% |
+| 360M, f16 | code | 110 | 98 | 114 | **122** | 109 | 84% |
+| 360M, f16 | long, story | **67** | 54 | 54 | 48 | 29 | 59% |
+| 360M, f16 | long, code | **70** | 63 | 69 | **70** | 55 | 93% |
+
+Three things decide the result:
+
+* **How much cheaper the draft is.** Three proposals cost a large part of one step of the 360M
+  model, before anything is checked.
+* **How predictable the text is.** Code repeats itself and stories do not. Longer rounds do not
+  help with low acceptance.
+* **How long the context is.** A pass reads the weights once for all its tokens, but each token
+  reads the whole history for itself. The longer the history, the less a round saves.
+
+**The prompt costs more.** The draft model has to process it too. For the long prompts that takes
+1.2 to 1.5 s, next to 10 to 12 s for the 1.7B model. It pays off after about 180 tokens of code, and
+after about 500 of the story with `k = 1`.
+
+### CPU
+
+A 12-thread laptop CPU, 120 tokens, `k = 3`, short prompts:
 
 | Target | Prompt | Plain | Speculative | Change | Accepted |
 | --- | --- | --- | --- | --- | --- |
-| 1.7B, GPU q8 | story | 47.4 tok/s | 54.3 tok/s | +15% | 42% |
-| 1.7B, GPU q8 | code | 47.4 tok/s | 83.3 tok/s | +76% | 83% |
-| 360M, GPU f16 | story | 96.8 tok/s | 75.3 tok/s | −22% | 49% |
-| 360M, GPU f16 | code | 96.2 tok/s | 106.1 tok/s | +10% | 84% |
-| 1.7B, CPU q8_0 | story | 12.6 tok/s | 10.5 tok/s | −17% | 34% |
-| 1.7B, CPU q8_0 | code | 12.5 tok/s | 18.0 tok/s | +44% | 84% |
-| 1.7B, CPU q4_0 | story | 18.7 tok/s | 11.9 tok/s | −36% | 42% |
-| 1.7B, CPU q4_0 | code | 18.8 tok/s | 13.4 tok/s | −29% | 63% |
-| 360M, CPU f32 | story | 15.5 tok/s | 9.7 tok/s | −37% | 47% |
-| 360M, CPU f32 | code | 15.4 tok/s | 13.8 tok/s | −10% | 79% |
+| 1.7B, q8_0 | story | 12.6 tok/s | 10.5 tok/s | −17% | 34% |
+| 1.7B, q8_0 | code | 12.5 tok/s | 18.0 tok/s | +44% | 84% |
+| 1.7B, q4_0 | story | 18.7 tok/s | 11.9 tok/s | −36% | 42% |
+| 1.7B, q4_0 | code | 18.8 tok/s | 13.4 tok/s | −29% | 63% |
+| 360M, f32 | story | 15.5 tok/s | 9.7 tok/s | −37% | 47% |
+| 360M, f32 | code | 15.4 tok/s | 13.8 tok/s | −10% | 79% |
 
-Two things decide the result:
+### When to use it
 
-* **How much cheaper the draft is.** On the GPU the 135M model runs at 191 tok/s, four times
-  the 1.7B's speed but only twice the 360M's. Three proposals then cost more than one step of
-  the 360M model before anything is checked.
-* **How predictable the text is.** Code repeats itself and stories do not. Longer rounds do
-  not help with low acceptance: with `k = 7`, the 1.7B model writes the story at 30.5 tok/s.
-
-Use it for a large target on the GPU. It does not pay with `q4_0` weights on the CPU, or with
-a target only a few times larger than the draft.
+| Case | Recommendation |
+| --- | --- |
+| 1.7B on the GPU, short prompt | Yes, with the default `k = 3`: +25% on prose, +86% on code |
+| 1.7B on the GPU, long prompt, code | Yes, if the answer has more than about 200 tokens |
+| 1.7B on the GPU, long prompt, prose | Hardly: `k = 1` gains 12%, and only pays off in long answers |
+| 360M on the GPU | No. At best 10% faster, on code |
+| CPU | Only for code with a large target in `q8_0` |
 
 **Limits.** `k` is fixed rather than adapted to the acceptance rate. `ferrum-cli serve` does
 not use a draft model yet. Both models take GPU memory, and both use the same formats.

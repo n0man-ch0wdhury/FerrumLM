@@ -615,7 +615,7 @@ products. ([docs/11](11-speculative-decoding.md))
 **129. What fixed it?**
 A kernel that reads each weight once and applies it to 4 rows. A product of 4 rows then costs
 the same as one of 1 row, because reading the weights is the expensive part. The 1.7B model went
-from 47 tok/s without speculation to 54 on prose and 83 on code.
+from 47 tok/s without speculation to 54 on prose and 83 on code at the time.
 
 **130. Why was matrix multiplication with 4 rows slow on the CPU too?**
 A general matrix product first copies the weight matrix into a packed layout. That pays off with
@@ -662,8 +662,10 @@ and its total is exactly the probability of a rejection. Drawing the replacement
 remainder makes the sum equal `p`.
 
 **139. What decides whether it pays?**
-How much cheaper the draft is, and how often it is right. A 135M draft made a 1.7B target 76%
-faster on code. With a 360M target, only twice as slow as the draft, it lost 22% on prose.
+How much cheaper the draft is, and how often it is right. A 135M draft made a 1.7B target 86%
+faster on code. With a 360M target, only about twice as slow as the draft, it lost 22% on prose.
+The context matters too: every checked token reads the whole history for itself, so with a prompt
+of 3,000 tokens the gain on code fell to 33%.
 
 **140. Why not simply propose more tokens?**
 A proposal only counts if all before it were accepted, so each further one is less likely to
