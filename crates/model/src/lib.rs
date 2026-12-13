@@ -1158,7 +1158,8 @@ impl FerrumForCausalLM {
         let (d, vocab) = (self.config.d_model, self.config.vocab_size);
         assert!(n > 0, "forward_cached needs at least one token");
         assert!(start_pos + n <= cache.capacity(), "KV-cache overflow: {} > {}", start_pos + n, cache.capacity());
-        assert!(logits_out.len() >= vocab, "logits buffer too small");
+        let rows = logits_out.len() / vocab;
+        assert!(logits_out.len() == rows * vocab && (1..=n).contains(&rows), "logits must be 1 to {n} rows of {vocab}");
         scratch.ensure_capacity(n);
         {
             let emb = self.embed_tokens.data();
@@ -1171,9 +1172,8 @@ impl FerrumForCausalLM {
         for (l, layer) in self.layers.iter().enumerate() {
             layer.forward_cached(n, start_pos, l, &self.rope, cache, scratch);
         }
-        let last = (n - 1) * d;
-        self.norm.forward_rows(&scratch.x[last..last + d], &mut scratch.xn[..d]);
-        kernels::gemm(1, d, vocab, &scratch.xn[..d], false, &self.lm_head.data(), false, logits_out, false);
+        self.norm.forward_rows(&scratch.x[(n - rows) * d..n * d], &mut scratch.xn[..rows * d]);
+        kernels::gemm(rows, d, vocab, &scratch.xn[..rows * d], false, &self.lm_head.data(), false, logits_out, false);
     }
 }
 

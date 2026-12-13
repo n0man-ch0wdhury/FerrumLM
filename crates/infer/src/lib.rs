@@ -11,6 +11,7 @@
 
 pub mod chat;
 mod cpu_quant;
+pub mod speculative;
 
 use ferrum_model::{
     attend_contiguous, AttnShape, FerrumForCausalLM, InferenceScratch, KvCacheStorage, ModelConfig, WeightSource,
@@ -201,6 +202,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// A uniform random number in `[0, 1)` from the sampler's generator.
+    fn uniform(&mut self) -> f32 {
+        self.rng.random()
+    }
+
     /// Creates a sampler.
     pub fn new(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Self {
         Self { temperature, top_k, top_p, rng: StdRng::seed_from_u64(seed), indices: Vec::new(), probs: Vec::new() }
@@ -226,6 +232,35 @@ impl Sampler {
         if self.temperature <= 1e-6 {
             return argmax(logits);
         }
+        let (kept, kept_mass) = self.candidates(logits);
+        let (cand, probs) = (&self.indices[..kept], &self.probs[..kept]);
+        let u = self.rng.random::<f32>() * kept_mass;
+        let mut acc = 0.0;
+        for j in 0..kept {
+            acc += probs[j];
+            if u < acc {
+                return cand[j];
+            }
+        }
+        cand[kept - 1]
+    }
+
+    /// The distribution that [`Self::sample`] draws from, as `(token, probability)` pairs of
+    /// its candidates: everything on the most likely token if greedy.
+    pub fn distribution(&mut self, logits: &[f32], out: &mut Vec<(u32, f32)>) {
+        out.clear();
+        if self.temperature <= 1e-6 {
+            out.push((argmax(logits), 1.0));
+            return;
+        }
+        let (kept, mass) = self.candidates(logits);
+        out.extend(self.indices[..kept].iter().zip(&self.probs[..kept]).map(|(&i, &p)| (i, p / mass)));
+    }
+
+    /// Applies temperature, top-k and top-p. The first `.0` entries of `indices` and `probs`
+    /// are then the candidates and their weights, which sum to `.1`.
+    fn candidates(&mut self, logits: &[f32]) -> (usize, f32) {
+        let n = logits.len();
         self.reserve(n);
         let idx = &mut self.indices[..n];
         for (i, slot) in idx.iter_mut().enumerate() {
@@ -270,16 +305,7 @@ impl Sampler {
                 }
             }
         }
-
-        let u = self.rng.random::<f32>() * kept_mass;
-        let mut acc = 0.0;
-        for j in 0..kept {
-            acc += probs[j];
-            if u < acc {
-                return cand[j];
-            }
-        }
-        cand[kept - 1]
+        (kept, kept_mass)
     }
 }
 
@@ -407,8 +433,12 @@ impl ProjChunks {
 /// workgroup limit (65,535, or an FFN activation of 16.7M values) at any prompt length.
 const GPU_PREFILL_CHUNK: usize = 512;
 
+/// Passes of up to this many tokens keep their [`GpuPlan`] for the next pass of the same
+/// shape: single-token decoding, and the short verification passes of speculative decoding.
+const GPU_REPLAYED_TOKENS: usize = 17;
+
 /// Runs the model's forward pass entirely on the GPU: weights, activations and the KV-cache
-/// stay in device memory; only token ids go up and the last position's logits come back.
+/// stay in device memory; only token ids go up and the last positions' logits come back.
 struct GpuRunner {
     ctx: &'static GpuContext,
     cfg: ModelConfig,
@@ -434,9 +464,11 @@ struct GpuRunner {
     k_cache: GpuBuffer,
     v_cache: GpuBuffer,
     kv_format: KvFormat,
+    /// `[rows, V]`, grown to the most rows asked for so far.
     logits: GpuBuffer,
     act: GpuActivations,
-    decode_plan: Option<GpuPlan>,
+    /// Plans by their token count and rows of logits.
+    plans: Vec<((usize, usize), GpuPlan)>,
     /// Test hook: makes the next [`GpuRunner::forward`] fail as a device error would.
     #[cfg(test)]
     fail_next_forward: bool,
@@ -558,7 +590,7 @@ impl GpuRunner {
             kv_format: kv,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
-            decode_plan: None,
+            plans: Vec::new(),
             #[cfg(test)]
             fail_next_forward: false,
             ctx,
@@ -580,7 +612,7 @@ impl GpuRunner {
             return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kvd} values", format.name())));
         }
         let len = self.cfg.n_layers * self.cfg.max_seq_len * format.row_words(kvd);
-        self.decode_plan = None; // its bind groups would keep the old buffers alive
+        self.plans.clear(); // their bind groups would keep the old buffers alive
         self.k_cache = self.ctx.zeros(0, "k_cache")?;
         self.v_cache = self.ctx.zeros(0, "v_cache")?;
         self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
@@ -596,7 +628,15 @@ impl GpuRunner {
     /// Records one forward pass over `n` tokens at `start_pos` into `sink`. With an f32
     /// cache, K and V are projected straight into their cache rows; otherwise into `k_new`
     /// and `v_new`, which `kv_store` then converts into the cache.
-    fn record<S: KernelSink + ?Sized>(&self, sink: &mut S, n: usize, start_pos: usize) -> Result<(), GpuError> {
+    /// Records the pass of `n` tokens at `start_pos..`, ending with the logits of the last
+    /// `rows` of them.
+    fn record<S: KernelSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        n: usize,
+        rows: usize,
+        start_pos: usize,
+    ) -> Result<(), GpuError> {
         let c = &self.cfg;
         let (d, qd, kvd, f, t_max) = (c.d_model, c.q_dim(), c.kv_dim(), c.ffn_dim, c.max_seq_len);
         let kv = self.kv_format;
@@ -686,9 +726,9 @@ impl GpuRunner {
             }
             residual(sink, f, d, &a.gate, (pb, o.w_down))?;
         }
-        sink.rms_norm((&a.x, (n - 1) * d), (w, self.norm), (&a.xn, 0), 1, d, eps)?;
+        sink.rms_norm((&a.x, (n - rows) * d), (w, self.norm), (&a.xn, 0), rows, d, eps)?;
         sink.matmul_weights(
-            &mm(1, d, c.vocab_size),
+            &mm(rows, d, c.vocab_size),
             (&a.xn, 0),
             (&self.proj[self.lm_head.0], self.lm_head.1),
             (&self.logits, 0),
@@ -696,40 +736,50 @@ impl GpuRunner {
         )
     }
 
-    /// Runs `tokens` at positions `start_pos..` and writes the last position's logits.
-    /// Single-token decode replays a cached [`GpuPlan`]; a prompt is recorded into a one-off plan.
+    /// Runs `tokens` at positions `start_pos..` and writes the logits of the last
+    /// `logits_out.len() / V` of them. Short passes replay a cached [`GpuPlan`]; a prompt is
+    /// recorded into one-off plans.
     fn forward(&mut self, tokens: &[u32], start_pos: usize, logits_out: &mut [f32]) -> Result<(), GpuError> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_forward) {
             return Err(GpuError::Device("injected test failure".into()));
         }
         let n = tokens.len();
+        let rows = logits_out.len() / self.cfg.vocab_size;
+        // The logits come from the last chunk alone.
+        assert!(rows == 1 || n <= GPU_PREFILL_CHUNK, "{rows} rows of logits from a pass of {n} tokens");
         let pass = n.min(GPU_PREFILL_CHUNK);
         if pass > self.act.cap {
             self.act = GpuActivations::new(self.ctx, &self.cfg, pass)?;
-            self.decode_plan = None; // its bind groups reference the old buffers
+            self.plans.clear(); // their bind groups reference the old buffers
         }
-        if n == 1 {
+        if logits_out.len() > self.logits.len() {
+            self.logits = self.ctx.zeros(logits_out.len(), "logits")?;
+            self.plans.clear();
+        }
+        if n <= GPU_REPLAYED_TOKENS {
             self.ctx.write_u32(&self.act.ids, 0, tokens);
-            let plan = match self.decode_plan.take() {
-                Some(mut plan) => {
-                    plan.update(self.ctx, |u| self.record(u, 1, start_pos))?;
+            let shape = (n, rows);
+            let plan = match self.plans.iter().position(|(s, _)| *s == shape) {
+                Some(i) => {
+                    let mut plan = self.plans.swap_remove(i).1;
+                    plan.update(self.ctx, |u| self.record(u, n, rows, start_pos))?;
                     plan
                 }
-                None => GpuPlan::build(self.ctx, |b| self.record(b, 1, start_pos))?,
+                None => GpuPlan::build(self.ctx, |b| self.record(b, n, rows, start_pos))?,
             };
             plan.run(self.ctx);
-            self.decode_plan = Some(plan);
+            self.plans.push((shape, plan));
         } else {
             // One-off plans: a single compute pass and one parameter buffer per chunk. Each
             // chunk attends to the cache rows the earlier ones wrote.
             for (i, chunk) in tokens.chunks(GPU_PREFILL_CHUNK).enumerate() {
                 self.ctx.write_u32(&self.act.ids, 0, chunk);
                 let pos = start_pos + i * GPU_PREFILL_CHUNK;
-                GpuPlan::build(self.ctx, |b| self.record(b, chunk.len(), pos))?.run(self.ctx);
+                GpuPlan::build(self.ctx, |b| self.record(b, chunk.len(), rows, pos))?.run(self.ctx);
             }
         }
-        self.ctx.read(&self.logits, 0, &mut logits_out[..self.cfg.vocab_size])
+        self.ctx.read(&self.logits, 0, logits_out)
     }
 }
 
@@ -1003,6 +1053,14 @@ impl InferenceEngine {
     /// to the CPU for good and rebuilds the KV-cache there from the token history, so the
     /// call still returns the right logits.
     fn run(&mut self, tokens: &[u32], start_pos: usize) {
+        let mut logits = std::mem::take(&mut self.logits);
+        self.run_into(tokens, start_pos, &mut logits);
+        self.logits = logits;
+    }
+
+    /// Runs `tokens` at positions `start_pos..`, dropping any cached ones from there on, and
+    /// writes the logits of the last `logits.len() / V` positions.
+    fn run_into(&mut self, tokens: &[u32], start_pos: usize, logits: &mut [f32]) {
         let vocab = self.config.vocab_size;
         if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= vocab) {
             // The GPU embed kernel does not range-check ids, so reject them on the host.
@@ -1012,7 +1070,7 @@ impl InferenceEngine {
         self.history.truncate(start_pos);
         self.history.extend_from_slice(tokens);
 
-        let Self { model, logits, backend, history, .. } = self;
+        let Self { model, backend, history, .. } = self;
         let gpu_error = match backend {
             Backend::Cpu { cache, scratch } => {
                 let model = model.as_ref().expect("a CPU engine has a host model");
@@ -1084,6 +1142,24 @@ impl InferenceEngine {
         let reused = shared.min(prompt_tokens.len() - 1);
         self.run(&prompt_tokens[reused..], reused);
         reused
+    }
+
+    /// Runs `tokens` (at most 512) after the cached ones and writes the logits of every one
+    /// of them to `logits`, `[tokens.len(), V]`.
+    pub fn extend_into(&mut self, tokens: &[u32], logits: &mut [f32]) {
+        let vocab = self.config.vocab_size;
+        assert!(!tokens.is_empty() && logits.len() == tokens.len() * vocab, "one row of logits per token");
+        assert!(self.pos + tokens.len() <= self.max_seq_len(), "context window ({}) is full", self.max_seq_len());
+        self.run_into(tokens, self.pos, logits);
+        self.logits.copy_from_slice(&logits[logits.len() - vocab..]);
+    }
+
+    /// Forgets every position from `len` on. [`Self::logits`] keeps its contents, which then
+    /// belong to a position that may be gone.
+    pub fn rewind(&mut self, len: usize) {
+        assert!(len <= self.pos, "cannot rewind from {} to {len}", self.pos);
+        self.history.truncate(len);
+        self.pos = len;
     }
 
     /// The logits of the last position that ran.

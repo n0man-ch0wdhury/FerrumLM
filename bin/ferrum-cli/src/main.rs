@@ -18,6 +18,7 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ferrum_infer::chat::{ChatTemplate, Message, Role};
+use ferrum_infer::speculative::SpeculativeDecoder;
 use ferrum_infer::{CpuWeights, GpuWeights, InferenceEngine, KvFormat, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig, WeightSource};
 use ferrum_serve::{SamplingDefaults, ServeConfig, Server};
@@ -174,6 +175,14 @@ struct ChatArgs {
     /// System message for the chat template.
     #[arg(long)]
     system: Option<String>,
+    /// Smaller model with the same vocabulary, for speculative decoding: it proposes tokens
+    /// that --model checks several at a time. The output stays --model's.
+    #[arg(long)]
+    draft_model: Option<PathBuf>,
+    /// Tokens the draft model proposes per round (1 to 16). 3 and 7 suit the GPU, which checks
+    /// tokens in groups of 4, one more than were proposed.
+    #[arg(long, default_value_t = 3, requires = "draft_model")]
+    draft_tokens: usize,
     /// Maximum number of new tokens.
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
@@ -268,7 +277,7 @@ fn tokenize(input: PathBuf, tokenizer: PathBuf, out: PathBuf, separator: String)
 
 /// Loads `--data`: a token file from `tokenize` (memory-mapped) or UTF-8 text.
 /// Which model a command runs: a FerrumLM checkpoint or a Hugging Face model directory.
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct ModelArgs {
     /// Model directory: a FerrumLM checkpoint (needs --tokenizer), or a Hugging Face
     /// Llama-family model (config.json, tokenizer.json and *.safetensors, e.g. SmolLM2).
@@ -578,8 +587,16 @@ fn eval(a: EvalArgs) -> Result<()> {
     Ok(())
 }
 
+/// How `chat` generates.
+#[allow(clippy::large_enum_variant)] // there is one, on the stack
+enum Decoder {
+    Plain(InferenceEngine),
+    Speculative(SpeculativeDecoder),
+}
+
 fn chat(a: ChatArgs) -> Result<()> {
-    let mut engine = a.model.engine(|| Sampler::new(a.temp, a.top_k, a.top_p, a.seed), &a.precision)?;
+    let sampler = || Sampler::new(a.temp, a.top_k, a.top_p, a.seed);
+    let engine = a.model.engine(sampler, &a.precision)?;
     let tok = engine.tokenizer();
     let template = ChatTemplate::select(&a.chat_template, tok).map_err(anyhow::Error::msg)?;
     ensure!(a.system.is_none() || template.is_some(), "--system needs a chat template");
@@ -594,6 +611,15 @@ fn chat(a: ChatArgs) -> Result<()> {
     let is_chat = template.is_some();
     // Where the engine actually runs, with the weight format (or the CPU after a fallback).
     eprintln!("inference: {}", engine.device_description());
+    let mut decoder = match &a.draft_model {
+        None => Decoder::Plain(engine),
+        Some(dir) => {
+            let draft = ModelArgs { model: dir.clone(), ..a.model.clone() }.engine(sampler, &a.precision);
+            let draft = draft.with_context(|| format!("loading the draft model {}", dir.display()))?;
+            eprintln!("draft model: {}", draft.device_description());
+            Decoder::Speculative(SpeculativeDecoder::new(engine, draft, sampler(), a.draft_tokens)?)
+        }
+    };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     // A raw completion is shown after its prompt; a chat answer on its own.
@@ -602,13 +628,17 @@ fn chat(a: ChatArgs) -> Result<()> {
         out.flush()?;
     }
     let mut io_error = None;
-    let stats = engine.generate_stream(&prompt, a.max_tokens, |text| {
+    let mut write_text = |text: &str| {
         if io_error.is_none() {
             if let Err(e) = out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
                 io_error = Some(e);
             }
         }
-    });
+    };
+    let stats = match &mut decoder {
+        Decoder::Plain(e) => e.generate_stream(&prompt, a.max_tokens, &mut write_text),
+        Decoder::Speculative(s) => s.generate_stream(&prompt, a.max_tokens, &mut write_text),
+    };
     if let Some(e) = io_error {
         return Err(e).context("writing generated text");
     }
@@ -621,6 +651,16 @@ fn chat(a: ChatArgs) -> Result<()> {
         stats.decode_tokens_per_sec(),
         if stats.stopped_on_eos { " | stopped on end-of-sequence" } else { "" }
     );
+    if let Decoder::Speculative(s) = &decoder {
+        let s = s.stats();
+        eprintln!(
+            "[speculation: {} of {} drafted tokens accepted ({:.0}%) in {} rounds]",
+            s.accepted,
+            s.drafted,
+            100.0 * s.acceptance(),
+            s.rounds
+        );
+    }
     Ok(())
 }
 
