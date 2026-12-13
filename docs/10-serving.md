@@ -90,7 +90,8 @@ While a prompt of about 2,000 tokens was processed, a running chat went on at ab
 6 tok/s (Llama), and never paused for more than 0.12 and 0.18 s.
 
 SmolLM2 1.7B (q8) has room for only two contexts of 4,096 tokens on this GPU. They are enough to
-run four such chats at once, at 141 tok/s in total. Llama with `--kv-tokens 4096`, a quarter of the
+run four such chats at once, at 141 tok/s in total. While each request reserved a whole context, only
+two ran at once, at 83 tok/s. Llama with `--kv-tokens 4096`, a quarter of the
 default pool, is as fast as with all of it (185 tok/s) and uses 0.5 GB less GPU memory.
 
 A greedy request can give another text than it did before. Whether its prompt was cached, and
