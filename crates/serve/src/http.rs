@@ -40,7 +40,7 @@ struct Slot {
 impl Slot {
     fn new(shared: &Arc<Shared>) -> Self {
         let before = shared.active.fetch_add(1, Relaxed);
-        Self { shared: shared.clone(), granted: before <= shared.config.max_queue }
+        Self { shared: shared.clone(), granted: before < shared.limit.load(Relaxed) }
     }
 }
 

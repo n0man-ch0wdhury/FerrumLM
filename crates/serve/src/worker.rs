@@ -1,15 +1,17 @@
-//! The generation side of the server: owns the engine and runs one request at a time.
+//! The generation side of the server: owns the engine and runs several requests at once.
 
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use ferrum_infer::chat::ChatTemplate;
 use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream};
 use ferrum_tensor::device::Device;
 
-use crate::api::{ApiError, FinishReason, GenRequest, Input, Usage};
+use crate::api::{ApiError, FinishReason, Input, Usage};
 use crate::suspend::SuspendClock;
-use crate::SamplingDefaults;
+use crate::{Job, SamplingDefaults};
 
 /// What a generation reports, in order: `Started`, any number of `Text`, then `Finished`.
 /// `Failed` can take the place of any of them and is the last.
@@ -25,10 +27,40 @@ pub enum Event {
     Failed(ApiError),
 }
 
-/// The receiver of the events is gone: the client disconnected.
-struct Disconnected;
+/// Requests run at once on a GPU, if it has the memory and `--parallel` does not say
+/// otherwise. The weight kernels read each weight once per 4 rows, so more requests mostly
+/// divide the same throughput (`docs/13`).
+const DEFAULT_PARALLEL: usize = 4;
 
-/// An engine, and how to build it again.
+/// Most prompt tokens processed between two decode steps while other requests are
+/// generating: one tile of the matrix and attention kernels. More would hold those up longer.
+const PROMPT_TOKENS_PER_STEP: usize = 64;
+
+/// The same while nothing is generating, when nobody waits for the next step.
+const PROMPT_TOKENS_PER_IDLE_STEP: usize = 512;
+
+/// A request that holds one of the engine's sequences.
+///
+/// The engine has cached some prefix of `tokens`. What is left of them decides what happens
+/// next: several are a prompt to process, one is a token to decode, and with none left the
+/// logits of the last are there to sample from. An engine that had to be rebuilt has cached
+/// nothing, so a generation goes on by processing all its tokens again.
+struct Task {
+    events: Sender<Event>,
+    /// The prompt and the output so far.
+    tokens: Vec<u32>,
+    usage: Usage,
+    /// Most tokens to generate.
+    budget: usize,
+    sampler: Sampler,
+    utf8: Utf8Stream,
+    stops: StopMatcher,
+    /// Whether `Started` was sent.
+    started: bool,
+    since: Instant,
+}
+
+/// An engine, how to build it again, and the requests it works on.
 ///
 /// The engine is rebuilt when its GPU memory may have been lost (the system was suspended)
 /// and after a panic, which can leave it in any state.
@@ -37,7 +69,13 @@ pub struct Worker<'a> {
     engine: Option<(InferenceEngine, SuspendClock)>,
     template: Option<ChatTemplate>,
     defaults: SamplingDefaults,
-    /// Makes the next generation panic.
+    waiting: VecDeque<Job>,
+    /// The task on each of the engine's sequences.
+    tasks: Vec<Option<Task>>,
+    /// When each sequence was last given to a task, as a count of tasks (0: never).
+    last_used: Vec<usize>,
+    admitted: usize,
+    /// Makes the next step panic.
     #[cfg(test)]
     pub panic_next: bool,
     /// Pretends that the engine is lost at the check after this many.
@@ -46,25 +84,43 @@ pub struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    /// Builds the engine. `template` is a name for [`ChatTemplate::select`].
+    /// Builds the engine. `template` is a name for [`ChatTemplate::select`]. `parallel` is the
+    /// number of requests to run at once; `None` takes [`DEFAULT_PARALLEL`] on a GPU, or as
+    /// many as fit in its memory, and 1 on the CPU, where running several gains nothing.
     pub fn new(
-        build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a,
+        mut build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a,
         template: &str,
         defaults: SamplingDefaults,
+        parallel: Option<usize>,
     ) -> anyhow::Result<Self> {
-        let mut w = Self {
+        let clock = SuspendClock::new();
+        let mut engine = build()?;
+        let mut n = parallel.unwrap_or(if engine.device() == Device::Gpu { DEFAULT_PARALLEL } else { 1 });
+        let engine = loop {
+            match engine.with_sequences(n) {
+                Ok(e) => break e,
+                Err(e) if parallel.is_none() && n > 1 => {
+                    eprintln!("ferrum: no room for {n} requests at once ({e}); trying {}", n / 2);
+                    n /= 2;
+                    engine = build()?;
+                }
+                Err(e) => return Err(e.context(format!("making room for {n} requests at once"))),
+            }
+        };
+        Ok(Self {
             build: Box::new(build),
-            engine: None,
-            template: None,
+            template: ChatTemplate::select(template, engine.tokenizer()).map_err(anyhow::Error::msg)?,
+            engine: Some((engine, clock)),
             defaults,
+            waiting: VecDeque::new(),
+            tasks: (0..n).map(|_| None).collect(),
+            last_used: vec![0; n],
+            admitted: 0,
             #[cfg(test)]
             panic_next: false,
             #[cfg(test)]
             lose_after: None,
-        };
-        let tok = w.engine()?.tokenizer();
-        w.template = ChatTemplate::select(template, tok).map_err(anyhow::Error::msg)?;
-        Ok(w)
+        })
     }
 
     /// The chat template in use.
@@ -72,18 +128,23 @@ impl<'a> Worker<'a> {
         self.template
     }
 
+    /// Number of requests that can run at once.
+    pub fn parallel(&self) -> usize {
+        self.tasks.len()
+    }
+
     /// The engine, built first if there is none.
     pub fn engine(&mut self) -> anyhow::Result<&mut InferenceEngine> {
         if self.engine.is_none() {
             // Watch from before the upload, so that a suspend during it counts.
             let clock = SuspendClock::new();
-            self.engine = Some(((self.build)()?, clock));
+            self.engine = Some(((self.build)()?.with_sequences(self.tasks.len())?, clock));
         }
         Ok(&mut self.engine.as_mut().expect("just built").0)
     }
 
-    /// Drops an engine whose weights and KV-cache may be gone. Returns whether it did.
-    fn drop_if_lost(&mut self) -> bool {
+    /// Drops an engine whose weights and KV-cache may be gone.
+    fn drop_if_lost(&mut self) {
         let lost = self.engine.as_ref().is_some_and(|(e, clock)| e.device() == Device::Gpu && clock.suspended());
         #[cfg(test)]
         let lost = match &mut self.lose_after {
@@ -98,27 +159,140 @@ impl<'a> Worker<'a> {
             eprintln!("ferrum: the system was suspended, which can wipe GPU memory; loading the model again");
             self.engine = None;
         }
-        lost
     }
 
-    /// Runs `req`, reporting to `events`. Stops early if the client disconnects. Returns the
-    /// token counts if the generation completed.
-    pub fn run(&mut self, req: &GenRequest, events: &Sender<Event>) -> Option<Usage> {
-        // The engine panics on failures it cannot recover from. The engine is dropped then,
-        // so no broken state is used again.
-        match catch_unwind(AssertUnwindSafe(|| self.generate(req, events))) {
-            Ok(Ok(Ok(usage))) => Some(usage),
-            Ok(Ok(Err(Disconnected))) => None,
-            Ok(Err(e)) => {
-                let _ = events.send(Event::Failed(e));
-                None
+    /// Takes a request, to run once a sequence is free.
+    pub fn submit(&mut self, job: Job) {
+        self.waiting.push_back(job);
+    }
+
+    /// Whether there is nothing to do.
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && self.tasks.iter().all(Option::is_none)
+    }
+
+    /// Moves every request on: starts those that fit, generates one token for each that is
+    /// past its prompt, and processes some of the prompts of the others.
+    pub fn step(&mut self) {
+        // The engine panics on failures it cannot recover from. It is dropped then, so no
+        // broken state is used again. Requests that still wait are not affected.
+        let failure = match catch_unwind(AssertUnwindSafe(|| self.advance())) {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => load_error(e),
+            Err(_) => ApiError::new(500, "generation failed; see the server's log"),
+        };
+        self.engine = None;
+        for task in self.tasks.iter_mut().filter_map(Option::take) {
+            let _ = task.events.send(Event::Failed(failure.clone()));
+        }
+    }
+
+    fn advance(&mut self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        assert!(!std::mem::take(&mut self.panic_next), "injected test failure");
+        // Before anything uses the last step's logits, which may be garbage as well.
+        self.drop_if_lost();
+        self.admit();
+        if self.tasks.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        self.engine()?;
+        let engine = &mut self.engine.as_mut().expect("just built").0;
+
+        // The sequences with one token left take it in one pass.
+        let mut batch = Vec::new();
+        for (s, slot) in self.tasks.iter_mut().enumerate() {
+            let Some(task) = slot else { continue };
+            engine.select(s);
+            if engine.pos() == task.tokens.len() && !task.sample(engine) {
+                *slot = None;
+                continue;
             }
-            Err(_) => {
-                self.engine = None;
-                let _ = events.send(Event::Failed(ApiError::new(500, "generation failed; see the server's log")));
-                None
+            if engine.pos() + 1 == task.tokens.len() {
+                batch.push((s, task.tokens[engine.pos()]));
             }
         }
+        if !batch.is_empty() {
+            engine.decode_batch(&batch);
+        }
+
+        // Prompts, the oldest first, so that each is finished as soon as possible.
+        let mut room = if batch.is_empty() { PROMPT_TOKENS_PER_IDLE_STEP } else { PROMPT_TOKENS_PER_STEP };
+        let mut order: Vec<usize> = (0..self.tasks.len()).collect();
+        order.sort_by_key(|&s| self.last_used[s]);
+        for s in order {
+            let Some(task) = &self.tasks[s] else { continue };
+            engine.select(s);
+            let left = &task.tokens[engine.pos()..];
+            let n = left.len().min(room);
+            if n > 0 {
+                engine.extend(&left[..n]);
+                room -= n;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts waiting requests on free sequences, in order.
+    fn admit(&mut self) {
+        while !self.waiting.is_empty() && self.tasks.iter().any(Option::is_none) {
+            let job = self.waiting.pop_front().expect("not empty");
+            if let Err(e) = self.start(&job) {
+                let _ = job.events.send(Event::Failed(e));
+            }
+        }
+    }
+
+    /// Gives `job` a free sequence, keeping what it has cached of the job's prompt.
+    fn start(&mut self, job: &Job) -> Result<(), ApiError> {
+        let (req, d) = (&job.request, self.defaults);
+        let tokens = self.prompt(&req.input)?;
+        let sequence = self.choose_sequence(&tokens)?;
+        let engine = self.engine().map_err(load_error)?;
+        engine.select(sequence);
+        // The last token always runs: its logits are needed.
+        let cached = shared_prefix(engine.history(), &tokens).min(tokens.len() - 1);
+        engine.rewind(cached);
+        let room = engine.max_seq_len() - tokens.len();
+        self.admitted += 1;
+        self.last_used[sequence] = self.admitted;
+        self.tasks[sequence] = Some(Task {
+            events: job.events.clone(),
+            usage: Usage { prompt: tokens.len(), cached, completion: 0 },
+            tokens,
+            budget: req.max_tokens.map_or(room, |m| m.min(room)),
+            sampler: Sampler::new(
+                req.temperature.unwrap_or(d.temperature),
+                req.top_k.unwrap_or(d.top_k),
+                req.top_p.unwrap_or(d.top_p),
+                req.seed.unwrap_or_else(rand::random),
+            ),
+            utf8: Utf8Stream::with_capacity(64),
+            stops: StopMatcher::new(&req.stop),
+            started: false,
+            since: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// The free sequence whose cache shares the most with `tokens`, if that is at least half of
+    /// what it holds: the conversation that this one continues. Otherwise the one not used for
+    /// the longest time, so that a few tokens in common (every chat starts with the same ones)
+    /// do not cost another conversation its cache.
+    fn choose_sequence(&mut self, tokens: &[u32]) -> Result<usize, ApiError> {
+        self.engine().map_err(load_error)?;
+        let engine = &mut self.engine.as_mut().expect("just built").0;
+        let free: Vec<usize> = (0..self.tasks.len()).filter(|&s| self.tasks[s].is_none()).collect();
+        let mut best = None;
+        for &s in &free {
+            engine.select(s);
+            let (shared, held) = (shared_prefix(engine.history(), tokens), engine.pos());
+            if shared > 0 && 2 * shared >= held && best.is_none_or(|(most, _)| shared > most) {
+                best = Some((shared, s));
+            }
+        }
+        let oldest = free.into_iter().min_by_key(|&s| self.last_used[s]).expect("a sequence is free");
+        Ok(best.map_or(oldest, |(_, s)| s))
     }
 
     /// The prompt's tokens, checked against the model's vocabulary and context.
@@ -150,72 +324,62 @@ impl<'a> Worker<'a> {
         }
         Ok(ids)
     }
+}
 
-    fn generate(&mut self, req: &GenRequest, events: &Sender<Event>) -> Result<Result<Usage, Disconnected>, ApiError> {
-        #[cfg(test)]
-        assert!(!std::mem::take(&mut self.panic_next), "injected test failure");
-        self.drop_if_lost();
-        let mut tokens = self.prompt(&req.input)?;
-        let d = self.defaults;
-        let mut sampler = Sampler::new(
-            req.temperature.unwrap_or(d.temperature),
-            req.top_k.unwrap_or(d.top_k),
-            req.top_p.unwrap_or(d.top_p),
-            req.seed.unwrap_or_else(rand::random),
-        );
-        let engine = self.engine().map_err(load_error)?;
-        let room = engine.max_seq_len() - tokens.len();
-        let budget = req.max_tokens.map_or(room, |m| m.min(room));
-        let mut usage = Usage { prompt: tokens.len(), cached: engine.prefill_reusing(&tokens), completion: 0 };
-        if events.send(Event::Started).is_err() {
-            return Ok(Err(Disconnected));
+impl Task {
+    /// Samples a token from the selected sequence's logits and reports the text. Returns
+    /// whether the generation goes on.
+    fn sample(&mut self, engine: &InferenceEngine) -> bool {
+        // Sending fails when the client has disconnected; nobody needs the rest then.
+        if !std::mem::replace(&mut self.started, true) && self.events.send(Event::Started).is_err() {
+            return false;
         }
-
-        let mut utf8 = Utf8Stream::with_capacity(64);
-        let mut stops = StopMatcher::new(&req.stop);
+        let next = self.sampler.sample(engine.logits());
+        if engine.tokenizer().stop_ids().contains(&next) {
+            self.finish(FinishReason::Stop);
+            return false;
+        }
+        self.usage.completion += 1;
+        self.tokens.push(next);
         let mut text = String::new();
-        let finish = loop {
-            if self.drop_if_lost() {
-                // The last logits may be garbage too, so compute them again.
-                self.engine().map_err(load_error)?.prefill_into(&tokens);
-            }
-            let engine = self.engine().map_err(load_error)?;
-            let next = sampler.sample(engine.logits());
-            if engine.tokenizer().stop_ids().contains(&next) {
-                break FinishReason::Stop;
-            }
-            usage.completion += 1;
-            tokens.push(next);
-            text.clear();
-            utf8.push(engine.tokenizer().token_bytes(next), &mut |s| text.push_str(s));
-            let (out, stopped) = stops.push(&text);
-            if !out.is_empty() && events.send(Event::Text(out)).is_err() {
-                return Ok(Err(Disconnected));
-            }
-            if stopped {
-                break FinishReason::Stop;
-            }
-            if usage.completion == budget {
-                break FinishReason::Length;
-            }
-            let pos = engine.pos();
-            engine.decode_step_into(next, pos);
-        };
-        // What was held back: an unfinished character, and the start of a stop sequence.
-        text.clear();
-        utf8.finish(&mut |s| text.push_str(s));
-        let (mut out, stopped) = stops.push(&text);
+        self.utf8.push(engine.tokenizer().token_bytes(next), &mut |s| text.push_str(s));
+        let (out, stopped) = self.stops.push(&text);
+        if !out.is_empty() && self.events.send(Event::Text(out)).is_err() {
+            return false;
+        }
+        if stopped {
+            self.finish(FinishReason::Stop);
+        } else if self.usage.completion == self.budget {
+            self.finish(FinishReason::Length);
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// Reports what was held back (an unfinished character, and the start of a stop sequence)
+    /// and the end.
+    fn finish(&mut self, reason: FinishReason) {
+        let mut text = String::new();
+        self.utf8.finish(&mut |s| text.push_str(s));
+        let (mut out, stopped) = self.stops.push(&text);
         if !stopped {
-            out.push_str(&stops.finish());
+            out.push_str(&self.stops.finish());
         }
-        if !out.is_empty() && events.send(Event::Text(out)).is_err() {
-            return Ok(Err(Disconnected));
+        if !out.is_empty() && self.events.send(Event::Text(out)).is_err() {
+            return;
         }
-        match events.send(Event::Finished(finish, usage)) {
-            Ok(()) => Ok(Ok(usage)),
-            Err(_) => Ok(Err(Disconnected)),
+        let u = self.usage;
+        if self.events.send(Event::Finished(reason, u)).is_ok() {
+            let secs = self.since.elapsed().as_secs_f64();
+            eprintln!("{} prompt tokens ({} cached), {} generated in {secs:.1}s", u.prompt, u.cached, u.completion);
         }
     }
+}
+
+/// Number of tokens that `a` and `b` begin with in common.
+fn shared_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 fn load_error(e: anyhow::Error) -> ApiError {
@@ -225,16 +389,16 @@ fn load_error(e: anyhow::Error) -> ApiError {
 
 /// Finds stop sequences in streamed text, which can split them anywhere, without ever
 /// emitting part of one.
-struct StopMatcher<'a> {
-    stops: &'a [String],
+struct StopMatcher {
+    stops: Vec<String>,
     /// Text not emitted yet because a stop sequence may have started in it.
     held: String,
     done: bool,
 }
 
-impl<'a> StopMatcher<'a> {
-    fn new(stops: &'a [String]) -> Self {
-        Self { stops, held: String::new(), done: false }
+impl StopMatcher {
+    fn new(stops: &[String]) -> Self {
+        Self { stops: stops.to_vec(), held: String::new(), done: false }
     }
 
     /// Adds `text`. Returns the text that can be emitted, and whether a stop sequence ended it.
