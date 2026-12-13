@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use ferrum_infer::chat::ChatTemplate;
-use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream};
+use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream, KV_PAGE};
 use ferrum_tensor::device::Device;
 
 use crate::api::{ApiError, FinishReason, Input, Usage};
@@ -170,6 +170,7 @@ impl<'a> Worker<'a> {
         if lost {
             eprintln!("ferrum: the system was suspended, which can wipe GPU memory; loading the model again");
             self.engine = None;
+            self.tasks.iter_mut().flatten().for_each(Task::lost_cache);
         }
     }
 
@@ -223,7 +224,16 @@ impl<'a> Worker<'a> {
         // the younger ones wait as well, so that they do not take what it waits for.
         let mut order: Vec<usize> = (0..self.tasks.len()).filter(|&s| self.tasks[s].is_some()).collect();
         order.sort_by_key(|&s| self.last_used[s]);
-        let ready = (0..order.len()).take_while(|&i| self.make_room(order[i], &order[i + 1..])).count();
+        let ready = |i: usize| {
+            // First, as it can need less room then, and the sequence it takes from may go.
+            let shared = self.share(order[i]);
+            let ready = self.make_room(order[i], &order[i + 1..]);
+            if shared && !ready {
+                self.keep_whole_pages(order[i]);
+            }
+            ready
+        };
+        let ready = (0..order.len()).map(ready).take_while(|&r| r).count();
         order.truncate(ready);
         let engine = &mut self.engine.as_mut().expect("just built").0;
 
@@ -243,8 +253,17 @@ impl<'a> Worker<'a> {
         // Prompts, the oldest first, so that each is finished as soon as possible.
         let mut room = if batch.is_empty() { PROMPT_TOKENS_PER_IDLE_STEP } else { PROMPT_TOKENS_PER_STEP };
         for s in order {
+            if room == 0 {
+                break;
+            }
+            // An older prompt may just have got ahead of this one. Two requests with the same
+            // beginning that arrive together run it once this way.
+            let shared = self.share(s);
             let task = self.tasks[s].as_ref().expect("has a task");
+            let engine = &mut self.engine.as_mut().expect("just built").0;
             engine.select(s);
+            // The pages it had are enough to go on from there.
+            assert!(!shared || engine.reserve(task.tokens.len()), "no room after sharing");
             let left = &task.tokens[engine.pos()..];
             let n = left.len().min(room);
             if n > 0 {
@@ -253,6 +272,52 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// If another sequence has cached more of the beginning of the tokens of the task on `s` than
+    /// `s` has, takes it from there. Returns whether it did.
+    fn share(&mut self, s: usize) -> bool {
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let task = self.tasks[s].as_mut().expect("has a task");
+        engine.select(s);
+        let cached = engine.pos();
+        // The last token always runs: its logits are needed.
+        let most = task.tokens.len() - 1;
+        if cached >= most {
+            return false;
+        }
+        let mut best = (cached, s);
+        for other in (0..engine.sequences()).filter(|&o| o != s) {
+            engine.select(other);
+            let shared = shared_prefix(engine.history(), &task.tokens).min(most);
+            if shared > best.0 {
+                best = (shared, other);
+            }
+        }
+        engine.select(s);
+        let (shared, from) = best;
+        if from == s {
+            return false;
+        }
+        engine.share_prefix(from, shared);
+        if !task.started {
+            task.usage.cached += shared - cached;
+        }
+        true
+    }
+
+    /// Drops the tokens in the last page of sequence `s` if they do not fill it. A task that
+    /// shared a prefix and then has to wait must not keep such a page in common with an older
+    /// one: that one would need another page for a copy, after it made sure of its room.
+    fn keep_whole_pages(&mut self, s: usize) {
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let task = self.tasks[s].as_mut().expect("has a task");
+        engine.select(s);
+        let dropped = engine.pos() % KV_PAGE;
+        engine.rewind(engine.pos() - dropped);
+        if !task.started {
+            task.usage.cached = task.usage.cached.saturating_sub(dropped);
+        }
     }
 
     /// Takes the KV-cache pages for all tokens of the task on sequence `s`. If there are too few,
@@ -274,14 +339,16 @@ impl<'a> Worker<'a> {
         idle.sort_by_key(|&s| self.last_used[s]);
         let victims = idle.into_iter().chain(younger.iter().rev().copied()).filter(|&v| engine.kv_held(v) > 0);
         let victims: Vec<usize> = victims.collect();
-        let most = engine.kv_free() + engine.kv_held(s) + victims.iter().map(|&v| engine.kv_held(v)).sum::<usize>();
-        if most < len {
+        if !engine.could_reserve(len, &victims) {
             return false;
         }
         for v in victims {
             #[cfg(test)]
             {
                 self.preempted += usize::from(self.tasks[v].is_some());
+            }
+            if let Some(task) = &mut self.tasks[v] {
+                task.lost_cache();
             }
             engine.select(v);
             engine.rewind(0);
@@ -338,7 +405,8 @@ impl<'a> Worker<'a> {
     /// The free sequence whose cache shares the most with `tokens`, if that is at least half of
     /// what it holds: the conversation that this one continues. Otherwise the one not used for
     /// the longest time, so that a few tokens in common (every chat starts with the same ones)
-    /// do not cost another conversation its cache.
+    /// do not cost another conversation its cache. What they have in common is shared later
+    /// ([`Self::share`]).
     fn choose_sequence(&mut self, tokens: &[u32]) -> Result<usize, ApiError> {
         self.engine().map_err(load_error)?;
         let engine = &mut self.engine.as_mut().expect("just built").0;
@@ -387,6 +455,13 @@ impl<'a> Worker<'a> {
 }
 
 impl Task {
+    /// Notes that its sequence has nothing cached any more.
+    fn lost_cache(&mut self) {
+        if !self.started {
+            self.usage.cached = 0;
+        }
+    }
+
     /// Samples a token from the selected sequence's logits and reports the text. Returns
     /// whether the generation goes on.
     fn sample(&mut self, engine: &InferenceEngine) -> bool {

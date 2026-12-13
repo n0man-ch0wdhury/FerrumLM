@@ -440,7 +440,7 @@ fn conversations_keep_their_caches() {
     };
     // Two conversations with the same beginning, taking turns.
     assert_eq!(cached("chat: what is a cat?"), 0);
-    assert_eq!(cached("chat: tell me a story"), 0);
+    assert_eq!(cached("chat: tell me a story"), 6);
     assert_eq!(cached("chat: what is a cat? And a dog?"), 20);
     assert_eq!(cached("chat: tell me a story about cats"), 21);
     // A third replaces the one that was idle for longer, of which it keeps the beginning.
@@ -495,37 +495,115 @@ fn requests_share_a_small_kv_cache() {
         let model = FerrumForCausalLM::new(cfg, 5).unwrap();
         Ok(InferenceEngine::on_device(model, tokenizer(), Sampler::greedy(), Device::Gpu))
     };
-    let run = |kv_tokens| {
+    // Runs (prompt, tokens to generate) and returns the outputs and the number of preemptions.
+    let run = |kv_tokens, requests: &[(String, usize)]| {
         let mut w = Worker::new(build, "auto", config().defaults, Some(3), kv_tokens).unwrap();
         // An idle conversation, whose cache goes first.
         let idle = submit(&mut w, request(&"z".repeat(300), 1));
         finish(&mut w);
         drop(idle);
-        let requests = [(240, 300), (200, 400), (500, 100), (900, 60), (20, 30)];
-        let events: Vec<_> = requests
-            .iter()
-            .enumerate()
-            .map(|(i, &(prompt, n))| submit(&mut w, request(&"abcdefg"[i..i + 2].repeat(prompt / 2), n)))
-            .collect();
+        let events: Vec<_> = requests.iter().map(|(prompt, n)| submit(&mut w, request(prompt, *n))).collect();
         let mut steps = 0;
         while !w.is_idle() {
             w.step();
             steps += 1;
-            assert!(steps < 5000, "the requests do not finish");
+            assert!(steps < 10_000, "the requests do not finish");
         }
         let texts: Vec<_> = events
             .iter()
             .map(|e| {
                 let (text, last) = read(e);
                 let Some(Event::Finished(_, usage)) = last else { panic!("{last:?}") };
+                assert!(usage.cached < usage.prompt);
                 (text, usage.completion)
             })
             .collect();
         (texts, w.preempted)
     };
-    let (want, none) = run(None);
-    assert_eq!(none, 0);
-    let (got, preempted) = run(Some(1024));
+    let check = |requests: &[(String, usize)]| {
+        let (want, none) = run(None, requests);
+        assert_eq!(none, 0);
+        let (got, preempted) = run(Some(1024), requests);
+        assert_eq!(got, want);
+        preempted
+    };
+    let requests = |beginning: &str, sizes: &[(usize, usize)]| -> Vec<_> {
+        let prompt = |(i, &(len, n)): (usize, &(usize, usize))| {
+            (beginning.to_string() + &"abcdefg"[i..i + 2].repeat(len / 2), n)
+        };
+        sizes.iter().enumerate().map(prompt).collect()
+    };
+    let sizes = [(240, 300), (200, 400), (500, 100), (900, 60), (20, 30)];
+    assert!(check(&requests("", &sizes)) > 0, "the cache was never full");
+    // With a beginning whose pages they share. A request that waits for room must not keep one
+    // that an older request still writes to.
+    let beginning = "The same. ".repeat(10);
+    check(&requests(&beginning, &sizes));
+    // Short prompts that only run out of room while they generate.
+    let preempted = check(&requests(&beginning, &[(20, 700), (22, 690), (24, 680)]));
     assert!(preempted > 0, "the cache was never full");
-    assert_eq!(got, want);
+    // Any mix: prompts that begin with parts of the same text, of any length.
+    let text: String = (0..900u32).map(|i| char::from(b'a' + (i * i % 23) as u8)).collect();
+    let mut seed = 7u32;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % n
+    };
+    let mut preempted = 0;
+    for _ in 0..6 {
+        let mix: Vec<_> = (0..10)
+            .map(|i| {
+                let len = 1 + random(700);
+                (format!("{}{i}", &text[..len]), 1 + random(1000 - len))
+            })
+            .collect();
+        preempted += check(&mix);
+    }
+    assert!(preempted > 0, "the cache was never full");
+}
+
+/// Requests with the same beginning run it once: those that arrive together, one that arrives
+/// while another is generating, and one after the others have finished.
+#[test]
+fn requests_share_the_beginning_of_their_prompts() {
+    let build = |device| {
+        let cfg = ModelConfig { vocab_size: 258, max_seq_len: 1024, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg, 5).unwrap();
+        Ok(InferenceEngine::on_device(model, tokenizer(), Sampler::greedy(), device))
+    };
+    let system = "You are a helpful assistant. ".repeat(20); // 580 tokens
+    let mut devices = vec![Device::Cpu];
+    if ferrum_tensor::device::gpu_for_test("the shared prompt check") {
+        devices.push(Device::Gpu);
+    }
+    for device in devices {
+        let finished = |e: &Receiver<Event>| {
+            let (text, last) = read(e);
+            let Some(Event::Finished(_, usage)) = last else { panic!("{last:?}") };
+            (text, usage.cached)
+        };
+        let prompts: Vec<String> =
+            ["cat", "dog", "bird", "ox", "a fox"].iter().map(|q| format!("{system}{q}")).collect();
+        let want: Vec<String> = prompts
+            .iter()
+            .map(|p| {
+                let mut w = worker(|| build(device), 1);
+                let e = submit(&mut w, request(p, 20));
+                finish(&mut w);
+                finished(&e).0
+            })
+            .collect();
+        let mut w = worker(|| build(device), 4);
+        let together: Vec<_> = prompts[..3].iter().map(|p| submit(&mut w, request(p, 20))).collect();
+        for _ in 0..4 {
+            w.step();
+        }
+        let later = submit(&mut w, request(&prompts[3], 20));
+        finish(&mut w);
+        let last = submit(&mut w, request(&prompts[4], 20));
+        finish(&mut w);
+        let (got, cached): (Vec<_>, Vec<_>) = together.iter().chain([&later, &last]).map(finished).unzip();
+        assert_eq!(got, want, "{device:?}");
+        assert_eq!(cached, [0, 580, 580, 580, 580], "{device:?}");
+    }
 }
