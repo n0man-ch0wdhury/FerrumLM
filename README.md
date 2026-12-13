@@ -16,7 +16,7 @@ Qwen2.5 and Llama 3.2 from their Hugging Face files:
 | KV paging      | `ferrum-kv`         | Fixed page pool, per-sequence page tables, `Q8_0` pages, attention over pages |
 | Training       | `ferrum-train`      | Token-stream DataLoader, cross-entropy, AdamW, cosine LR, SafeTensors I/O, Hugging Face Llama/Qwen2 import |
 | Inference      | `ferrum-infer`      | GPU-resident or CPU KV-cache, prefill/decode split, sampling, chat templates |
-| Serving        | `ferrum-serve`      | OpenAI-compatible HTTP API with streaming, stop sequences and prefix reuse  |
+| Serving        | `ferrum-serve`      | OpenAI-compatible HTTP API: continuous batching, streaming, prefix reuse     |
 | Interface      | `ferrum-cli`        | `train-tok`, `tokenize`, `pretrain`, `eval`, `chat`, `serve`, `bench`        |
 
 ## Run a pretrained model

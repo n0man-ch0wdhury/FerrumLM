@@ -5,8 +5,7 @@ Crates: `crates/infer` (`ferrum-infer`), `crates/gpu` (`ferrum-gpu`)
 A decode step reads every weight to produce one token, and on a GPU that reading takes most of
 the time. Several sequences can share it: one pass takes a token of each, reads the weights
 once, and returns a row of logits for each. This chapter covers the engine's side.
-`ferrum-cli serve` does not use it yet; its requests still run one after another
-([docs/10](10-serving.md)).
+How `ferrum-cli serve` schedules requests on it is in [docs/10](10-serving.md) §2.
 
 ## 1. Several sequences in one engine
 

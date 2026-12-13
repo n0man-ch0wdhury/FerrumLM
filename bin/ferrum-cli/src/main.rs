@@ -220,7 +220,12 @@ struct ServeArgs {
     /// Name the model is served under (default: the model directory's name).
     #[arg(long)]
     model_name: Option<String>,
-    /// Requests that may wait while one runs; more are refused with status 503.
+    /// Requests that run at once, sharing each decode step. Each has a KV-cache for the whole
+    /// context, which also keeps its conversation for the next turn. Default: 4 on a GPU, or
+    /// as many as fit in its memory, and 1 on the CPU, where running several gains no speed.
+    #[arg(long, value_name = "N")]
+    parallel: Option<usize>,
+    /// Requests that may wait while others run; more are refused with status 503.
     #[arg(long, default_value_t = 16)]
     max_queue: usize,
     /// Chat template: auto (the one whose special tokens the tokenizer has), chatml, llama3,
@@ -681,6 +686,7 @@ fn serve(a: ServeArgs) -> Result<()> {
     let config = ServeConfig {
         model_name: model_name.clone(),
         api_key,
+        parallel: a.parallel,
         max_queue: a.max_queue,
         chat_template: a.chat_template.clone(),
         defaults: SamplingDefaults { temperature: a.temp, top_k: a.top_k, top_p: a.top_p },
@@ -698,7 +704,11 @@ fn serve(a: ServeArgs) -> Result<()> {
         || a.model.engine(Sampler::greedy, &a.precision),
         |engine| {
             eprintln!("inference: {}", engine.device_description());
-            eprintln!("serving {model_name} ({} context) at http://{addr}/v1", engine.max_seq_len());
+            eprintln!(
+                "serving {model_name} ({} context, up to {} requests at once) at http://{addr}/v1",
+                engine.max_seq_len(),
+                engine.sequences()
+            );
         },
     )
 }

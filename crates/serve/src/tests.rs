@@ -12,6 +12,8 @@ use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::api::FinishReason;
+use std::sync::mpsc::Receiver;
 
 /// One token per byte (id = byte + 2), and ChatML's markers as 0 and 1.
 fn tokenizer() -> ByteLevelBpeTokenizer {
@@ -41,6 +43,7 @@ fn config() -> ServeConfig {
     ServeConfig {
         model_name: "tiny".into(),
         api_key: None,
+        parallel: None,
         max_queue: 4,
         chat_template: "auto".into(),
         defaults: SamplingDefaults { temperature: 0.0, top_k: 0, top_p: 1.0 },
@@ -281,6 +284,39 @@ fn a_full_queue_is_refused_at_once() {
     );
 }
 
+fn request(prompt: &str, max_tokens: usize) -> GenRequest {
+    api::parse_completion(json!({"prompt": prompt, "max_tokens": max_tokens}).to_string().as_bytes()).unwrap()
+}
+
+fn worker<'a>(build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a, parallel: usize) -> Worker<'a> {
+    Worker::new(build, "auto", config().defaults, Some(parallel)).unwrap()
+}
+
+/// Queues `request` and returns where its events arrive.
+fn submit(w: &mut Worker, request: GenRequest) -> Receiver<Event> {
+    let (events, received) = channel();
+    w.submit(Job { request, events });
+    received
+}
+
+/// The text of the events so far, and the last event if it is not text.
+fn read(events: &Receiver<Event>) -> (String, Option<Event>) {
+    let (mut text, mut last) = (String::new(), None);
+    for e in events.try_iter() {
+        match e {
+            Event::Text(t) => text.push_str(&t),
+            other => last = Some(other),
+        }
+    }
+    (text, last)
+}
+
+fn finish(w: &mut Worker) {
+    while !w.is_idle() {
+        w.step();
+    }
+}
+
 #[test]
 fn the_engine_is_rebuilt_after_a_failure() {
     let builds = AtomicUsize::new(0);
@@ -289,54 +325,159 @@ fn the_engine_is_rebuilt_after_a_failure() {
         1 => anyhow::bail!("no memory"),
         _ => Ok(engine()),
     };
-    let mut worker = Worker::new(build, "auto", config().defaults).unwrap();
-    let ask = |w: &mut Worker, input| {
-        let request = GenRequest {
-            input,
-            max_tokens: Some(3),
-            temperature: None,
-            top_k: None,
-            top_p: None,
-            seed: None,
-            stop: vec![],
-            stream: false,
-            include_usage: false,
-        };
-        let (tx, rx) = channel();
-        w.run(&request, &tx);
-        drop(tx);
-        rx.iter().last().unwrap()
+    let mut w = worker(build, 2);
+    let mut ask = |panic| {
+        // Two that run, and one that waits.
+        let events = [(); 3].map(|_| submit(&mut w, request("ab", 3)));
+        w.step();
+        w.panic_next = panic;
+        finish(&mut w);
+        events.map(|e| match read(&e).1.unwrap() {
+            Event::Finished(..) => true,
+            Event::Failed(e) if e.status == 500 => false,
+            other => panic!("{other:?}"),
+        })
     };
-    let text = || api::Input::Text("ab".into());
-    assert!(matches!(ask(&mut worker, text()), Event::Finished(..)));
-    worker.panic_next = true;
-    assert!(matches!(ask(&mut worker, text()), Event::Failed(e) if e.status == 500));
-    assert!(matches!(ask(&mut worker, text()), Event::Failed(e) if e.status == 500));
-    assert!(matches!(ask(&mut worker, text()), Event::Finished(..)));
-    assert_eq!(builds.load(SeqCst), 3);
+    assert_eq!(ask(false), [true; 3]);
+    // The one that waits meets the failing rebuild.
+    assert_eq!(ask(true), [false; 3]);
+    assert_eq!(ask(false), [true; 3]);
+    // Now the rebuild works, so it runs.
+    assert_eq!(ask(true), [false, false, true]);
+    assert_eq!(builds.load(SeqCst), 4);
 }
 
-/// Losing the GPU's memory in the middle of a generation changes nothing in its output.
+/// Losing the GPU's memory in the middle of generations changes nothing in their output.
 #[test]
-fn a_generation_survives_a_suspend() {
+fn generations_survive_a_suspend() {
     let builds = AtomicUsize::new(0);
     let build = || {
         builds.fetch_add(1, SeqCst);
         Ok(engine())
     };
-    let mut worker = Worker::new(build, "auto", config().defaults).unwrap();
-    let request = api::parse_completion(br#"{"prompt": "Hello", "max_tokens": 12}"#).unwrap();
+    let mut w = worker(build, 2);
     let mut output = |lose_after| {
-        worker.lose_after = lose_after;
-        let (tx, rx) = channel();
-        worker.run(&request, &tx).unwrap();
-        drop(tx);
-        rx.iter().filter_map(|e| if let Event::Text(t) = e { Some(t) } else { None }).collect::<String>()
+        w.lose_after = lose_after;
+        let events = [("Hello", 12), ("A second one", 9)].map(|(p, n)| submit(&mut w, request(p, n)));
+        finish(&mut w);
+        events.map(|e| {
+            let (text, last) = read(&e);
+            assert!(matches!(last, Some(Event::Finished(..))), "{last:?}");
+            text
+        })
     };
     let want = output(None);
-    // The first check comes before the prompt, the others before each sampled token.
+    // The first check comes before the prompts, the others before each sampled token.
     for lose_after in [0, 1, 6] {
         assert_eq!(output(Some(lose_after)), want, "lost at check {lose_after}");
     }
     assert_eq!(builds.load(SeqCst), 4);
+}
+
+#[test]
+fn requests_join_and_leave_while_others_run() {
+    let mut w = worker(|| Ok(engine()), 2);
+    let long = submit(&mut w, request("Hello", 60));
+    for _ in 0..5 {
+        w.step();
+    }
+    assert!(!read(&long).0.is_empty());
+    let [short, third] = [4, 5].map(|n| submit(&mut w, request("Hi", n)));
+    for _ in 0..7 {
+        w.step();
+    }
+    assert!(matches!(read(&short).1, Some(Event::Finished(FinishReason::Length, u)) if u.completion == 4));
+    // The third took its place, and the first still runs.
+    assert!(matches!(read(&third).1, Some(Event::Started)));
+    assert!(!matches!(read(&long).1, Some(Event::Finished(..))));
+    finish(&mut w);
+    assert!(matches!(read(&long).1, Some(Event::Finished(_, u)) if u.completion == 60));
+}
+
+#[test]
+fn a_long_prompt_does_not_hold_up_the_others() {
+    let mut w = worker(|| Ok(engine()), 2);
+    let running = submit(&mut w, request("Hello", 40));
+    w.step();
+    w.step();
+    let before = w.engine().unwrap().history().len();
+    let long = submit(&mut w, request(&"x".repeat(200), 2));
+    // 200 tokens take four steps of 64, in each of which the other gets a token.
+    for step in 0..4 {
+        assert!(read(&long).1.is_none(), "started at step {step}");
+        w.step();
+    }
+    let engine = w.engine().unwrap();
+    engine.select(0);
+    assert_eq!(engine.pos(), before + 4);
+    w.step();
+    assert!(matches!(read(&long).1, Some(Event::Started)));
+    finish(&mut w);
+    drop(running);
+}
+
+#[test]
+fn a_disconnected_client_frees_its_place() {
+    let mut w = worker(|| Ok(engine()), 1);
+    drop(submit(&mut w, request("Hello", 200)));
+    let next = submit(&mut w, request("Hi", 1));
+    for _ in 0..6 {
+        w.step();
+    }
+    assert!(w.is_idle());
+    assert!(matches!(read(&next).1, Some(Event::Finished(..))));
+}
+
+#[test]
+fn conversations_keep_their_caches() {
+    let mut w = worker(|| Ok(engine()), 2);
+    let mut cached = |prompt: &str| {
+        let events = submit(&mut w, request(prompt, 1));
+        finish(&mut w);
+        let Some(Event::Finished(_, usage)) = read(&events).1 else { panic!("{prompt}: not finished") };
+        usage.cached
+    };
+    // Two conversations with the same beginning, taking turns.
+    assert_eq!(cached("chat: what is a cat?"), 0);
+    assert_eq!(cached("chat: tell me a story"), 0);
+    assert_eq!(cached("chat: what is a cat? And a dog?"), 20);
+    assert_eq!(cached("chat: tell me a story about cats"), 21);
+    // A third replaces the one that was idle for longer, of which it keeps the beginning.
+    assert_eq!(cached("chat: hello there, you"), 6);
+    assert_eq!(cached("chat: tell me a story about cats, please"), 32);
+}
+
+#[test]
+fn concurrent_clients_get_the_answers_they_would_get_alone() {
+    let bodies: Vec<Value> = (0..12)
+        .map(|i| {
+            let prompt = "One two three four. ".repeat(1 + i % 5) + &i.to_string();
+            json!({"prompt": prompt, "max_tokens": 5 + 7 * (i % 4), "temperature": (i % 3) as f32 * 0.5, "seed": i})
+        })
+        .collect();
+    let config = |parallel| ServeConfig { parallel: Some(parallel), max_queue: 20, ..config() };
+    let text = |(status, r): (u16, Value)| {
+        assert_eq!(status, 200, "{r}");
+        r["choices"][0]["text"].as_str().unwrap().to_string()
+    };
+    let mut want = Vec::new();
+    with_server(
+        config(1),
+        || Ok(engine()),
+        |addr| {
+            want = bodies.iter().map(|b| text(post(addr, "/v1/completions", b.clone()))).collect();
+        },
+    );
+    with_server(
+        config(3),
+        || Ok(engine()),
+        |addr| {
+            let got: Vec<String> = std::thread::scope(|s| {
+                let clients: Vec<_> =
+                    bodies.iter().map(|b| s.spawn(move || text(post(addr, "/v1/completions", b.clone())))).collect();
+                clients.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            assert_eq!(got, want);
+        },
+    );
 }

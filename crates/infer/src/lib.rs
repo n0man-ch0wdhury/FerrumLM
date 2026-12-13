@@ -1106,7 +1106,14 @@ impl InferenceEngine {
     pub fn with_sequences(self, n: usize) -> anyhow::Result<Self> {
         anyhow::ensure!((1..=MAX_SEQUENCES).contains(&n), "{n} sequences (from 1 to {MAX_SEQUENCES})");
         let format = self.kv_format();
-        self.with_kv_cache(format, n)
+        let mut engine = self.with_kv_cache(format, n)?;
+        if let Backend::Gpu(runner) = &mut engine.backend {
+            // The buffers of the largest passes too, so that a lack of memory shows now and not
+            // in the middle of a request.
+            let cfg = &engine.config;
+            runner.prepare(GPU_PREFILL_CHUNK.min(cfg.max_seq_len).max(n), n * cfg.vocab_size)?;
+        }
+        Ok(engine)
     }
 
     fn with_kv_cache(mut self, format: KvFormat, n: usize) -> anyhow::Result<Self> {

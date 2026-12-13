@@ -7,10 +7,11 @@
 //! | `GET /v1/models`, `GET /v1/models/{id}` | The one model served |
 //! | `GET /health` | `{"status": "ok"}`; needs no key |
 //!
-//! The engine holds one sequence, so requests run one after another, on the thread that calls
-//! [`Server::run`]. Each connection has its own thread, which parses the request, queues it
-//! and writes the response; events reach it over a channel. A request beyond the queue's
-//! limit gets a 503 at once. If a streaming client disconnects, its generation stops.
+//! The engine runs on the thread that calls [`Server::run`] and works on several requests at
+//! once: they share each decode step, and join and leave between steps. Each connection has
+//! its own thread, which parses the request, queues it and writes the response; events reach it
+//! over a channel. A request beyond the queue's limit gets a 503 at once. If a streaming client
+//! disconnects, its generation stops.
 
 pub mod api;
 mod http;
@@ -18,10 +19,9 @@ mod suspend;
 mod worker;
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::Context;
 use ferrum_infer::InferenceEngine;
@@ -47,7 +47,10 @@ pub struct ServeConfig {
     pub model_name: String,
     /// If set, requests need `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
-    /// Requests that may wait while one runs.
+    /// Requests that run at once, each with a KV-cache of its own. `None`: 4 on a GPU, or as many
+    /// as fit in its memory, and 1 on the CPU.
+    pub parallel: Option<usize>,
+    /// Requests that may wait while others run.
     pub max_queue: usize,
     /// Chat template: `auto`, `none` or a template's name.
     pub chat_template: String,
@@ -66,6 +69,8 @@ struct Shared {
     config: ServeConfig,
     /// Requests queued, running, or still being read or written.
     active: AtomicUsize,
+    /// Most of them there may be: those that can run, and those that may wait.
+    limit: AtomicUsize,
     /// Responses so far, for their ids.
     responses: AtomicUsize,
 }
@@ -91,7 +96,8 @@ impl Server {
     pub fn bind(addr: &str, config: ServeConfig) -> anyhow::Result<Self> {
         let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"));
         let http = Arc::new(http.with_context(|| format!("listening on {addr}"))?);
-        let shared = Shared { config, active: AtomicUsize::new(0), responses: AtomicUsize::new(0) };
+        let shared =
+            Shared { config, active: AtomicUsize::new(0), limit: AtomicUsize::new(0), responses: AtomicUsize::new(0) };
         Ok(Self { http, shared: Arc::new(shared) })
     }
 
@@ -115,7 +121,8 @@ impl Server {
         ready: impl FnOnce(&InferenceEngine),
     ) -> anyhow::Result<()> {
         let config = &self.shared.config;
-        let mut worker = Worker::new(build, &config.chat_template, config.defaults)?;
+        let mut worker = Worker::new(build, &config.chat_template, config.defaults, config.parallel)?;
+        self.shared.limit.store(worker.parallel() + config.max_queue, Relaxed);
         if worker.template().is_none() {
             eprintln!("ferrum: no chat template, so only /v1/completions is available");
         }
@@ -124,18 +131,17 @@ impl Server {
         let (jobs, queue) = channel::<Job>();
         let (http, shared) = (self.http, self.shared);
         std::thread::spawn(move || http::accept(&http, &shared, jobs));
-        // Ends when the accepting thread and every connection thread have dropped `jobs`.
-        for job in queue {
-            let start = Instant::now();
-            if let Some(u) = worker.run(&job.request, &job.events) {
-                eprintln!(
-                    "{} prompt tokens ({} cached), {} generated in {:.1}s",
-                    u.prompt,
-                    u.cached,
-                    u.completion,
-                    start.elapsed().as_secs_f64()
-                );
+        loop {
+            if worker.is_idle() {
+                // Ends when the accepting thread and every connection thread have dropped `jobs`.
+                let Ok(job) = queue.recv() else { break };
+                worker.submit(job);
             }
+            // Requests that came during the last step can join this one.
+            while let Ok(job) = queue.try_recv() {
+                worker.submit(job);
+            }
+            worker.step();
         }
         Ok(())
     }
