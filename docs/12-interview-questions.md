@@ -402,8 +402,8 @@ time. Only those `k` are sorted, if top-p needs it.
 
 **88. What is prefix caching?**
 Reusing KV-cache rows for the part of a prompt that was already processed. A chat client resends
-the whole conversation each turn. With reuse, the second turn of a 2,605-token chat took 1.0 s
-where the first took 7.1 s.
+the whole conversation each turn. With reuse, the second turn of a 2,624-token chat took 0.9 s
+where the first took 2.9 s.
 
 **89. What has to match for a prefix to be reusable?**
 The exact token ids from the start of the sequence, at the same positions. One changed token
@@ -551,8 +551,9 @@ yet and runs one request at a time.
 
 **119. Prefill took 8 s for 2,048 tokens and 26 s for 4,096. What does that tell you?**
 The time grew 3.2 times for twice the tokens. Linear work would give 2, quadratic 4, so
-attention dominates. Here each workgroup handles one token and reads all keys before it. Sharing
-each tile of keys between several query tokens would be the next improvement.
+attention dominates. The cause was a GPU kernel with one workgroup per token, each reading all
+keys before it. Letting 64 query tokens share every key that is read cut the 26 s to 8 s, and
+doubling the prompt then cost 2.2 times as much.
 
 ### Numerics
 
@@ -709,7 +710,7 @@ GPU engine, and the generation continues. Without a copy of the weights on the h
 be loaded again.
 
 **150. What would you build next in this engine, and why?**
-Good answers name a measured bottleneck. Examples: attention that handles several query tokens
-per workgroup, because a 4,096-token prompt takes 26 s. Continuous batching on the paged cache,
-because the server runs one request at a time. Training entirely on the GPU, because PCIe
+Good answers name a measured bottleneck. Examples: continuous batching on the paged cache,
+because the server runs one request at a time. Faster decoding with a long context, because each
+token reads its whole history alone, and Llama drops from 53 to 24 tok/s at 4,096 tokens. Training entirely on the GPU, because PCIe
 transfers dominate a training step.
