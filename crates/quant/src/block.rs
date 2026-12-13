@@ -65,13 +65,25 @@ fn amax(x: &[f32]) -> f32 {
     x.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
 }
 
-/// Quantizes `src` to `Q8_0`: per block, `d = max|x| / 127` and `q = round(x / d)`.
+/// The f16 nearest `m / 127`, raised one step if rounding took it below: then no value of a
+/// block whose largest magnitude is `m` falls outside `-127..=127` steps. (Subnormal scales,
+/// for blocks under about 0.008, round coarsely enough for this to matter.)
+fn q8_scale(m: f32) -> f16 {
+    let d = f16::from_f32(m / 127.0);
+    if d.to_f32() * 127.0 < m {
+        f16::from_bits(d.to_bits() + 1)
+    } else {
+        d
+    }
+}
+
+/// Quantizes `src` to `Q8_0`: per block, `d = max|x| / 127` (as an f16) and `q = round(x / d)`.
 pub fn quantize_row_q8_0(src: &[f32], dst: &mut [BlockQ8_0]) {
     check_len(src.len(), dst.len());
     for (x, b) in src.as_chunks::<BLOCK_SIZE>().0.iter().zip(dst) {
-        let d = amax(x) / 127.0;
+        b.scale = q8_scale(amax(x));
+        let d = b.scale.to_f32();
         let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
-        b.scale = f16::from_f32(d);
         for (q, &v) in b.qs.iter_mut().zip(x) {
             *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
@@ -325,6 +337,25 @@ pub(crate) mod tests {
         assert!(back[..BLOCK_SIZE].iter().all(|&v| v == 0.0));
         assert!((back[BLOCK_SIZE + 5] + 3.5).abs() < 3.5 / 7.0, "outlier {}", back[BLOCK_SIZE + 5]);
         assert!(back[2 * BLOCK_SIZE..3 * BLOCK_SIZE].iter().all(|&v| (v - 0.25).abs() < 0.25 / 7.0));
+    }
+
+    /// Blocks small enough for a subnormal f16 scale still round every value to within half
+    /// a step of the scale actually stored.
+    #[test]
+    fn tiny_blocks_round_within_half_a_step() {
+        for magnitude in [1e-3f32, 2e-4, 1e-5, 3e-7] {
+            let x: Vec<f32> = normal(BLOCK_SIZE * 64, magnitude, 5);
+            let mut q = vec![BlockQ8_0::ZERO; 64];
+            quantize_row_q8_0(&x, &mut q);
+            let mut back = vec![0.0; x.len()];
+            dequantize_row_q8_0(&q, &mut back);
+            for (b, (xs, gs)) in x.chunks(BLOCK_SIZE).zip(back.chunks(BLOCK_SIZE)).enumerate() {
+                let d = q[b].scale.to_f32();
+                for (v, g) in xs.iter().zip(gs) {
+                    assert!((v - g).abs() <= 0.5 * d * 1.0001, "{magnitude}: block {b}: {v} vs {g} (d {d})");
+                }
+            }
+        }
     }
 
     #[test]
