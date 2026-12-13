@@ -9,6 +9,7 @@ members = [
     "crates/kv",
     "crates/train",
     "crates/infer",
+    "crates/serve",
     "bin/ferrum-cli",
 ]
 
@@ -28,6 +29,7 @@ ferrum-model = { path = "crates/model" }
 ferrum-kv = { path = "crates/kv" }
 ferrum-train = { path = "crates/train" }
 ferrum-infer = { path = "crates/infer" }
+ferrum-serve = { path = "crates/serve" }
 
 # External crates
 anyhow = "1"
@@ -45,6 +47,7 @@ safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tiny_http = "0.12"
 unicode-normalization = "0.1"
 wgpu = "31"
 

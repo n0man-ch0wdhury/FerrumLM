@@ -5,10 +5,11 @@
 //! * `pretrain`: pre-train a model from scratch and write a SafeTensors checkpoint.
 //! * `eval`: report the loss and perplexity of a model on a text file.
 //! * `chat`: stream a KV-cached completion from a model.
-//!
-//! `eval` and `chat` take a FerrumLM checkpoint (with `--tokenizer`) or a Hugging Face
-//! Llama-family model directory (`config.json`, `tokenizer.json`, `*.safetensors`).
+//! * `serve`: answer OpenAI-compatible HTTP requests with a model.
 //! * `bench`: measure prefill latency, decode throughput and KV-cache footprint.
+//!
+//! `eval`, `chat` and `serve` take a FerrumLM checkpoint (with `--tokenizer`) or a Hugging Face
+//! Llama-family model directory (`config.json`, `tokenizer.json`, `*.safetensors`).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use clap::{Args, Parser, Subcommand};
 use ferrum_infer::chat::{ChatTemplate, Message, Role};
 use ferrum_infer::{CpuWeights, GpuWeights, InferenceEngine, KvFormat, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig, WeightSource};
+use ferrum_serve::{SamplingDefaults, ServeConfig, Server};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
@@ -73,6 +75,9 @@ enum Command {
     Eval(EvalArgs),
     /// Generate a streamed completion from a checkpoint.
     Chat(ChatArgs),
+    /// Serve a model over HTTP, with OpenAI-compatible /v1/chat/completions and
+    /// /v1/completions.
+    Serve(ServeArgs),
     /// Benchmark prefill and decode on a randomly initialised model.
     Bench(BenchArgs),
 }
@@ -186,6 +191,44 @@ struct ChatArgs {
     seed: u64,
 }
 
+#[derive(Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    model: ModelArgs,
+    #[command(flatten)]
+    precision: PrecisionArgs,
+    /// Address to listen on. The default accepts connections from this machine only; with
+    /// another one (0.0.0.0 for all interfaces), set an API key.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Port to listen on.
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Require `Authorization: Bearer <key>` with the key in this environment variable.
+    /// (The key itself is not an option, since other users can see a process's arguments.)
+    #[arg(long, value_name = "VAR")]
+    api_key_env: Option<String>,
+    /// Name the model is served under (default: the model directory's name).
+    #[arg(long)]
+    model_name: Option<String>,
+    /// Requests that may wait while one runs; more are refused with status 503.
+    #[arg(long, default_value_t = 16)]
+    max_queue: usize,
+    /// Chat template: auto (the one whose special tokens the tokenizer has), chatml, llama3,
+    /// or none (which leaves only /v1/completions).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "chatml", "llama3", "none"])]
+    chat_template: String,
+    /// Sampling temperature for requests without one (0 = greedy).
+    #[arg(long, default_value_t = 0.8)]
+    temp: f32,
+    /// Top-k cutoff for requests without one (0 = disabled).
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    /// Nucleus cutoff for requests without one (1.0 = disabled).
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(d) = &cli.device {
@@ -203,6 +246,7 @@ fn main() -> Result<()> {
         Command::Pretrain(args) => pretrain(args),
         Command::Eval(args) => eval(args),
         Command::Chat(args) => chat(args),
+        Command::Serve(args) => serve(args),
         Command::Bench(args) => bench(args),
     }
 }
@@ -578,6 +622,45 @@ fn chat(a: ChatArgs) -> Result<()> {
         if stats.stopped_on_eos { " | stopped on end-of-sequence" } else { "" }
     );
     Ok(())
+}
+
+fn serve(a: ServeArgs) -> Result<()> {
+    let api_key = match &a.api_key_env {
+        Some(var) => {
+            let key = std::env::var(var).with_context(|| format!("--api-key-env: reading ${var}"))?;
+            ensure!(!key.is_empty(), "--api-key-env: ${var} is empty");
+            Some(key)
+        }
+        None => None,
+    };
+    let model_name = match &a.model_name {
+        Some(name) => name.clone(),
+        // Canonical, so that `--model .` has a name too.
+        None => a.model.model.canonicalize()?.file_name().map_or("model".into(), |n| n.to_string_lossy().into()),
+    };
+    let config = ServeConfig {
+        model_name: model_name.clone(),
+        api_key,
+        max_queue: a.max_queue,
+        chat_template: a.chat_template.clone(),
+        defaults: SamplingDefaults { temperature: a.temp, top_k: a.top_k, top_p: a.top_p },
+    };
+    let open = config.api_key.is_none();
+    // An IPv6 address needs brackets before a port.
+    let host = if a.host.contains(':') { format!("[{}]", a.host) } else { a.host.clone() };
+    let server = Server::bind(&format!("{host}:{}", a.port), config)?;
+    let addr = server.addr();
+    if open && !addr.ip().is_loopback() {
+        eprintln!("ferrum: warning: anyone who can reach {addr} can use the model; consider --api-key-env");
+    }
+    // Requests bring their own sampling settings, so the engine's sampler is not used.
+    server.run(
+        || a.model.engine(Sampler::greedy, &a.precision),
+        |engine| {
+            eprintln!("inference: {}", engine.device_description());
+            eprintln!("serving {model_name} ({} context) at http://{addr}/v1", engine.max_seq_len());
+        },
+    )
 }
 
 fn bench(a: BenchArgs) -> Result<()> {

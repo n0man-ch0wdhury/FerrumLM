@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-cli"
-description = "FerrumLM command-line interface: train-tok, pretrain, chat, bench"
+description = "FerrumLM command-line interface: train-tok, pretrain, chat, serve, bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 ferrum-infer.workspace = true
 ferrum-model.workspace = true
+ferrum-serve.workspace = true
 ferrum-tensor.workspace = true
 ferrum-tokenizer.workspace = true
 ferrum-train.workspace = true
