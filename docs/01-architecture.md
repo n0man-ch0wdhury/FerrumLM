@@ -12,6 +12,8 @@ ferrum-cli
  ├── train ──▶ model ──▶ tensor ──▶ gpu
  │     └────▶ tokenizer
  └── infer ──▶ model ──▶ tensor ──▶ gpu
+       ├────▶ kv ──▶ model, quant
+       ├────▶ quant
        ├────▶ gpu
        └────▶ tokenizer
 ```
@@ -22,8 +24,10 @@ ferrum-cli
 | `ferrum-gpu`       | `wgpu`, `pollster`, `bytemuck`      | `GpuContext`, `GpuBuffer`, `Kernels` (`GpuBatch`, `GpuPlan`), `MatmulDims`  |
 | `ferrum-tensor`    | `gpu`, `matrixmultiply`, `rayon`    | `Tensor`, `no_grad()`, ops, `backward()`, `kernels::*`, `device::*`         |
 | `ferrum-model`     | `tensor`, `serde`                   | `ModelConfig`, `RmsNorm`, `Rope`, `GroupedQueryAttention`, `SwiGlu`, `TransformerBlock`, `FerrumForCausalLM`, `KvCacheStorage`, `InferenceScratch` |
+| `ferrum-quant`     | `half`, `rayon`                     | `QFormat`, `BlockQ8_0`, `BlockQ4_0`, `QMatrix`, `vec_dot_*`                 |
+| `ferrum-kv`        | `model`, `quant`                    | `PageAllocator`, `SequenceCache`, `PagedKvCache`, `CacheError`              |
 | `ferrum-train`     | `model`, `tokenizer`, `safetensors` | `TextDataset`, `cross_entropy_loss`, `AdamW`, `clip_grad_norm`, `CosineScheduler`, `save_checkpoint`, `load_checkpoint`, `hf::load_hf_model` |
-| `ferrum-infer`     | `model`, `gpu`, `tokenizer`, `rand` | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
+| `ferrum-infer`     | `model`, `gpu`, `quant`, `kv`, `tokenizer`, `rand` | `KvCache`, `Sampler`, `InferenceEngine::{prefill, decode_step, generate_stream}` |
 | `ferrum-cli`       | all of the above, `clap`            | `train-tok`, `pretrain`, `chat`, `bench`                                    |
 
 `train` and `infer` also depend on `tokenizer`. `TextDataset` turns raw text into
@@ -36,7 +40,9 @@ See [`07-gpu-backend.md`](07-gpu-backend.md).
 
 ## 2. Three execution paths over one set of weights
 
-The model has three forward implementations. All of them read the same `Tensor` parameters:
+The model has three forward implementations over the same `Tensor` parameters. (A fourth,
+the CPU runner for block-quantized weights, mirrors the kernel path:
+[docs/09](09-quantization-and-long-context.md) §3.)
 
 | Path            | Entry point                               | Uses autograd | Runs on                                  | Used by                       |
 | --------------- | ----------------------------------------- | ------------- | ---------------------------------------- | ----------------------------- |

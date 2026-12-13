@@ -411,11 +411,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ferrum-gpu",
+ "ferrum-kv",
  "ferrum-model",
+ "ferrum-quant",
  "ferrum-tensor",
  "ferrum-tokenizer",
  "half",
  "rand",
+]
+
+[[package]]
+name = "ferrum-kv"
+version = "0.1.0"
+dependencies = [
+ "ferrum-model",
+ "ferrum-quant",
 ]
 
 [[package]]
@@ -428,6 +438,14 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ferrum-quant"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rayon",
 ]
 
 [[package]]

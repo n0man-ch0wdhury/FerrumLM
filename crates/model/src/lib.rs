@@ -951,13 +951,69 @@ pub fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 // Kernel path: KV-cache interface and scratch buffers
 // ---------------------------------------------------------------------------------------------
 
-/// Storage for per-layer keys and values, each laid out `[capacity, n_kv_heads, d_head]`.
-/// Implemented by `ferrum_infer::KvCache`; defined here so `model` need not depend on `infer`.
+/// Where the kernel path keeps keys and values, and how it attends over them: the cache
+/// owns its layout (contiguous f32 in `ferrum_infer::KvCache`, quantized pages in
+/// `ferrum_kv`), so attention lives with it. Defined here so `model` depends on neither.
 pub trait KvCacheStorage {
     /// Maximum number of positions the cache can hold.
     fn capacity(&self) -> usize;
-    /// Mutable key and value buffers of `layer`.
-    fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]);
+    /// Stores the rotated keys and the values of `n` new tokens (each `[n, H_kv·d_head]`) at
+    /// positions `start_pos..start_pos + n` of `layer`.
+    fn store(&mut self, layer: usize, start_pos: usize, k: &[f32], v: &[f32]);
+    /// Causal GQA: query rows `q` (`[n, H_q·d_head]`, at positions `start_pos..`) attend over
+    /// positions `0..=start_pos + t` of `layer`; head outputs go to `out` (`[n, H_q·d_head]`).
+    fn attend(&mut self, layer: usize, q: &[f32], start_pos: usize, shape: AttnShape, out: &mut [f32]);
+}
+
+/// Head counts and sizes for [`KvCacheStorage::attend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttnShape {
+    pub n_q_heads: usize,
+    pub n_kv_heads: usize,
+    pub d_head: usize,
+}
+
+impl AttnShape {
+    pub fn of(cfg: &ModelConfig) -> Self {
+        Self { n_q_heads: cfg.n_q_heads, n_kv_heads: cfg.n_kv_heads, d_head: cfg.d_head() }
+    }
+}
+
+/// [`KvCacheStorage::attend`] over contiguous f32 caches laid out `[positions, H_kv·d_head]`:
+/// a full score row per query head, softmax, then the weighted sum of values. `scores` must
+/// hold `start_pos + n` values.
+pub fn attend_contiguous(
+    k_cache: &[f32],
+    v_cache: &[f32],
+    q: &[f32],
+    start_pos: usize,
+    shape: AttnShape,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    let AttnShape { n_q_heads: hq, n_kv_heads: hkv, d_head: dh } = shape;
+    let (qd, kvd, n_rep) = (hq * dh, hkv * dh, hq / hkv);
+    let n = q.len() / qd;
+    let scale = 1.0 / (dh as f32).sqrt();
+    for t in 0..n {
+        let len = start_pos + t + 1; // causal: positions 0..=start_pos+t
+        for h in 0..hq {
+            let kh = h / n_rep;
+            let qv = &q[t * qd + h * dh..][..dh];
+            let scores = &mut scores[..len];
+            for (p, sc) in scores.iter_mut().enumerate() {
+                let kv = &k_cache[p * kvd + kh * dh..][..dh];
+                *sc = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+            }
+            kernels::softmax_inplace(scores);
+            let oh = &mut out[t * qd + h * dh..][..dh];
+            oh.fill(0.0);
+            for (p, &w) in scores.iter().enumerate() {
+                let vv = &v_cache[p * kvd + kh * dh..][..dh];
+                oh.iter_mut().zip(vv).for_each(|(acc, &val)| *acc += w * val);
+            }
+        }
+    }
 }
 
 /// Scratch buffers for the attention kernel path.
@@ -971,8 +1027,6 @@ pub struct AttnScratch {
     pub v: Vec<f32>,
     /// Concatenated head outputs `[n, H_q·d_head]`.
     pub out: Vec<f32>,
-    /// One row of attention scores `[max_seq_len]`.
-    pub scores: Vec<f32>,
 }
 
 /// Every intermediate buffer the kernel path needs, sized for `capacity` tokens per call.
@@ -996,7 +1050,6 @@ impl InferenceScratch {
     /// Allocates scratch for up to `capacity` tokens per forward call.
     pub fn new(cfg: &ModelConfig, capacity: usize) -> Self {
         let mut s = Self { cfg: Some(cfg.clone()), ..Self::default() };
-        s.attn.scores = vec![0.0; cfg.max_seq_len];
         s.ensure_capacity(capacity);
         s
     }
@@ -1043,7 +1096,7 @@ impl GroupedQueryAttention {
         out: &mut [f32],
     ) {
         let (d, hq, hkv, dh) = (self.d_model, self.n_q_heads, self.n_kv_heads, self.d_head);
-        let (qd, kvd, n_rep) = (hq * dh, hkv * dh, hq / hkv);
+        let (qd, kvd) = (hq * dh, hkv * dh);
         let (q, k, v) = (&mut s.q[..n * qd], &mut s.k[..n * kvd], &mut s.v[..n * kvd]);
         kernels::gemm(n, d, qd, x, false, &self.wq.data(), false, q, false);
         kernels::gemm(n, d, kvd, x, false, &self.wk.data(), false, k, false);
@@ -1059,31 +1112,10 @@ impl GroupedQueryAttention {
         rope.apply_rows(q, n, hq, start_pos);
         rope.apply_rows(k, n, hkv, start_pos);
 
-        let (k_cache, v_cache) = cache.layer_mut(layer);
-        k_cache[start_pos * kvd..(start_pos + n) * kvd].copy_from_slice(k);
-        v_cache[start_pos * kvd..(start_pos + n) * kvd].copy_from_slice(v);
-
-        let scale = 1.0 / (dh as f32).sqrt();
+        cache.store(layer, start_pos, k, v);
         let o = &mut s.out[..n * qd];
-        for t in 0..n {
-            let len = start_pos + t + 1; // causal: positions 0..=start_pos+t
-            for h in 0..hq {
-                let kh = h / n_rep;
-                let qv = &q[t * qd + h * dh..][..dh];
-                let scores = &mut s.scores[..len];
-                for (p, sc) in scores.iter_mut().enumerate() {
-                    let kv = &k_cache[p * kvd + kh * dh..][..dh];
-                    *sc = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
-                }
-                kernels::softmax_inplace(scores);
-                let oh = &mut o[t * qd + h * dh..][..dh];
-                oh.fill(0.0);
-                for (p, &w) in scores.iter().enumerate() {
-                    let vv = &v_cache[p * kvd + kh * dh..][..dh];
-                    oh.iter_mut().zip(vv).for_each(|(acc, &val)| *acc += w * val);
-                }
-            }
-        }
+        let shape = AttnShape { n_q_heads: hq, n_kv_heads: hkv, d_head: dh };
+        cache.attend(layer, q, start_pos, shape, o);
         kernels::gemm(n, qd, d, o, false, &self.wo.data(), false, &mut out[..n * d], false);
     }
 }
@@ -1548,8 +1580,15 @@ mod tests {
         fn capacity(&self) -> usize {
             self.cap
         }
-        fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
-            (&mut self.k[layer], &mut self.v[layer])
+        fn store(&mut self, layer: usize, start_pos: usize, k: &[f32], v: &[f32]) {
+            let w = k.len();
+            let at = start_pos * (self.k[layer].len() / self.cap);
+            self.k[layer][at..at + w].copy_from_slice(k);
+            self.v[layer][at..at + w].copy_from_slice(v);
+        }
+        fn attend(&mut self, layer: usize, q: &[f32], start_pos: usize, shape: AttnShape, out: &mut [f32]) {
+            let mut scores = vec![0.0; self.cap];
+            attend_contiguous(&self.k[layer], &self.v[layer], q, start_pos, shape, &mut scores, out);
         }
     }
 

@@ -65,68 +65,6 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ----------------------------------------------------------------------------------------
-// attention: causal GQA over the KV-cache. Workgroup (h, t) handles query head h of new
-// token t (absolute position start_pos + t) against cache rows 0..=start_pos + t.
-// p0 = start_pos, p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off,
-// p6 = bits(1/sqrt(d_head))
-// Q: [n, H_q, d_head]; K/V caches: [T_max, H_kv, d_head]; OUT: [n, H_q, d_head]
-// ----------------------------------------------------------------------------------------
-
-const MAX_CTX: u32 = 2048u;
-
-@group(0) @binding(1) var<storage, read> at_q: array<f32>;
-@group(0) @binding(2) var<storage, read> at_k: array<f32>;
-@group(0) @binding(3) var<storage, read> at_v: array<f32>;
-@group(0) @binding(4) var<storage, read_write> at_out: array<f32>;
-
-var<workgroup> at_scores: array<f32, 2048>;
-@compute @workgroup_size(256, 1, 1)
-fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
-    let li = lane.li;
-    let h = wg.x;
-    let t = wg.y;
-    let hq = p.p1;
-    let dh = p.p3;
-    let kvd = p.p2 * dh;
-    let kh = h / (hq / p.p2);
-    let len = min(p.p0 + t + 1u, MAX_CTX);
-    let q_base = (t * hq + h) * dh;
-    let scale = bitcast<f32>(p.p6);
-
-    for (var s = li; s < len; s += 256u) {
-        let k_base = p.p4 + s * kvd + kh * dh;
-        var dot = 0.0;
-        for (var d = 0u; d < dh; d++) {
-            dot += at_q[q_base + d] * at_k[k_base + d];
-        }
-        at_scores[s] = dot * scale;
-    }
-    workgroupBarrier();
-
-    var m = -3.0e38;
-    for (var s = li; s < len; s += 256u) {
-        m = max(m, at_scores[s]);
-    }
-    let mx = wg_max(m, lane);
-
-    var sum = 0.0;
-    for (var s = li; s < len; s += 256u) {
-        let e = exp(at_scores[s] - mx);
-        at_scores[s] = e;
-        sum += e;
-    }
-    let inv = 1.0 / wg_sum(sum, lane);
-
-    for (var d = li; d < dh; d += 256u) {
-        var acc = 0.0;
-        for (var s = 0u; s < len; s++) {
-            acc += at_scores[s] * at_v[p.p5 + s * kvd + kh * dh + d];
-        }
-        at_out[q_base + d] = acc * inv;
-    }
-}
-
-// ----------------------------------------------------------------------------------------
 // silu_mul: A[a_off + i] = silu(A[a_off + i]) · B[b_off + i]        (SwiGLU gating)
 // add_assign: A[a_off + i] += B[b_off + i]                           (residual add)
 // p0 = len, p1 = a_off, p2 = b_off

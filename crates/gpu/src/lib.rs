@@ -15,7 +15,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod kv;
 mod weights;
+pub use kv::KvFormat;
 pub use weights::{WeightFormat, QUANT_GROUP};
 
 use wgpu::util::DeviceExt;
@@ -138,7 +140,6 @@ struct HostPool {
 struct Pipelines {
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
-    attention: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     add_assign: wgpu::ComputePipeline,
     add_bias: wgpu::ComputePipeline,
@@ -157,8 +158,15 @@ struct WeightPipelines {
     embed: wgpu::ComputePipeline,
 }
 
-/// Longest context the attention kernel supports (its score row lives in workgroup memory).
-pub const MAX_ATTENTION_CONTEXT: usize = 2048;
+/// The kernels that read or write the KV-cache, compiled for one [`KvFormat`]
+/// (`attention.wgsl`).
+struct KvPipelines {
+    attention: wgpu::ComputePipeline,
+    kv_store: wgpu::ComputePipeline,
+}
+
+/// Largest `d_head` the attention kernel supports (one lane per output dimension).
+pub const MAX_ATTENTION_HEAD_DIM: usize = 256;
 
 /// An open GPU device with compiled FerrumLM kernels.
 pub struct GpuContext {
@@ -169,6 +177,8 @@ pub struct GpuContext {
     kernels: Pipelines,
     /// Weight-reading kernels per [`WeightFormat`], compiled on first use.
     weight_kernels: [OnceLock<WeightPipelines>; WeightFormat::ALL.len()],
+    /// Attention and `kv_store` per [`KvFormat`], compiled on first use.
+    kv_kernels: [OnceLock<KvPipelines>; KvFormat::ALL.len()],
     pool: Mutex<HostPool>,
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
     /// Once set, the device is treated as unusable and every operation returns it.
@@ -330,7 +340,6 @@ impl GpuContext {
         let kernels = Pipelines {
             rms_norm: pipeline("rms_norm"),
             rope: pipeline("rope"),
-            attention: pipeline("attention"),
             silu_mul: pipeline("silu_mul"),
             add_assign: pipeline("add_assign"),
             add_bias: pipeline("add_bias"),
@@ -342,6 +351,7 @@ impl GpuContext {
             limits,
             kernels,
             weight_kernels: Default::default(),
+            kv_kernels: Default::default(),
             pool: Mutex::new(HostPool::default()),
             fault,
             subgroups,
@@ -385,6 +395,19 @@ impl GpuContext {
                 norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
                 norm_swiglu: compute_pipeline(&self.device, &decode, "norm_swiglu"),
                 embed: compute_pipeline(&self.device, &embed, "embed"),
+            }
+        })
+    }
+
+    fn kv_pipelines(&self, format: KvFormat) -> &KvPipelines {
+        self.kv_kernels[format.index()].get_or_init(|| {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&format!("attention_{}", format.name())),
+                source: wgpu::ShaderSource::Wgsl(kv::shader_source(format, reduce_prelude(self.subgroups)).into()),
+            });
+            KvPipelines {
+                attention: compute_pipeline(&self.device, &module, "attention"),
+                kv_store: compute_pipeline(&self.device, &module, "kv_store"),
             }
         })
     }
@@ -764,8 +787,10 @@ pub enum Kernel {
     RmsNorm,
     /// Rotary position embedding (in place).
     Rope,
-    /// Causal GQA over the KV-cache.
-    Attention,
+    /// Causal GQA over a KV-cache in the given format.
+    Attention(KvFormat),
+    /// New f32 key and value rows into a KV-cache in the given format.
+    KvStore(KvFormat),
     /// SwiGLU gating `a = silu(a) · b`.
     SiluMul,
     /// Residual add `a += b`.
@@ -802,7 +827,8 @@ impl GpuContext {
             Kernel::NormSwiglu(f) => &self.weight_pipelines(f).norm_swiglu,
             Kernel::RmsNorm => &k.rms_norm,
             Kernel::Rope => &k.rope,
-            Kernel::Attention => &k.attention,
+            Kernel::Attention(f) => &self.kv_pipelines(f).attention,
+            Kernel::KvStore(f) => &self.kv_pipelines(f).kv_store,
             Kernel::SiluMul => &k.silu_mul,
             Kernel::AddAssign => &k.add_assign,
             Kernel::AddBias => &k.add_bias,
@@ -1003,7 +1029,8 @@ pub trait Kernels: KernelSink {
     }
 
     /// Causal GQA for `n` new tokens at positions `start_pos..`: `q` is `[n, H_q, d_head]`,
-    /// the caches are `[T_max, H_kv, d_head]` at `k_off`/`v_off`, `out` is `[n, H_q, d_head]`.
+    /// the caches hold rows of `H_kv·d_head` values in `kv` format from word `k_off`/`v_off`,
+    /// `out` is `[n, H_q, d_head]`.
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
@@ -1016,9 +1043,10 @@ pub trait Kernels: KernelSink {
         n_q_heads: usize,
         n_kv_heads: usize,
         d_head: usize,
+        kv: KvFormat,
     ) -> Result<(), GpuError> {
-        if start_pos + n > MAX_ATTENTION_CONTEXT {
-            return Err(GpuError::TooLarge(format!("context {} > {MAX_ATTENTION_CONTEXT}", start_pos + n)));
+        if d_head > MAX_ATTENTION_HEAD_DIM {
+            return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
         let params = params8([
@@ -1029,10 +1057,38 @@ pub trait Kernels: KernelSink {
             k_cache.1 as u32,
             v_cache.1 as u32,
             scale.to_bits(),
-            0,
+            kv.row_words(n_kv_heads * d_head) as u32,
         ]);
-        let groups = checked_groups(self.context(), Kernel::Attention, (n_q_heads, n, 1))?;
-        self.emit(Kernel::Attention, params, &[q, k_cache.0, v_cache.0, out], groups);
+        let kernel = Kernel::Attention(kv);
+        let groups = checked_groups(self.context(), kernel, (n_q_heads, n, 1))?;
+        self.emit(kernel, params, &[q, k_cache.0, v_cache.0, out], groups);
+        Ok(())
+    }
+
+    /// Converts `n` new rows of keys and values (`[n, kv_dim]` f32 each) into cache rows in
+    /// `kv` format, the first at word `row_off` of the caches (rows are
+    /// [`KvFormat::row_words`] apart).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store(
+        &mut self,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        row_off: usize,
+        n: usize,
+        kv_dim: usize,
+        kv: KvFormat,
+    ) -> Result<(), GpuError> {
+        if !kv.supports(kv_dim) {
+            return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kv_dim} values", kv.name())));
+        }
+        let units = kv.units(kv_dim);
+        let params =
+            params8([n as u32, kv_dim as u32, row_off as u32, kv.row_words(kv_dim) as u32, units as u32, 0, 0, 0]);
+        let kernel = Kernel::KvStore(kv);
+        let groups = checked_groups(self.context(), kernel, ((n * units).div_ceil(64), 1, 1))?;
+        self.emit(kernel, params, &[k, v, k_cache, v_cache], groups);
         Ok(())
     }
 
@@ -1427,6 +1483,14 @@ mod tests {
                 format!("{}{}", reduce_prelude(true), include_str!("shaders/transformer.wgsl")),
             ),
         ];
+        for kv in KvFormat::ALL {
+            for subgroups in [false, true] {
+                sources.push((
+                    format!("attention_{} subgroups={subgroups}", kv.name()),
+                    kv::shader_source(kv, reduce_prelude(subgroups)),
+                ));
+            }
+        }
         for format in WeightFormat::ALL {
             for subgroups in [false, true] {
                 sources.extend(
@@ -1803,47 +1867,127 @@ mod tests {
         }
     }
 
-    #[test]
-    fn attention_kernel_matches_reference() {
-        let Some(ctx) = gpu() else { return };
-        let (hq, hkv, dh, start, n, t_max) = (4, 2, 8, 3, 2, 16);
+    /// f64 causal GQA over decoded caches `[T, kvd]`, for `n` queries at `start..`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        start: usize,
+        n: usize,
+        hq: usize,
+        hkv: usize,
+        dh: usize,
+    ) -> Vec<f32> {
         let kvd = hkv * dh;
-        let q = pseudo(n * hq * dh, 30);
-        let k = pseudo(t_max * kvd, 31);
-        let v = pseudo(t_max * kvd, 32);
-        let (qb, kb, vb) = (ctx.upload(&q, "q").unwrap(), ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
-        let ob = ctx.zeros(n * hq * dh, "o").unwrap();
-        let mut batch = ctx.batch();
-        batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, n, start, hq, hkv, dh).unwrap();
-        batch.submit();
         let mut want = vec![0.0; n * hq * dh];
         for t in 0..n {
             for h in 0..hq {
                 let kh = h / (hq / hkv);
                 let len = start + t + 1;
                 let qv = &q[(t * hq + h) * dh..][..dh];
-                let mut sc: Vec<f32> = (0..len)
+                let sc: Vec<f64> = (0..len)
                     .map(|s| {
-                        qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| a * b).sum::<f32>()
-                            / (dh as f32).sqrt()
+                        let dot: f64 = qv.iter().zip(&k[s * kvd + kh * dh..][..dh]).map(|(a, b)| (a * b) as f64).sum();
+                        dot / (dh as f64).sqrt()
                     })
                     .collect();
-                let mx = sc.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = sc
-                    .iter_mut()
-                    .map(|x| {
-                        *x = (*x - mx).exp();
-                        *x
-                    })
-                    .sum();
+                let mx = sc.iter().copied().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+                let sum: f64 = e.iter().sum();
                 for d in 0..dh {
-                    want[(t * hq + h) * dh + d] = (0..len).map(|s| sc[s] / sum * v[s * kvd + kh * dh + d]).sum();
+                    let o: f64 = (0..len).map(|s| e[s] / sum * v[s * kvd + kh * dh + d] as f64).sum();
+                    want[(t * hq + h) * dh + d] = o as f32;
                 }
             }
         }
-        assert_close(&read_all(ctx, &ob), &want, 1e-4, "attention");
+        want
+    }
+
+    #[test]
+    fn attention_kernel_matches_reference() {
+        let Some(ctx) = gpu() else { return };
+        // (hq, hkv, dh, start_pos, n, scale of q): within one 256-key tile, across tiles,
+        // past the old 2048-token limit, and scores large enough that the running max moves
+        // by more than exp's range (the rescaling must keep it exact). Each in every KV
+        // format: rows written by kv_store, the reference built from the rows decoded on the
+        // host, so it checks the kernels' reading as well as their arithmetic.
+        let cases = [
+            (4, 2, 32, 3, 2, 1.0),
+            (4, 1, 32, 250, 9, 1.0),
+            (6, 2, 64, 700, 3, 4.0),
+            (2, 2, 128, 4999, 2, 1.0),
+            (8, 4, 64, 2600, 1, 30.0),
+            (3, 3, 96, 40, 5, 1.0),
+        ];
+        for (seed, (hq, hkv, dh, start, n, q_scale)) in cases.into_iter().enumerate() {
+            let t_max = start + n;
+            let kvd = hkv * dh;
+            let s = seed as u32 * 10;
+            let q: Vec<f32> = pseudo(n * hq * dh, 30 + s).iter().map(|x| x * q_scale).collect();
+            let (k, v) = (pseudo(t_max * kvd, 31 + s), pseudo(t_max * kvd, 32 + s));
+            let (qb, kb, vb) =
+                (ctx.upload(&q, "q").unwrap(), ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
+            for kv in KvFormat::ALL {
+                let rw = kv.row_words(kvd);
+                // A few words before the first row, so offsets are exercised.
+                let off = 3;
+                let (kc, vc) = (ctx.zeros(off + t_max * rw, "kc").unwrap(), ctx.zeros(off + t_max * rw, "vc").unwrap());
+                let ob = ctx.zeros(n * hq * dh, "o").unwrap();
+                let mut batch = ctx.batch();
+                batch.kv_store(&kb, &vb, &kc, &vc, off, t_max, kvd, kv).unwrap();
+                batch.attention(&qb, (&kc, off), (&vc, off), &ob, n, start, hq, hkv, dh, kv).unwrap();
+                batch.submit();
+                let decode = |b: &GpuBuffer| -> Vec<f32> {
+                    let words: Vec<u32> = read_all(ctx, b).iter().map(|x| x.to_bits()).collect();
+                    words[off..].chunks(rw).flat_map(|r| kv.decode_row(r, kvd)).collect()
+                };
+                let (kd, vd) = (decode(&kc), decode(&vc));
+                let want = reference_attention(&q, &kd, &vd, start, n, hq, hkv, dh);
+                assert_close(&read_all(ctx, &ob), &want, 1e-4, &format!("attention case {seed} {kv:?}"));
+            }
+        }
+        let (qb, ob) = (ctx.zeros(512, "q").unwrap(), ctx.zeros(512, "o").unwrap());
         let mut batch = ctx.batch();
-        assert!(batch.attention(&qb, (&kb, 0), (&vb, 0), &ob, 1, MAX_ATTENTION_CONTEXT, hq, hkv, dh).is_err());
+        let dh = MAX_ATTENTION_HEAD_DIM + 2;
+        assert!(batch.attention(&qb, (&qb, 0), (&qb, 0), &ob, 1, 0, 1, 1, dh, KvFormat::F32).is_err());
+    }
+
+    /// Stored rows decode to the input within the format's rounding: exact for f32, an f16
+    /// rounding for f16, half a quantization step (max|block| / 254) for q8.
+    #[test]
+    fn kv_store_rounds_within_each_format() {
+        let Some(ctx) = gpu() else { return };
+        let (n, kvd) = (5, 96);
+        let mut k = pseudo(n * kvd, 3);
+        k[40] = 9.0; // an outlier coarsens only its own block
+        let v: Vec<f32> = pseudo(n * kvd, 4).iter().map(|x| x * 1e-3).collect();
+        let (kb, vb) = (ctx.upload(&k, "k").unwrap(), ctx.upload(&v, "v").unwrap());
+        for kv in KvFormat::ALL {
+            let rw = kv.row_words(kvd);
+            let (kc, vc) = (ctx.zeros(n * rw, "kc").unwrap(), ctx.zeros(n * rw, "vc").unwrap());
+            let mut batch = ctx.batch();
+            batch.kv_store(&kb, &vb, &kc, &vc, 0, n, kvd, kv).unwrap();
+            batch.submit();
+            for (src, buf) in [(&k, &kc), (&v, &vc)] {
+                let words: Vec<u32> = read_all(ctx, buf).iter().map(|x| x.to_bits()).collect();
+                let got: Vec<f32> = words.chunks(rw).flat_map(|r| kv.decode_row(r, kvd)).collect();
+                for (b, (xs, gs)) in src.chunks(32).zip(got.chunks(32)).enumerate() {
+                    let amax = xs.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    for (x, g) in xs.iter().zip(gs) {
+                        let tol = match kv {
+                            KvFormat::F32 => 0.0,
+                            // Relative, down to f16's subnormal spacing (2^-24).
+                            KvFormat::F16 => x.abs() * 1e-3 + 6e-8,
+                            KvFormat::Q8 => amax / 254.0 * 1.01 + amax * 1e-3,
+                        };
+                        assert!((x - g).abs() <= tol, "{kv:?} block {b}: {x} vs {g}");
+                    }
+                }
+            }
+        }
+        let mut batch = ctx.batch();
+        assert!(batch.kv_store(&kb, &vb, &kb, &vb, 0, 1, 33, KvFormat::Q8).is_err());
     }
 
     #[test]

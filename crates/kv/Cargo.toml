@@ -1,0 +1,11 @@
+[package]
+name = "ferrum-kv"
+description = "Paged KV-cache: a fixed pool of pages, per-sequence page tables, and Q8_0 page storage with on-the-fly dequantizing attention"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrum-model.workspace = true
+ferrum-quant.workspace = true

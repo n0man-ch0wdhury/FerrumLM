@@ -140,9 +140,13 @@ fn forward_cached(&self, x: &[f32], n_tokens: usize, start_pos: usize, layer: us
 ```
 
 It projects only the **new** tokens, rotates them at positions
-`start_pos .. start_pos+n`, writes their K/V into the cache rows, and attends over cache
-rows `0 ..= start_pos + t` for each new token `t`. `KvCacheStorage` is a trait that
-`ferrum_infer::KvCache` implements, so `model` does not depend on `infer`.
+`start_pos .. start_pos+n`, hands their K/V to the cache (`store`), and asks the cache to
+attend over rows `0 ..= start_pos + t` for each new token `t` (`attend`). The cache owns
+both because it owns the layout: `ferrum_infer::KvCache` keeps f32 rows and runs
+`attend_contiguous` (a score row, softmax, weighted values), while `ferrum_kv`'s paged
+`Q8_0` cache dequantizes one page at a time under an online softmax
+([docs/09](09-quantization-and-long-context.md)). `KvCacheStorage` is defined in `model`, so
+`model` depends on neither.
 
 ## 5. SwiGLU feed-forward
 

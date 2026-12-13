@@ -102,6 +102,12 @@ bytes = 2 × N_layers × H_kv × d_head × T_max × 4 bytes
 All of it is allocated once in `KvCache::new`. `KvCache::memory_bytes()` reports this figure,
 and `ferrum-cli bench` prints it.
 
+This is the default, f32 layout. `KvCache::with_format` (and
+`InferenceEngine::with_kv_format`, `--kv-cache`) can instead keep the cache in `Q8_0`
+blocks, as pages of 16 positions from a fixed pool (`ferrum_kv`): about a quarter of the
+memory, `× 1.0625 / 4` in the equation above. The GPU also offers f16. Formats, layouts and
+their accuracy are in [docs/09](09-quantization-and-long-context.md).
+
 ## 3. Zero-allocation decode (CPU backend)
 
 `InferenceScratch` (in `ferrum-model`) owns every intermediate buffer, sized for `n` tokens
