@@ -24,7 +24,8 @@ freely: a batch is simply the list of those that take a step now, at whatever le
 On the GPU the sequences share one pool of KV-cache pages
 ([docs/09](09-quantization-and-long-context.md) §4). `with_sequences(n)` makes it large enough for
 `n` whole contexts. `with_kv_pool(n, tokens)` sets its size, and `reserve(len)` then tells whether a
-sequence can grow.
+sequence can grow. `share_prefix(from, len)` makes the selected sequence the first `len` tokens of
+another one without running them.
 
 ## 2. One pass on the GPU
 

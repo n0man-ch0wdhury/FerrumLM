@@ -266,6 +266,13 @@ tokens             (position, cache row, page table) of each token in the pass
 * **One path.** `rope`, `kv_store` and the attention kernels take each token's place from
   `tokens`. Tokens of one sequence and of several are the same to them, so batches need no kernels
   of their own ([docs/13](13-batched-decoding.md)).
+* **Sharing.** Sequences that begin with the same tokens can use the same pages for them
+  (`InferenceEngine::share_prefix`). Their page tables then name the same pages, and the allocator
+  counts the owners of each, so that a page is free once the last has released it.
+* **Copy on write.** The shared part rarely ends at a page boundary, so the last shared page is
+  usually partly filled, and both sequences would continue in it. Before a sequence writes to a page
+  that another one has too, `reserve` gives it a copy. WebGPU cannot copy within one buffer, so the
+  rows go through a small scratch buffer.
 * **Running out.** `reserve(len)` takes all pages that a sequence needs, or none and returns
   `false`. Whoever runs several sequences decides what to do then;
   [docs/10](10-serving.md) §2 describes the server's way. With one sequence, or a whole context
@@ -284,6 +291,9 @@ Tests for the GPU (`crates/gpu`, `crates/infer`):
   and interleaved between sequences, in every format.
 - **Pool:** three sequences grow in turns until the pool is empty. One is refused a page and gets
   it after another rewinds. All logits match those of an engine with only that sequence.
+- **Sharing:** sequences take prefixes from each other, at and off page boundaries, then go on with
+  different tokens. Each matches an engine that ran its text alone, as does the one they took it
+  from, and no page is lost. The test fails if the copy is left out.
 
 ## 5. Measurements
 

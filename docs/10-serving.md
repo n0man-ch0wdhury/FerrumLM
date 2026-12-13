@@ -75,6 +75,8 @@ run: many are a prompt, one is a token to decode, none means that there are logi
   memory, younger ones do not start, and the pool holds at least one context. The oldest
   request can therefore always finish. A test runs requests through a pool that is too small and
   compares their output with that of a large one.
+  Shared pages become free only when the last request gives them up, so the server asks what
+  dropping a set of caches would really free before it drops any.
 * **Queue.** Up to `--max-queue` more requests wait. Any beyond get a 503 at once, which
   OpenAI's clients retry.
 
@@ -130,6 +132,30 @@ A new request takes the free sequence that shares the most with its prompt, if t
 half of what the sequence holds. Otherwise it takes the one that has been idle the longest.
 Without that limit, the few tokens every chat begins with would be enough for a new
 conversation to replace a long one.
+
+### Sharing between requests
+
+Many requests begin with the same text, such as a system prompt or a document. Before the server
+processes part of a prompt, it looks for another sequence, idle or running, that has cached more of
+the beginning. If there is one, the request uses the same KV-cache pages for that part
+([docs/09](09-quantization-and-long-context.md) §4). The server looks again before every part, and
+the oldest prompt goes first. Requests that arrive together therefore run a common beginning once:
+the first processes it, and the others take it.
+
+Four chats sent together, each with another question about the same text of 1,600 to 1,900 tokens,
+40 tokens of output, f16 KV-cache:
+
+| Model | All four done, before | Now | Last chat's first token |
+| --- | --- | --- | --- |
+| Qwen2.5 0.5B, f16 | 9.4 s | 2.1 s | 9.2 s → 1.4 s |
+| Llama 3.2 1B, q8 | 16.6 s | 4.0 s | 15.9 s → 3.1 s |
+| SmolLM2 1.7B, q8 | 29.9 s | 7.3 s | 29.4 s → 6.0 s |
+
+The outputs are the same in both. The prompts also need less memory: Llama runs all four as fast
+with `--kv-tokens 4096`, although they have 6,400 tokens in total.
+
+`cached_tokens` and the response time tell a client whether someone else has recently sent the same
+beginning. Do not share one server between clients that must not learn that about each other.
 
 ## 4. Failures
 

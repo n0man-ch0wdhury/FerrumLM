@@ -103,6 +103,26 @@ impl PagedKvCache {
         Ok(())
     }
 
+    /// Makes `to` the first `len` positions of `from`, a sequence of `source`, by copying its
+    /// rows.
+    pub fn copy_prefix(
+        &mut self,
+        to: &mut SequenceCache,
+        source: &PagedKvCache,
+        from: &SequenceCache,
+        len: usize,
+    ) -> Result<(), CacheError> {
+        assert!(len <= from.token_len && (self.layers, self.kv_dim) == (source.layers, source.kv_dim));
+        to.release(&mut self.alloc);
+        to.append(len, &mut self.alloc)?;
+        let blocks = self.row(1, 0, false, 0);
+        for (a, b) in to.page_table.iter().zip(&from.page_table) {
+            let (a, b) = (a.0 as usize * blocks, b.0 as usize * blocks);
+            self.storage[a..a + blocks].copy_from_slice(&source.storage[b..b + blocks]);
+        }
+        Ok(())
+    }
+
     /// Lends `seq` to the model's kernel path. Positions it will store must be reserved
     /// first ([`SequenceCache::reserve`] through [`Self::allocator`]).
     pub fn sequence<'a>(&'a mut self, seq: &'a mut SequenceCache) -> SequenceKv<'a> {

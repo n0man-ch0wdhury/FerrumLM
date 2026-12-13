@@ -20,9 +20,9 @@ use std::time::Instant;
 
 use ferrum_gpu::{
     kv_token, DecodeKernels, GpuBuffer, GpuContext, GpuError, GpuPlan, KernelSink, Kernels, KvMap, MatmulDims,
-    NormQkvRope, NormSwiglu, FUSED_DECODE_COLUMNS, KV_PAGE, MAX_ATTENTION_HEAD_DIM,
+    NormQkvRope, NormSwiglu, FUSED_DECODE_COLUMNS, MAX_ATTENTION_HEAD_DIM,
 };
-use ferrum_kv::{PageAllocator, PageId};
+use ferrum_kv::{CacheError, PageAllocator, PageId};
 use ferrum_tensor::device::{self, with_device, Device};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use rand::rngs::StdRng;
@@ -106,6 +106,24 @@ impl KvCache {
         if let KvStore::Q8 { pool, seq } = &mut self.store {
             seq.truncate(len, pool.allocator());
         }
+    }
+
+    /// Replaces the contents by the first `len` positions of `other`, a cache of the same shape
+    /// and format.
+    fn copy_prefix(&mut self, other: &KvCache, len: usize) {
+        match (&mut self.store, &other.store) {
+            (KvStore::F32 { k, v, .. }, KvStore::F32 { k: from_k, v: from_v, .. }) => {
+                let n = len * self.kv_dim;
+                for (to, from) in k.iter_mut().chain(v).zip(from_k.iter().chain(from_v)) {
+                    to[..n].copy_from_slice(&from[..n]);
+                }
+            }
+            (KvStore::Q8 { pool, seq }, KvStore::Q8 { pool: from_pool, seq: from }) => {
+                pool.copy_prefix(seq, from_pool, from, len).expect("the pool holds max_seq_len positions");
+            }
+            _ => unreachable!("an engine's caches have one format"),
+        }
+        self.pos = len;
     }
 
     /// Maximum number of positions.
@@ -314,6 +332,7 @@ impl Sampler {
 // GPU backend
 // ---------------------------------------------------------------------------------------------
 
+pub use ferrum_gpu::WeightFormat as GpuWeights;
 /// Format of the weight matrices the GPU backend keeps in device memory: the projections,
 /// the output head and the embedding table, except that with 4-bit projections (`Q4`,
 /// `Q4G16`) the head and table stay `Q8` (norms and RoPE tables stay f32, and arithmetic is
@@ -328,8 +347,7 @@ impl Sampler {
 ///   as `Q4`, with part of its accuracy loss recovered.
 ///
 /// See `docs/07-gpu-backend.md` for measurements.
-pub use ferrum_gpu::KvFormat;
-pub use ferrum_gpu::WeightFormat as GpuWeights;
+pub use ferrum_gpu::{KvFormat, KV_PAGE};
 pub use ferrum_quant::QFormat as CpuWeights;
 
 /// Format of the output head and the embedding table for projections in `format`. With
@@ -467,6 +485,9 @@ impl Pass {
 /// The cache is a pool of pages of [`KV_PAGE`] positions. A sequence takes one when it grows
 /// into it and gives it back when it is truncated, so it uses the memory of its length and not
 /// that of the whole context.
+///
+/// Sequences that begin with the same tokens can share the pages of those. Nobody writes to a
+/// shared page: a sequence that wants to gets a copy of it first.
 struct KvPages {
     free: PageAllocator,
     /// The pages of each sequence, in the order of their positions.
@@ -487,18 +508,68 @@ impl KvPages {
         })
     }
 
-    /// Takes the pages that `sequence` still needs for positions `0..len`. Takes none and
-    /// returns `false` if there are not enough.
-    fn reserve(&mut self, ctx: &GpuContext, sequence: usize, len: usize) -> bool {
+    /// Pages that `sequence` still needs to write positions `start..len` if the sequences in
+    /// `gone` had none, and the index in its table of the shared one it has to replace.
+    fn needed(&self, sequence: usize, start: usize, len: usize, gone: &[usize]) -> (usize, Option<usize>) {
+        let table = &self.tables[sequence];
+        let more = len.div_ceil(KV_PAGE).saturating_sub(table.len());
+        // Pages after that of `start` hold nothing yet, so they were never shared.
+        let i = start / KV_PAGE;
+        let shared = |page| {
+            let others = self.tables.iter().enumerate().filter(|(s, _)| *s != sequence && !gone.contains(s));
+            others.into_iter().any(|(_, t)| t.get(i) == Some(page))
+        };
+        let replace = (start < len && table.get(i).is_some_and(shared)).then_some(i);
+        (more + usize::from(replace.is_some()), replace)
+    }
+
+    /// Whether [`Self::reserve`] would succeed if the sequences in `gone` had no pages.
+    fn could_reserve(&self, sequence: usize, start: usize, len: usize, gone: &[usize]) -> bool {
+        let kept = self.tables.iter().enumerate().filter(|(s, _)| !gone.contains(s)).flat_map(|(_, t)| t);
+        let kept: std::collections::HashSet<_> = kept.collect();
+        self.needed(sequence, start, len, gone).0 <= self.free.total() - kept.len()
+    }
+
+    /// Takes the pages that `sequence` still needs to write positions `start..len`, where
+    /// `start` is its length. Takes none and fails if there are not enough. If this replaces a
+    /// shared page, returns the old and the new one; the caller copies the rows before `start`.
+    fn reserve(
+        &mut self,
+        ctx: &GpuContext,
+        sequence: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Option<(PageId, PageId)>, CacheError> {
+        let (n, replace) = self.needed(sequence, start, len, &[]);
+        if n == 0 {
+            return Ok(None);
+        }
         let table = &mut self.tables[sequence];
         let held = table.len();
-        let Some(more) = len.div_ceil(KV_PAGE).checked_sub(held).filter(|&n| n > 0) else { return true };
-        if self.free.alloc_n(more, table).is_err() {
-            return false;
-        }
-        let new: Vec<u32> = table[held..].iter().map(|p| p.0).collect();
-        ctx.write_u32(&self.buffer, sequence * self.stride + held, &new);
-        true
+        self.free.alloc_n(n, table)?;
+        let copy = replace.map(|i| {
+            let new = table.pop().expect("one was taken for it");
+            let old = std::mem::replace(&mut table[i], new);
+            self.free.release(old);
+            (old, new)
+        });
+        self.upload(ctx, sequence, replace.unwrap_or(held));
+        Ok(copy)
+    }
+
+    /// Writes the entries from `first` on of a sequence's table to the GPU.
+    fn upload(&self, ctx: &GpuContext, sequence: usize, first: usize) {
+        let entries: Vec<u32> = self.tables[sequence][first..].iter().map(|p| p.0).collect();
+        ctx.write_u32(&self.buffer, sequence * self.stride + first, &entries);
+    }
+
+    /// Gives `sequence` the pages of the first `len` positions of `from` instead of its own.
+    fn share(&mut self, ctx: &GpuContext, sequence: usize, from: usize, len: usize) {
+        let pages = self.tables[from][..len.div_ceil(KV_PAGE)].to_vec();
+        pages.iter().for_each(|&p| self.free.retain(p));
+        self.truncate(sequence, 0);
+        self.tables[sequence].extend(pages);
+        self.upload(ctx, sequence, 0);
     }
 
     /// Gives back the pages that `sequence` does not need for positions `0..len`.
@@ -548,6 +619,8 @@ struct GpuRunner {
     v_cache: GpuBuffer,
     kv_format: KvFormat,
     kv_pages: KvPages,
+    /// Room for one page of `k_cache` or `v_cache` in one layer, to copy pages through.
+    kv_scratch: GpuBuffer,
     /// `[rows, V]`, grown to the most rows asked for so far.
     logits: GpuBuffer,
     act: GpuActivations,
@@ -674,6 +747,7 @@ impl GpuRunner {
             v_cache: ctx.zeros(0, "v_cache")?,
             kv_format: kv,
             kv_pages: KvPages::new(ctx, cfg.max_seq_len, 1, 0)?,
+            kv_scratch: ctx.zeros(0, "kv_scratch")?,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             plans: Vec::new(),
@@ -705,9 +779,25 @@ impl GpuRunner {
         self.v_cache = self.ctx.zeros(0, "v_cache")?;
         self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
         self.v_cache = self.ctx.zeros(len, &format!("v_cache_{}", format.name()))?;
+        self.kv_scratch = self.ctx.zeros(KV_PAGE * format.row_words(kvd), "kv_scratch")?;
         self.kv_format = format;
         self.kv_pages = KvPages::new(self.ctx, self.cfg.max_seq_len, sequences, pages)?;
         Ok(self)
+    }
+
+    /// [`KvPages::reserve`] with the copy it asks for. Returns whether there were enough pages.
+    fn reserve(&mut self, sequence: usize, start: usize, len: usize) -> bool {
+        let Ok(copy) = self.kv_pages.reserve(self.ctx, sequence, start, len) else { return false };
+        if let Some((old, new)) = copy {
+            let row = self.kv_format.row_words(self.cfg.kv_dim());
+            let layer = self.kv_pages.free.total() * KV_PAGE * row;
+            let at = |l: usize, page: PageId| l * layer + page.0 as usize * KV_PAGE * row;
+            let moves = (0..self.cfg.n_layers).map(|l| (at(l, old), at(l, new)));
+            for cache in [&self.k_cache, &self.v_cache] {
+                self.ctx.copy_within(cache, &self.kv_scratch, start % KV_PAGE * row, moves.clone());
+            }
+        }
+        true
     }
 
     fn kv_cache_bytes(&self) -> usize {
@@ -825,7 +915,7 @@ impl GpuRunner {
         // The logits come from the last chunk alone.
         assert!(rows == 1 || n <= GPU_PREFILL_CHUNK, "{rows} rows of logits from a pass of {n} tokens");
         self.prepare(n.min(GPU_PREFILL_CHUNK), logits_out.len())?;
-        let enough = self.kv_pages.reserve(self.ctx, sequence, start_pos + n);
+        let enough = self.reserve(sequence, start_pos, start_pos + n);
         assert!(enough, "the KV-cache has no pages left for sequence {sequence}; `reserve` tells in advance");
         let first = |pos| (pos, self.kv_pages.row(sequence, pos));
         if n <= GPU_REPLAYED_TOKENS {
@@ -850,7 +940,7 @@ impl GpuRunner {
     fn forward_batch(&mut self, steps: &[(usize, usize, u32)], logits_out: &mut [f32]) -> Result<(), GpuError> {
         self.prepare(steps.len(), logits_out.len())?;
         for &(sequence, pos, _) in steps {
-            let enough = self.kv_pages.reserve(self.ctx, sequence, pos + 1);
+            let enough = self.reserve(sequence, pos, pos + 1);
             assert!(enough, "the KV-cache has no pages left for sequence {sequence}; `reserve` tells in advance");
         }
         self.place(steps.iter().copied());
@@ -1226,7 +1316,8 @@ impl InferenceEngine {
         }
     }
 
-    /// Tokens that the pages of `sequence` have room for: what rewinding it to 0 would free.
+    /// Tokens that the pages of `sequence` have room for, including pages it shares with others
+    /// ([`Self::share_prefix`]).
     pub fn kv_held(&self, sequence: usize) -> usize {
         match &self.backend {
             Backend::Cpu { .. } | Backend::QuantCpu { .. } => self.sequences[sequence].history.len(),
@@ -1242,8 +1333,36 @@ impl InferenceEngine {
         assert!(len <= self.max_seq_len(), "{len} tokens exceed the context of {}", self.max_seq_len());
         match &mut self.backend {
             Backend::Cpu { .. } | Backend::QuantCpu { .. } => true,
-            Backend::Gpu(r) => r.kv_pages.reserve(r.ctx, self.selected, len),
+            Backend::Gpu(r) => r.reserve(self.selected, self.sequences[self.selected].history.len(), len),
         }
+    }
+
+    /// Whether [`Self::reserve`] would succeed if the sequences in `gone` were rewound to 0.
+    pub fn could_reserve(&self, len: usize, gone: &[usize]) -> bool {
+        match &self.backend {
+            Backend::Cpu { .. } | Backend::QuantCpu { .. } => true,
+            Backend::Gpu(r) => r.kv_pages.could_reserve(self.selected, self.pos(), len, gone),
+        }
+    }
+
+    /// Makes the selected sequence the first `len` tokens of `from`, instead of what it was,
+    /// without running them. [`Self::logits`] then belongs to neither.
+    ///
+    /// On the GPU both use the same memory for them. Only the last page, if it is partly
+    /// filled, is copied once one of the two goes on. The CPU copies the rows.
+    pub fn share_prefix(&mut self, from: usize, len: usize) {
+        let to = self.selected;
+        assert!(from != to && len <= self.sequences[from].history.len(), "no {len} tokens to take from {from}");
+        match &mut self.backend {
+            Backend::Cpu { caches, .. } | Backend::QuantCpu { caches, .. } => {
+                let [a, b] = caches.get_disjoint_mut([to, from]).expect("two sequences");
+                a.copy_prefix(b, len);
+            }
+            Backend::Gpu(r) => r.kv_pages.share(r.ctx, to, from, len),
+        }
+        let [a, b] = self.sequences.get_disjoint_mut([to, from]).expect("two sequences");
+        a.history.clear();
+        a.history.extend_from_slice(&b.history[..len]);
     }
 
     /// Makes `sequence` the one that the other methods work on. The rest stay cached.
@@ -1950,6 +2069,119 @@ mod tests {
             }
             check_batches(&|| engine(Device::Gpu, GpuWeights::F32, KvFormat::F32), 1e-4, Some(2), "failing gpu");
         }
+    }
+
+    /// Sequences that take prefixes from each other, at and off page boundaries, then go their
+    /// own ways match engines that ran each text alone, and so does the one they took it from.
+    fn check_sharing(build: &dyn Fn() -> InferenceEngine, tolerance: f32, what: &str) {
+        let mut alone = build();
+        let mut e = build().with_sequences(4).unwrap();
+        let gpu = e.device() == Device::Gpu;
+        let mut texts = vec![Vec::new(); 4];
+        let mut grow = |e: &mut InferenceEngine, texts: &mut Vec<Vec<u32>>, s: usize, n: usize| {
+            let more: Vec<u32> = (0..n).map(|i| ((s * 101 + (texts[s].len() + i) * 37) % 512) as u32).collect();
+            e.select(s);
+            e.extend(&more);
+            texts[s].extend(more);
+            let want = alone.prefill(&texts[s]);
+            let worst = e.logits().iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < tolerance, "{what}: sequence {s} at {}: max |Δ| = {worst}", texts[s].len());
+        };
+        let share = |e: &mut InferenceEngine, texts: &mut Vec<Vec<u32>>, to: usize, from: usize, len: usize| {
+            e.select(to);
+            e.share_prefix(from, len);
+            texts[to] = texts[from][..len].to_vec();
+            assert_eq!(e.history(), &texts[to][..]);
+        };
+        grow(&mut e, &mut texts, 0, 400);
+        let free = e.kv_free();
+        share(&mut e, &mut texts, 1, 0, 300);
+        share(&mut e, &mut texts, 2, 0, 256);
+        share(&mut e, &mut texts, 3, 1, 299);
+        if gpu {
+            assert_eq!(e.kv_free(), free, "sharing takes no memory");
+        }
+        // Everyone writes into what was a shared page, the source as well.
+        grow(&mut e, &mut texts, 1, 1);
+        if gpu {
+            assert_eq!(e.kv_free(), free - KV_PAGE, "one page was copied");
+        }
+        for (s, n) in [(0, 1), (3, 5), (2, 70), (1, 90), (0, 130)] {
+            grow(&mut e, &mut texts, s, n);
+        }
+        // A rewind into a shared page that is full, and then other tokens.
+        e.select(0);
+        e.rewind(100);
+        texts[0].truncate(100);
+        grow(&mut e, &mut texts, 0, 3);
+        let steps = [(0, 9), (1, 8), (2, 7), (3, 6)];
+        e.decode_batch(&steps);
+        steps.iter().for_each(|&(s, t)| texts[s].push(t));
+        // A sequence that has tokens of its own takes others, and the source goes away.
+        share(&mut e, &mut texts, 3, 1, 391);
+        e.select(1);
+        e.prefill_into(&[1, 2, 3]);
+        texts[1] = vec![1, 2, 3];
+        for s in 0..4 {
+            grow(&mut e, &mut texts, s, 2);
+        }
+        if gpu {
+            for s in 0..4 {
+                e.select(s);
+                e.rewind(0);
+            }
+            assert_eq!(e.kv_free(), e.kv_capacity(), "{what}: pages were lost");
+        }
+    }
+
+    #[test]
+    fn sequences_share_prefixes() {
+        let cfg = ModelConfig { max_seq_len: 4 * KV_PAGE, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg, 9).unwrap();
+        let engine = |device, weights, kv| {
+            let tok = ByteLevelBpeTokenizer::new();
+            InferenceEngine::on_device_with(model.clone(), tok, Sampler::greedy(), device, weights)
+                .with_kv_format(kv)
+                .unwrap()
+        };
+        for kv in [KvFormat::F32, KvFormat::Q8] {
+            check_sharing(&|| engine(Device::Cpu, GpuWeights::F32, kv), 1e-4, &format!("cpu {}", kv.name()));
+        }
+        if !device::gpu_for_test("the shared prefix check") {
+            return;
+        }
+        for (kv, tolerance) in [(KvFormat::F32, 1e-4), (KvFormat::F16, 2e-3), (KvFormat::Q8, 2e-2)] {
+            let what = format!("gpu {}", kv.name());
+            check_sharing(&|| engine(Device::Gpu, GpuWeights::F32, kv), tolerance, &what);
+        }
+    }
+
+    /// Pages that several sequences hold are counted once in what rewinding them would free.
+    #[test]
+    fn shared_pages_are_counted_once() {
+        if !device::gpu_for_test("the shared page accounting check") {
+            return;
+        }
+        let cfg = ModelConfig { max_seq_len: 4 * KV_PAGE, ..ModelConfig::tiny_test() };
+        let tok = ByteLevelBpeTokenizer::new();
+        let model = FerrumForCausalLM::new(cfg, 9).unwrap();
+        let mut e = InferenceEngine::on_device(model, tok, Sampler::greedy(), Device::Gpu)
+            .with_kv_pool(3, 4 * KV_PAGE)
+            .unwrap();
+        e.extend(&[7; 2 * KV_PAGE + 10]);
+        e.select(1);
+        e.share_prefix(0, 2 * KV_PAGE + 10);
+        // Three pages are in use, and the last needs a copy before sequence 1 can go on.
+        assert!(!e.could_reserve(3 * KV_PAGE + 1, &[]));
+        assert!(e.could_reserve(3 * KV_PAGE, &[]) && e.could_reserve(4 * KV_PAGE, &[0]));
+        e.select(2);
+        assert!(e.could_reserve(KV_PAGE, &[]) && !e.could_reserve(KV_PAGE + 1, &[]));
+        // Neither of the two frees anything alone, and together they free three pages.
+        assert!(!e.could_reserve(KV_PAGE + 1, &[0]) && !e.could_reserve(KV_PAGE + 1, &[1]));
+        assert!(e.could_reserve(4 * KV_PAGE, &[0, 1]));
+        assert!(e.reserve(KV_PAGE));
+        e.select(1);
+        assert!(!e.reserve(3 * KV_PAGE), "no page for the copy");
     }
 
     /// Three sequences take turns growing over several pages of a pool that cannot hold them
