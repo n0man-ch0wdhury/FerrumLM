@@ -93,7 +93,9 @@ struct PrecisionArgs {
     #[arg(long, default_value = "f32", value_parser = ["f32", "q8_0", "q4_0"])]
     cpu_weights: String,
     /// Format of the KV-cache: f32 (exact), f16 (half the memory; GPU only, the CPU keeps
-    /// f32) or q8 (8-bit blocks of 32, about a quarter; paged on the CPU).
+    /// f32) or q8 (8-bit blocks of 32, about a quarter; paged on the CPU). q8 is close to
+    /// lossless for Llama and SmolLM2 but not for Qwen2.5, whose keys have large outliers:
+    /// use f16 there.
     #[arg(long, default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     kv_cache: String,
 }
@@ -264,9 +266,7 @@ impl ModelArgs {
             let checkpoint = ferrum_train::hf::HfCheckpoint::open(&self.model, self.max_seq_len)?;
             let tok = || self.hf_tokenizer(checkpoint.config().vocab_size);
             if device::current() == device::Device::Gpu {
-                match InferenceEngine::on_gpu_from(&checkpoint, tok()?, sampler(), p.gpu())
-                    .and_then(|e| e.with_kv_format(p.kv()))
-                {
+                match InferenceEngine::on_gpu_from(&checkpoint, tok()?, sampler(), p.gpu(), p.kv()) {
                     Ok(engine) => return Ok(engine),
                     // The GPU has been tried; do not try it again with the host model.
                     Err(e) => eprintln!(

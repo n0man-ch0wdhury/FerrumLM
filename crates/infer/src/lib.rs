@@ -441,8 +441,13 @@ impl GpuRunner {
     /// Packs every weight (and the RoPE tables) into one buffer and allocates the cache,
     /// reading `source` one parameter at a time, so no f32 copy of the model is ever
     /// held on the host. The upload is a snapshot: later changes to the source are not seen.
-    fn new(ctx: &'static GpuContext, source: &dyn WeightSource, precision: GpuWeights) -> anyhow::Result<Self> {
-        Self::with_buffer_limit(ctx, source, precision, ctx.max_buffer_bytes() as usize)
+    fn new(
+        ctx: &'static GpuContext,
+        source: &dyn WeightSource,
+        precision: GpuWeights,
+        kv: KvFormat,
+    ) -> anyhow::Result<Self> {
+        Self::with_buffer_limit(ctx, source, precision, kv, ctx.max_buffer_bytes() as usize)
     }
 
     /// [`Self::new`] with projection buffers of at most `max_bytes` (tests force splits).
@@ -450,6 +455,7 @@ impl GpuRunner {
         ctx: &'static GpuContext,
         source: &dyn WeightSource,
         precision: GpuWeights,
+        kv: KvFormat,
         max_bytes: usize,
     ) -> anyhow::Result<Self> {
         let cfg = source.config().clone();
@@ -544,7 +550,7 @@ impl GpuRunner {
                 && cfg.d_model.is_multiple_of(2),
             k_cache: ctx.zeros(0, "k_cache")?,
             v_cache: ctx.zeros(0, "v_cache")?,
-            kv_format: KvFormat::F32,
+            kv_format: kv,
             logits: ctx.zeros(cfg.vocab_size, "logits")?,
             act: GpuActivations::new(ctx, &cfg, 1)?,
             decode_plan: None,
@@ -559,7 +565,7 @@ impl GpuRunner {
             layers,
             cfg,
         }
-        .with_kv_format(KvFormat::F32)?)
+        .with_kv_format(kv)?)
     }
 
     /// Allocates the KV-cache in `format`, dropping the old one first (its contents are lost).
@@ -569,12 +575,12 @@ impl GpuRunner {
             return Err(GpuError::TooLarge(format!("{} KV-cache rows of {kvd} values", format.name())));
         }
         let len = self.cfg.n_layers * self.cfg.max_seq_len * format.row_words(kvd);
+        self.decode_plan = None; // its bind groups would keep the old buffers alive
         self.k_cache = self.ctx.zeros(0, "k_cache")?;
         self.v_cache = self.ctx.zeros(0, "v_cache")?;
         self.k_cache = self.ctx.zeros(len, &format!("k_cache_{}", format.name()))?;
         self.v_cache = self.ctx.zeros(len, &format!("v_cache_{}", format.name()))?;
         self.kv_format = format;
-        self.decode_plan = None;
         Ok(self)
     }
 
@@ -786,7 +792,7 @@ impl InferenceEngine {
                     eprintln!("ferrum: GPU requested but unavailable ({reason}); running inference on the CPU");
                     None
                 }
-                Some(ctx) => match GpuRunner::new(ctx, &model as &dyn WeightSource, gpu_weights) {
+                Some(ctx) => match GpuRunner::new(ctx, &model as &dyn WeightSource, gpu_weights, KvFormat::F32) {
                     Ok(r) => Some(Box::new(r)),
                     Err(e) => {
                         eprintln!("ferrum: {e}; running inference on the CPU");
@@ -810,11 +816,15 @@ impl InferenceEngine {
     /// Fails if no GPU can be used or the model does not fit on it. There is no CPU fallback
     /// later either: a GPU failure mid-sequence (device lost) panics, as no host copy of the
     /// weights exists to continue on.
+    ///
+    /// The KV-cache is allocated in `kv` from the start: at a long context an f32 cache may
+    /// not fit where a q8 one does, so it must not be allocated first and replaced.
     pub fn on_gpu_from(
         source: &dyn WeightSource,
         tokenizer: ByteLevelBpeTokenizer,
         mut sampler: Sampler,
         gpu_weights: GpuWeights,
+        kv: KvFormat,
     ) -> anyhow::Result<Self> {
         let cfg = source.config().clone();
         sampler.reserve(cfg.vocab_size);
@@ -822,7 +832,7 @@ impl InferenceEngine {
             let reason = device::gpu_unavailable_reason().unwrap_or_else(|| "no GPU".into());
             anyhow::anyhow!("GPU unavailable: {reason}")
         })?;
-        let runner = GpuRunner::new(ctx, source, gpu_weights)?;
+        let runner = GpuRunner::new(ctx, source, gpu_weights, kv)?;
         Ok(Self::assemble(None, cfg, tokenizer, sampler, Backend::Gpu(Box::new(runner))))
     }
 
@@ -1511,9 +1521,14 @@ mod tests {
         let cfg = ModelConfig { qkv_bias: true, ..ModelConfig::tiny_test() };
         let model = FerrumForCausalLM::new(cfg.clone(), 95).unwrap();
         let ids: Vec<u32> = (0..10).map(|i| ((i * 13 + 5) % cfg.vocab_size) as u32).collect();
-        let mut gpu_only =
-            InferenceEngine::on_gpu_from(&model, ByteLevelBpeTokenizer::new(), Sampler::greedy(), GpuWeights::Q8)
-                .unwrap();
+        let mut gpu_only = InferenceEngine::on_gpu_from(
+            &model,
+            ByteLevelBpeTokenizer::new(),
+            Sampler::greedy(),
+            GpuWeights::Q8,
+            KvFormat::F32,
+        )
+        .unwrap();
         assert!(gpu_only.model().is_none());
         assert_eq!(gpu_only.config(), &cfg);
         let mut hosted = InferenceEngine::on_device_with(
@@ -1718,7 +1733,7 @@ mod tests {
             let mut logits = Vec::new();
             // One buffer for everything, then one per group (embeddings, each layer, head).
             for max_bytes in [ctx.max_buffer_bytes() as usize, 1] {
-                let mut r = GpuRunner::with_buffer_limit(ctx, &model, format, max_bytes).unwrap();
+                let mut r = GpuRunner::with_buffer_limit(ctx, &model, format, KvFormat::F32, max_bytes).unwrap();
                 assert_eq!(r.proj.len(), if max_bytes == 1 { cfg.n_layers + 2 } else { 1 });
                 let mut out = vec![0.0; cfg.vocab_size];
                 r.forward(&ids[..5], 0, &mut out).unwrap();
