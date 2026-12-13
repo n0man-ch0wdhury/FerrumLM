@@ -403,7 +403,8 @@ time. Only those `k` are sorted, if top-p needs it.
 **88. What is prefix caching?**
 Reusing KV-cache rows for the part of a prompt that was already processed. A chat client resends
 the whole conversation each turn. With reuse, the second turn of a 2,624-token chat took 0.9 s
-where the first took 2.9 s.
+where the first took 2.9 s. Requests of different users can share a common beginning as well, such
+as a system prompt: four chats about one 1,600-token text took 4 s instead of 16.6 s together.
 
 **89. What has to match for a prefix to be reusable?**
 The exact token ids from the start of the sequence, at the same positions. One changed token
@@ -541,7 +542,8 @@ per key.
 Return an error and change nothing. If it handed out some of the pages first, the caller would
 have to clean up. The scheduler can then wait, evict a sequence or refuse the request. The server
 here drops idle conversations first, then the youngest request, which is computed again later.
-The oldest always gets its pages, so there is no deadlock.
+The oldest always gets its pages, so there is no deadlock. With pages that requests share, add up
+what dropping a set of caches frees, not what each holds, or the sum is wrong.
 
 **117. Why did 8-bit KV-caching hurt Qwen2.5 but not Llama?**
 Qwen has biases on its key projection, and in the first two layers a few reach 130 to 147
@@ -716,5 +718,5 @@ be loaded again.
 
 **150. What would you build next in this engine, and why?**
 Good answers name a measured bottleneck. Examples: training entirely on the GPU, because
-PCIe transfers dominate a training step. Sharing KV-cache pages between requests that begin with
-the same system prompt, because each now computes and stores its own copy.
+PCIe transfers dominate a training step. Processing several prompts in one pass, because `serve` runs
+them one after the other, so the last of several different long prompts waits for all of them.
