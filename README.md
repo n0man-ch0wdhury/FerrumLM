@@ -220,6 +220,7 @@ lavapipe (with and without subgroups), a build on the minimum Rust (1.90), Windo
 9. [Quantization & Long Context](docs/09-quantization-and-long-context.md)
 10. [Serving over HTTP](docs/10-serving.md)
 11. [Speculative Decoding](docs/11-speculative-decoding.md)
+12. [150 Interview Questions](docs/12-interview-questions.md)
 
 ## License
 
