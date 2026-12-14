@@ -12,10 +12,15 @@ use std::time::Instant;
 
 use anyhow::ensure;
 
+use crate::draft_length::{DraftLength, MAX_ADAPTIVE};
 use crate::{truncate_prompt, GenerationStats, InferenceEngine, Sampler, Utf8Stream};
 
 /// `(token, probability)` pairs with distinct tokens; every other token has probability 0.
 type Distribution = Vec<(u32, f32)>;
+
+/// Most tokens for which the draft's proposals are compared with the text at once: what the GPU
+/// takes in one tile.
+const LOOK_BACK: usize = 64;
 
 /// Largest number of draft tokens per round.
 pub const MAX_DRAFT_TOKENS: usize = 16;
@@ -25,6 +30,8 @@ pub const MAX_DRAFT_TOKENS: usize = 16;
 pub struct SpeculativeStats {
     /// Forward passes of the target model after the prompt.
     pub rounds: usize,
+    /// Those that checked no proposals, as plain decoding was faster.
+    pub plain_rounds: usize,
     /// Tokens proposed by the draft model.
     pub drafted: usize,
     /// Proposals the target model accepted.
@@ -43,8 +50,12 @@ pub struct SpeculativeDecoder {
     target: InferenceEngine,
     draft: InferenceEngine,
     sampler: Sampler,
-    k: usize,
-    /// The target's logits `[k + 1, V]`.
+    /// Proposals per round, or `None` to choose while generating.
+    k: Option<usize>,
+    length: DraftLength,
+    /// Index and probability of the tokens from rounds without proposals, since the draft last ran.
+    plain: Vec<(usize, f32)>,
+    /// The target's logits `[k + 1, V]`, or the draft's when it looks back.
     logits: Vec<f32>,
     /// The draft's distribution at each proposal.
     q: Vec<Distribution>,
@@ -57,8 +68,19 @@ pub struct SpeculativeDecoder {
 impl SpeculativeDecoder {
     /// Pairs `target` with `draft`, which proposes `k` tokens per round. Both must use the
     /// same vocabulary. `sampler` serves both; the engines' own samplers are not used.
-    pub fn new(target: InferenceEngine, draft: InferenceEngine, sampler: Sampler, k: usize) -> anyhow::Result<Self> {
-        ensure!((1..=MAX_DRAFT_TOKENS).contains(&k), "draft tokens must be 1 to {MAX_DRAFT_TOKENS}, not {k}");
+    ///
+    /// With `None`, the number is chosen while generating, from the measured times and the share
+    /// of accepted proposals, and the draft is not used where plain decoding is faster. The
+    /// output has the same distribution. But since times vary, sampling with the same seed can
+    /// then give another text each time.
+    pub fn new(
+        target: InferenceEngine,
+        draft: InferenceEngine,
+        sampler: Sampler,
+        k: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let most = k.unwrap_or(MAX_ADAPTIVE);
+        ensure!((1..=MAX_DRAFT_TOKENS).contains(&most), "draft tokens must be 1 to {MAX_DRAFT_TOKENS}, not {most}");
         let (t, d) = (target.tokenizer(), draft.tokenizer());
         let vocab = target.config().vocab_size;
         ensure!(
@@ -70,8 +92,8 @@ impl SpeculativeDecoder {
             "the draft model's vocabulary differs from the target's"
         );
         Ok(Self {
-            logits: vec![0.0; (k + 1) * vocab],
-            q: vec![Vec::new(); k],
+            logits: vec![0.0; if k.is_none() { LOOK_BACK } else { most + 1 } * vocab],
+            q: vec![Vec::new(); most],
             p: Vec::new(),
             dense: vec![0.0; vocab],
             stats: SpeculativeStats::default(),
@@ -79,6 +101,8 @@ impl SpeculativeDecoder {
             draft,
             sampler,
             k,
+            length: DraftLength::new(),
+            plain: Vec::new(),
         })
     }
 
@@ -105,6 +129,8 @@ impl SpeculativeDecoder {
         mut callback: impl FnMut(&str),
     ) -> GenerationStats {
         self.stats = SpeculativeStats::default();
+        self.length = DraftLength::new();
+        self.plain.clear();
         let context = self.target.max_seq_len().min(self.draft.max_seq_len());
         let mut tokens = self.target.tokenizer().encode(prompt, true, false);
         truncate_prompt(&mut tokens, context.saturating_sub(1).max(1), self.target.tokenizer().bos_id());
@@ -131,6 +157,9 @@ impl SpeculativeDecoder {
         let mut stopped_on_eos = false;
         while tokens.len() < end && !stopped_on_eos {
             let first_new = tokens.len();
+            if self.k.is_none() && self.length.look_is_due() {
+                self.look_back(&tokens);
+            }
             self.round(&mut tokens, end);
             for i in first_new..tokens.len() {
                 if self.target.tokenizer().stop_ids().contains(&tokens[i]) {
@@ -151,33 +180,77 @@ impl SpeculativeDecoder {
         }
     }
 
-    /// Adds between 1 and `k + 1` tokens to `tokens`, which grows to `end` at most.
+    /// Lets the draft catch up with `tokens` after rounds without it, and estimates from this how
+    /// many of its proposals would have been accepted.
+    ///
+    /// A proposal is accepted with probability `sum(min(p, q))`. The mean of `min(1, q/p)` over
+    /// tokens drawn from `p` is an estimate of that without bias.
+    fn look_back(&mut self, tokens: &[u32]) {
+        let Self { draft, sampler, logits, q, length, plain, .. } = self;
+        let vocab = draft.config().vocab_size;
+        let new = &tokens[draft.pos()..tokens.len() - 1];
+        let (before, last) = new.split_at(new.len().saturating_sub(LOOK_BACK));
+        if !before.is_empty() {
+            draft.extend(before);
+        }
+        let first = draft.pos();
+        let rows = &mut logits[..last.len() * vocab];
+        draft.extend_into(last, rows);
+        // The row of position `i - 1` predicts token `i`.
+        let seen = plain.iter().filter(|(i, _)| *i > first);
+        length.looked(seen.map(|&(i, p)| {
+            sampler.distribution(&rows[(i - 1 - first) * vocab..][..vocab], &mut q[0]);
+            let q = q[0].iter().find(|(t, _)| *t == tokens[i]).map_or(0.0, |x| x.1);
+            f64::from((q / p).min(1.0))
+        }));
+        plain.clear();
+    }
+
+    /// Runs `k` proposals through both models. Adds between 1 and `k + 1` tokens to `tokens`, which grows to `end` at most.
     fn round(&mut self, tokens: &mut Vec<u32>, end: usize) {
-        let Self { target, draft, sampler, logits, q, p, dense, stats, .. } = self;
+        let Self { target, draft, sampler, logits, q, p, dense, stats, length, plain, .. } = self;
         let vocab = target.config().vocab_size;
         let known = tokens.len();
         // The round also yields one token of the target's own.
-        let k = self.k.min(end - known - 1);
+        let k = self.k.unwrap_or_else(|| length.next()).min(end - known - 1);
 
+        if k > 0 {
+            plain.clear(); // the draft catches up now
+        }
         for q in &mut q[..k] {
             // In the first step, also what the last round added after the draft's cache ends.
+            let new = tokens.len() - draft.pos();
+            let t = Instant::now();
             draft.run(&tokens[draft.pos()..], draft.pos());
+            if new <= 2 {
+                // Not after rounds without the draft, when it has more to catch up with.
+                length.drafted(t.elapsed().as_secs_f64() * 1e3);
+            }
             sampler.distribution(draft.logits(), q);
             let u = sampler.uniform();
             tokens.push(pick(q, u));
         }
 
         let rows = &mut logits[..(k + 1) * vocab];
+        let t = Instant::now();
         target.extend_into(&tokens[known - 1..], rows);
+        let check_ms = t.elapsed().as_secs_f64() * 1e3;
         stats.rounds += 1;
+        stats.plain_rounds += usize::from(k == 0);
         stats.drafted += k;
 
+        let accepted_before = stats.accepted;
         for (i, row) in rows.chunks(vocab).enumerate() {
             sampler.distribution(row, p);
             if i == k {
                 // Every proposal was accepted, and this row predicts the token after them.
                 let u = sampler.uniform();
-                tokens.push(pick(p, u));
+                let token = pick(p, u);
+                if k == 0 {
+                    let probability = p.iter().find(|(t, _)| *t == token).map_or(1.0, |x| x.1);
+                    plain.push((known, probability));
+                }
+                tokens.push(token);
                 break;
             }
             let (u, v) = (sampler.uniform(), sampler.uniform());
@@ -190,6 +263,7 @@ impl SpeculativeDecoder {
                 }
             }
         }
+        length.finished(k, stats.accepted - accepted_before, check_ms);
         // Drop the rejected proposals. The newest token has not run in either model.
         for engine in [target, draft] {
             engine.rewind(engine.pos().min(tokens.len() - 1));
@@ -280,11 +354,11 @@ mod tests {
             for (prompt, max) in [("Hello world", 40), ("", 9), ("ab", 1), ("ab", 0), ("To the end", 10_000)] {
                 let mut want = String::new();
                 let plain = engine(1).generate_stream(prompt, max, |t| want.push_str(t));
-                for (draft_seed, k) in [(1, 4), (2, 4), (2, 1), (1, 16)] {
+                for (draft_seed, k) in [(1, Some(4)), (2, Some(4)), (2, Some(1)), (1, Some(16)), (1, None), (2, None)] {
                     let mut s = SpeculativeDecoder::new(engine(1), engine(draft_seed), Sampler::greedy(), k).unwrap();
                     let mut got = String::new();
                     let stats = s.generate_stream(prompt, max, |t| got.push_str(t));
-                    let case = format!("{name}, {prompt:?}, {max} tokens, draft {draft_seed}, k = {k}");
+                    let case = format!("{name}, {prompt:?}, {max} tokens, draft {draft_seed}, k = {k:?}");
                     assert_eq!(got, want, "{case}");
                     assert_eq!(stats.generated_tokens, plain.generated_tokens, "{case}");
                     assert_eq!(stats.stopped_on_eos, plain.stopped_on_eos, "{case}");
@@ -306,14 +380,22 @@ mod tests {
             s.distribution(&q_logits, &mut q);
             assert!((p.iter().map(|x| x.1).sum::<f32>() - 1.0).abs() < 1e-5);
             let (mut seen, mut dense) = ([0u32; 6], [0.0; 6]);
+            let (mut accepted, mut estimate) = (0, 0.0);
+            let prob = |d: &Distribution, t| d.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1);
             const N: u32 = 200_000;
             for _ in 0..N {
                 let token = pick(&q, s.uniform());
                 let (u, v) = (s.uniform(), s.uniform());
-                let out = verify(token, &p, &q, u, v, &mut dense).unwrap_or(token);
+                let verdict = verify(token, &p, &q, u, v, &mut dense);
+                accepted += u32::from(verdict.is_none());
+                let out = verdict.unwrap_or(token);
+                // What `look_back` takes for each token, here tokens distributed as p.
+                estimate += f64::from((prob(&q, out) / prob(&p, out)).min(1.0));
                 seen[out as usize] += 1;
             }
             assert_eq!(dense, [0.0; 6]);
+            let (accepted, estimate) = (f64::from(accepted) / f64::from(N), estimate / f64::from(N));
+            assert!((accepted - estimate).abs() < 0.006, "{accepted} accepted, {estimate} estimated");
             for t in 0..6u32 {
                 let want = p.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1);
                 let got = seen[t as usize] as f32 / N as f32;
@@ -328,12 +410,18 @@ mod tests {
     #[test]
     fn sampled_output_follows_the_target() {
         const N: usize = 4000;
+        for k in [Some(2), None] {
+            check_sampled_output(k, N);
+        }
+    }
+
+    fn check_sampled_output(k: Option<usize>, n: usize) {
         let settings = |seed| Sampler::new(1.0, 4, 1.0, seed);
         let mut plain = on(Device::Cpu, 1);
-        let mut spec = SpeculativeDecoder::new(on(Device::Cpu, 1), on(Device::Cpu, 2), settings(0), 2).unwrap();
+        let mut spec = SpeculativeDecoder::new(on(Device::Cpu, 1), on(Device::Cpu, 2), settings(0), k).unwrap();
         let (mut a, mut b) = (std::collections::HashMap::new(), std::collections::HashMap::new());
         *plain.sampler_mut() = settings(1);
-        for _ in 0..N {
+        for _ in 0..n {
             for (counts, speculate) in [(&mut a, false), (&mut b, true)] {
                 let mut text = String::new();
                 if speculate {
@@ -348,7 +436,7 @@ mod tests {
         let keys: std::collections::HashSet<&String> = a.keys().chain(b.keys()).collect();
         let count = |m: &std::collections::HashMap<String, usize>, k: &String| m.get(k).copied().unwrap_or(0);
         let tv: usize = keys.iter().map(|k| count(&a, k).abs_diff(count(&b, k))).sum();
-        assert!((tv as f64) / (2.0 * N as f64) < 0.06, "{}", tv as f64 / (2.0 * N as f64));
+        assert!((tv as f64) / (2.0 * n as f64) < 0.06, "k = {k:?}: {}", tv as f64 / (2.0 * n as f64));
         assert!(spec.stats().rounds > 0);
     }
 
@@ -357,7 +445,7 @@ mod tests {
         let other = ModelConfig { vocab_size: 300, ..ModelConfig::tiny_test() };
         let draft = FerrumForCausalLM::new(other, 1).unwrap();
         let draft = InferenceEngine::on_device(draft, ByteLevelBpeTokenizer::new(), Sampler::greedy(), Device::Cpu);
-        let pair = |draft, k| SpeculativeDecoder::new(on(Device::Cpu, 1), draft, Sampler::greedy(), k);
+        let pair = |draft, k| SpeculativeDecoder::new(on(Device::Cpu, 1), draft, Sampler::greedy(), Some(k));
         assert!(pair(draft, 4).is_err());
         assert!(pair(on(Device::Cpu, 1), 0).is_err());
         assert!(pair(on(Device::Cpu, 1), MAX_DRAFT_TOKENS + 1).is_err());
