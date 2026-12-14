@@ -1,7 +1,7 @@
 // Attention over the KV-cache for single tokens: the same result as `attention` in
 // attention.wgsl, for heads of at most 64 values in groups of 4, several times as fast.
 //
-// Workgroup (h, t) handles query head h of token t, in tiles of 256 keys, one page of the
+// Workgroup (h, i) handles query head h of token t = first + i, in tiles of 256 keys, one page of the
 // cache each. Lane li scores key
 // li of the tile, then adds its 4 output dimensions (group li % 16) of the 16 keys of its
 // split, li / 16. So every lane has work in both passes, and loads four values at a time.
@@ -13,7 +13,7 @@
 // `load4_k`/`load4_v` come from kv.rs: four adjacent values of a cache row.
 
 struct Params {
-    unused: u32, n_q_heads: u32, n_kv_heads: u32, d_head: u32,
+    first: u32, n_q_heads: u32, n_kv_heads: u32, d_head: u32,
     k_off: u32, v_off: u32, scale: f32, row_words: u32,
 }
 
@@ -40,7 +40,7 @@ var<workgroup> split_l: array<f32, 16>;
 @compute @workgroup_size(256, 1, 1)
 fn attention_decode(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let h = wg.x;
-    let t = wg.y;
+    let t = p.first + wg.y;
     let len = kv_tokens[t].x + 1u;
     let pages = kv_tokens[t].z;
     let dh = p.d_head;

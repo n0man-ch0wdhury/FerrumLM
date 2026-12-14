@@ -1153,8 +1153,9 @@ pub trait Kernels: KernelSink {
 
     /// Causal GQA for `n` new tokens, each against its sequence up to its own position, found
     /// through `map`: `q` and `out` are `[n, H_q, d_head]`, and the caches hold rows of
-    /// `H_kv·d_head` values in `kv` format from word `off` on. With `consecutive`, the tokens
-    /// are consecutive ones of one sequence, which can share what they read.
+    /// `H_kv·d_head` values in `kv` format from word `off` on. The first `run` tokens are
+    /// consecutive ones of one sequence, which can share what they read; the others can be of
+    /// any sequence.
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
@@ -1164,18 +1165,19 @@ pub trait Kernels: KernelSink {
         off: usize,
         out: &GpuBuffer,
         n: usize,
-        consecutive: bool,
+        run: usize,
         n_q_heads: usize,
         n_kv_heads: usize,
         d_head: usize,
         kv: KvFormat,
         map: KvMap,
     ) -> Result<(), GpuError> {
+        assert!(run <= n, "a run of {run} in {n} tokens");
         if d_head > MAX_ATTENTION_HEAD_DIM {
             return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
         }
         let scale = 1.0 / (d_head as f32).sqrt();
-        let mut params = params8([
+        let params = params8([
             0,
             n_q_heads as u32,
             n_kv_heads as u32,
@@ -1185,16 +1187,23 @@ pub trait Kernels: KernelSink {
             scale.to_bits(),
             kv.row_words(n_kv_heads * d_head) as u32,
         ]);
-        params[8] = n as u32;
-        let (kernel, rows) = if !narrow_heads(d_head) {
-            (Kernel::Attention(kv), n)
-        } else if consecutive && n >= ATTENTION_TILE_MIN_TOKENS {
-            (Kernel::AttentionTile(kv), n.div_ceil(ATTENTION_TILE))
-        } else {
-            (Kernel::AttentionDecode(kv), n)
-        };
-        let groups = checked_groups(self.context(), kernel, (n_q_heads, rows, 1))?;
-        self.emit(kernel, params, &[q, k_cache, v_cache, out, map.tokens, map.pages], groups);
+        let buffers = [q, k_cache, v_cache, out, map.tokens, map.pages];
+        let narrow = narrow_heads(d_head);
+        let tiled = if narrow && run >= ATTENTION_TILE_MIN_TOKENS { run } else { 0 };
+        if tiled > 0 {
+            let mut params = params;
+            params[8] = tiled as u32;
+            let kernel = Kernel::AttentionTile(kv);
+            let groups = checked_groups(self.context(), kernel, (n_q_heads, tiled.div_ceil(ATTENTION_TILE), 1))?;
+            self.emit(kernel, params, &buffers, groups);
+        }
+        if n > tiled {
+            let mut params = params;
+            params[0] = tiled as u32;
+            let kernel = if narrow { Kernel::AttentionDecode(kv) } else { Kernel::Attention(kv) };
+            let groups = checked_groups(self.context(), kernel, (n_q_heads, n - tiled, 1))?;
+            self.emit(kernel, params, &buffers, groups);
+        }
         Ok(())
     }
 
@@ -2196,7 +2205,7 @@ mod tests {
                 let mut batch = ctx.batch();
                 let map = |tokens| KvMap { tokens, pages: &pages };
                 batch.kv_store(&kb, &vb, &kc, &vc, off, t_max, kvd, kv, map(&all)).unwrap();
-                batch.attention(&qb, &kc, &vc, off, &ob, n, true, hq, hkv, dh, kv, map(&new)).unwrap();
+                batch.attention(&qb, &kc, &vc, off, &ob, n, n, hq, hkv, dh, kv, map(&new)).unwrap();
                 batch.submit();
                 let (kd, vd) = (
                     decode_rows(ctx, &kc, off, &at, 0, t_max, kvd, kv),
@@ -2210,7 +2219,7 @@ mod tests {
         let mut batch = ctx.batch();
         let dh = MAX_ATTENTION_HEAD_DIM + 2;
         let map = KvMap { tokens: &qb, pages: &qb };
-        assert!(batch.attention(&qb, &qb, &qb, 0, &ob, 1, true, 1, 1, dh, KvFormat::F32, map).is_err());
+        assert!(batch.attention(&qb, &qb, &qb, 0, &ob, 1, 1, 1, 1, dh, KvFormat::F32, map).is_err());
     }
 
     /// A token of each of several sequences in one pass: rotated by its own position, stored in
@@ -2265,7 +2274,7 @@ mod tests {
                 b.rope(&qb, &rope_b, 0, 600 * half, n, hq, dh, map(&new)).unwrap();
                 b.rope(&kb, &rope_b, 0, 600 * half, n, hkv, dh, map(&new)).unwrap();
                 b.kv_store(&kb, &vb, &kc, &vc, off, n, kvd, kv, map(&new)).unwrap();
-                b.attention(&qb, &kc, &vc, off, &out, n, false, hq, hkv, dh, kv, map(&new)).unwrap();
+                b.attention(&qb, &kc, &vc, off, &out, n, 0, hq, hkv, dh, kv, map(&new)).unwrap();
                 b.submit();
                 let (got, q, k) = (read_all(ctx, &out), rotate(&q, hq), rotate(&k, hkv));
                 for (t, &(s, pos)) in tokens.iter().enumerate() {

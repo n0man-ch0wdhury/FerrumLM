@@ -19,13 +19,13 @@ struct Params {
 @group(0) @binding(0) var<uniform> p: Params;
 
 // ----------------------------------------------------------------------------------------
-// attention: causal GQA over the KV-cache, any context length. Workgroup (h, t) handles
-// query head h of new token t against every position of its sequence up to its own, in
+// attention: causal GQA over the KV-cache, any context length. Workgroup (h, i) handles
+// query head h of new token t = p0 + i against every position of its sequence up to its own, in
 // tiles of 256 keys, one page of the cache each, with an online softmax (as in FlashAttention):
 // a running max m and sum l, the output rescaled by exp(m_old - m_new) whenever m grows,
 // so no score array the length of the context is ever stored. Lane d accumulates output
 // dimension d, hence d_head <= 256.
-// p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off
+// p0 = first token, p1 = n_q_heads, p2 = n_kv_heads, p3 = d_head, p4 = k_off, p5 = v_off
 // (words), p6 = bits(1/sqrt(d_head)), p7 = row_words
 // Q: [n, H_q, d_head] f32; K/V caches: [rows, row_words]; OUT: [n, H_q, d_head] f32
 // ----------------------------------------------------------------------------------------
@@ -47,7 +47,7 @@ var<workgroup> at_qs: array<f32, 256>;
 fn attention(@builtin(workgroup_id) wg: vec3<u32>, lane: Lane) {
     let li = lane.li;
     let h = wg.x;
-    let t = wg.y;
+    let t = p.p0 + wg.y;
     let len = kv_tokens[t].x + 1u;
     let pages = kv_tokens[t].z;
     let hq = p.p1;
