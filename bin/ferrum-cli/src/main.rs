@@ -18,10 +18,10 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ferrum_infer::chat::{ChatTemplate, Message, Role};
-use ferrum_infer::speculative::SpeculativeDecoder;
+use ferrum_infer::speculative::{SpeculativeDecoder, Speculator};
 use ferrum_infer::{CpuWeights, GpuWeights, InferenceEngine, KvFormat, Sampler};
 use ferrum_model::{FerrumForCausalLM, ModelConfig, WeightSource};
-use ferrum_serve::{SamplingDefaults, ServeConfig, Server};
+use ferrum_serve::{Engines, SamplingDefaults, ServeConfig, Server};
 use ferrum_tensor::device::{self, DevicePreference};
 use ferrum_tokenizer::ByteLevelBpeTokenizer;
 use ferrum_train::{
@@ -232,6 +232,15 @@ struct ServeArgs {
     /// as fit in the GPU's memory.
     #[arg(long, value_name = "TOKENS")]
     kv_tokens: Option<usize>,
+    /// Smaller model with the same vocabulary, for speculative decoding while only one request
+    /// runs: it proposes tokens that --model checks several at a time. The output stays
+    /// --model's. Requests with a seed and a temperature above 0 do not use it.
+    #[arg(long)]
+    draft_model: Option<PathBuf>,
+    /// Tokens the draft model proposes per round (1 to 16). Default: chosen while generating,
+    /// down to none where plain decoding is faster.
+    #[arg(long, requires = "draft_model", value_name = "N")]
+    draft_tokens: Option<usize>,
     /// Requests that may wait while others run; more are refused with status 503.
     #[arg(long, default_value_t = 16)]
     max_queue: usize,
@@ -710,9 +719,23 @@ fn serve(a: ServeArgs) -> Result<()> {
     }
     // Requests bring their own sampling settings, so the engine's sampler is not used.
     server.run(
-        || a.model.engine(Sampler::greedy, &a.precision),
-        |engine| {
+        || {
+            let target = a.model.engine(Sampler::greedy, &a.precision)?;
+            let Some(dir) = &a.draft_model else { return Ok(Engines::from(target)) };
+            let draft = ModelArgs { model: dir.clone(), ..a.model.clone() }.engine(Sampler::greedy, &a.precision);
+            let draft = draft.with_context(|| format!("loading the draft model {}", dir.display()))?;
+            if draft.device() != target.device() {
+                eprintln!("ferrum: the draft model has no room on the GPU, so it would not help; going on without it");
+                return Ok(Engines::from(target));
+            }
+            let draft = Some(Speculator::new(draft, &target, a.draft_tokens)?);
+            Ok(Engines { target, draft })
+        },
+        |engine, draft| {
             eprintln!("inference: {}", engine.device_description());
+            if let Some(draft) = draft {
+                eprintln!("draft model, for single requests: {}", draft.device_description());
+            }
             eprintln!(
                 "serving {model_name} ({} context, up to {} requests at once, {} tokens of KV-cache) at http://{addr}/v1",
                 engine.max_seq_len(),

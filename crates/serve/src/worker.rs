@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use ferrum_infer::chat::ChatTemplate;
+use ferrum_infer::speculative::Speculator;
 use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream, KV_PAGE};
 use ferrum_tensor::device::Device;
 
@@ -52,6 +53,9 @@ struct Task {
     usage: Usage,
     /// Most tokens to generate.
     budget: usize,
+    /// Whether a draft model may be used. Not if the client asked for a seed, since the output then
+    /// depends on measured times and on when other requests run.
+    speculate: bool,
     sampler: Sampler,
     utf8: Utf8Stream,
     stops: StopMatcher,
@@ -60,13 +64,30 @@ struct Task {
     since: Instant,
 }
 
+/// What a server runs: a model, and possibly a draft model that speeds it up.
+pub struct Engines {
+    /// The model that is served.
+    pub target: InferenceEngine,
+    /// Its draft model.
+    pub draft: Option<Speculator>,
+}
+
+impl From<InferenceEngine> for Engines {
+    fn from(target: InferenceEngine) -> Self {
+        Self { target, draft: None }
+    }
+}
+
 /// An engine, how to build it again, and the requests it works on.
 ///
 /// The engine is rebuilt when its GPU memory may have been lost (the system was suspended)
 /// and after a panic, which can leave it in any state.
 pub struct Worker<'a> {
-    build: Box<dyn FnMut() -> anyhow::Result<InferenceEngine> + 'a>,
+    build: Box<dyn FnMut() -> anyhow::Result<Engines> + 'a>,
     engine: Option<(InferenceEngine, SuspendClock)>,
+    draft: Option<Speculator>,
+    /// The generation that the draft follows, as its number among those admitted.
+    drafting: usize,
     template: Option<ChatTemplate>,
     defaults: SamplingDefaults,
     waiting: VecDeque<Job>,
@@ -80,6 +101,9 @@ pub struct Worker<'a> {
     /// How often a running request had to give up its cache.
     #[cfg(test)]
     pub preempted: usize,
+    /// Tokens that the draft proposed, and steps in which it could have.
+    #[cfg(test)]
+    pub drafted: (usize, usize),
     /// Makes the next step panic.
     #[cfg(test)]
     pub panic_next: bool,
@@ -93,25 +117,31 @@ impl<'a> Worker<'a> {
     /// number of requests to run at once; `None` takes [`DEFAULT_PARALLEL`] on a GPU and 1 on
     /// the CPU, where running several gains nothing. `kv_tokens` is the size of the KV-cache
     /// they share; `None` takes a whole context for each, or as many as fit in the GPU's memory.
-    pub fn new(
-        mut build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a,
+    pub fn new<E: Into<Engines>>(
+        mut build: impl FnMut() -> anyhow::Result<E> + 'a,
         template: &str,
         defaults: SamplingDefaults,
         parallel: Option<usize>,
         kv_tokens: Option<usize>,
     ) -> anyhow::Result<Self> {
         let clock = SuspendClock::new();
-        let mut engine = build()?;
+        let mut build = move || Ok(build()?.into());
+        let Engines { target: mut engine, draft } = build()?;
         let n = parallel.unwrap_or(if engine.device() == Device::Gpu { DEFAULT_PARALLEL } else { 1 });
         let context = engine.max_seq_len();
         let mut tokens = kv_tokens.unwrap_or(n * context);
+        // The draft first, so that the target's cache gets what is left.
+        let mut draft = draft.map(|d| d.with_sequences(n)).transpose()?;
         let engine = loop {
             match engine.with_kv_pool(n, tokens) {
                 Ok(e) => break e,
                 Err(e) if kv_tokens.is_none() && tokens > context => {
                     eprintln!("ferrum: no room for a KV-cache of {tokens} tokens ({e}); trying {}", tokens - context);
                     tokens -= context;
-                    engine = build()?;
+                    drop(draft.take());
+                    let again = build()?;
+                    engine = again.target;
+                    draft = again.draft.map(|d| d.with_sequences(n)).transpose()?;
                 }
                 Err(e) => return Err(e.context(format!("making a KV-cache of {tokens} tokens for {n} requests"))),
             }
@@ -120,6 +150,8 @@ impl<'a> Worker<'a> {
             build: Box::new(build),
             template: ChatTemplate::select(template, engine.tokenizer()).map_err(anyhow::Error::msg)?,
             engine: Some((engine, clock)),
+            draft,
+            drafting: 0,
             defaults,
             waiting: VecDeque::new(),
             tasks: (0..n).map(|_| None).collect(),
@@ -128,6 +160,8 @@ impl<'a> Worker<'a> {
             kv_tokens: tokens,
             #[cfg(test)]
             preempted: 0,
+            #[cfg(test)]
+            drafted: (0, 0),
             #[cfg(test)]
             panic_next: false,
             #[cfg(test)]
@@ -150,9 +184,21 @@ impl<'a> Worker<'a> {
         if self.engine.is_none() {
             // Watch from before the upload, so that a suspend during it counts.
             let clock = SuspendClock::new();
-            self.engine = Some(((self.build)()?.with_kv_pool(self.tasks.len(), self.kv_tokens)?, clock));
+            let n = self.tasks.len();
+            self.draft = None;
+            let Engines { target, draft } = (self.build)()?;
+            self.draft = draft.map(|d| d.with_sequences(n)).transpose()?;
+            self.drafting = 0;
+            self.engine = Some((target.with_kv_pool(n, self.kv_tokens)?, clock));
         }
         Ok(&mut self.engine.as_mut().expect("just built").0)
+    }
+
+    /// [`Self::engine`], and the draft model's if there is one.
+    pub fn engines(&mut self) -> anyhow::Result<(&InferenceEngine, Option<&InferenceEngine>)> {
+        self.engine()?;
+        let engine = &self.engine.as_ref().expect("just built").0;
+        Ok((engine, self.draft.as_ref().map(Speculator::draft)))
     }
 
     /// Drops an engine whose weights and KV-cache may be gone.
@@ -170,6 +216,7 @@ impl<'a> Worker<'a> {
         if lost {
             eprintln!("ferrum: the system was suspended, which can wipe GPU memory; loading the model again");
             self.engine = None;
+            self.draft = None;
             self.tasks.iter_mut().flatten().for_each(Task::lost_cache);
         }
     }
@@ -195,6 +242,7 @@ impl<'a> Worker<'a> {
             Err(_) => ApiError::new(500, "generation failed; see the server's log"),
         };
         self.engine = None;
+        self.draft = None;
         for task in self.tasks.iter_mut().filter_map(Option::take) {
             let _ = task.events.send(Event::Failed(failure.clone()));
         }
@@ -227,7 +275,8 @@ impl<'a> Worker<'a> {
         let ready = |i: usize| {
             // First, as it can need less room then, and the sequence it takes from may go.
             let shared = self.share(order[i]);
-            let ready = self.make_room(order[i], &order[i + 1..]);
+            let len = self.tasks[order[i]].as_ref().expect("has a task").tokens.len();
+            let ready = self.make_room(order[i], len, &order[i + 1..]);
             if shared && !ready {
                 self.keep_whole_pages(order[i]);
             }
@@ -235,6 +284,12 @@ impl<'a> Worker<'a> {
         };
         let ready = (0..order.len()).map(ready).take_while(|&r| r).count();
         order.truncate(ready);
+
+        // With a single request, a draft model can help. Several already share the cost of
+        // reading the weights, and checking proposals for each would take that away again.
+        if self.draft.is_some() && self.tasks.iter().flatten().count() == 1 && self.speculate(order[0]) {
+            return Ok(());
+        }
         let engine = &mut self.engine.as_mut().expect("just built").0;
 
         // The sequences with one token left take it in one pass.
@@ -272,6 +327,46 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Generates one or more tokens for the task on `s`, the only one, with the draft model.
+    /// Returns `false`, and does nothing, if the task is not past its prompt or does not want this.
+    fn speculate(&mut self, s: usize) -> bool {
+        let task = self.tasks[s].as_ref().expect("has a task");
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        engine.select(s);
+        let known = task.tokens.len();
+        if !task.speculate || engine.pos() + 1 != known {
+            return false;
+        }
+        let most = self.draft.as_ref().expect("there is a draft").most();
+        let end = known + task.budget - task.usage.completion;
+        // Nobody else runs, so this can only cost idle conversations their caches.
+        assert!(self.make_room(s, (known + most).min(end - 1), &[]), "the cache holds a whole context");
+
+        let task = self.tasks[s].as_mut().expect("has a task");
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let draft = self.draft.as_mut().expect("there is a draft");
+        if std::mem::replace(&mut self.drafting, self.last_used[s]) != self.last_used[s] {
+            draft.start(s, &task.tokens);
+        }
+        #[cfg(test)]
+        let before = draft.stats().drafted;
+        draft.round(engine, &mut task.sampler, &mut task.tokens, end);
+        #[cfg(test)]
+        {
+            self.drafted = (self.drafted.0 + draft.stats().drafted - before, self.drafted.1 + 1);
+        }
+        let new = task.tokens.split_off(known);
+        // The system may have been suspended during the round, and the tokens be garbage.
+        self.drop_if_lost();
+        let Some((engine, _)) = &self.engine else { return true };
+        let task = self.tasks[s].as_mut().expect("has a task");
+        // A prompt that was cached up to its last token comes here directly.
+        if !task.report_start() || !new.into_iter().all(|t| task.accept(t, engine)) {
+            self.tasks[s] = None;
+        }
+        true
     }
 
     /// If another sequence has cached more of the beginning of the tokens of the task on `s` than
@@ -320,7 +415,7 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Takes the KV-cache pages for all tokens of the task on sequence `s`. If there are too few,
+    /// Takes the KV-cache pages for `len` tokens of the task on sequence `s`. If there are too few,
     /// first the conversations of free sequences lose theirs, the one not used for the longest
     /// time first, and then the `younger` tasks, the youngest first. Such a task processes its
     /// tokens again once there is room. Returns `false`, and takes nothing from anyone, if
@@ -328,9 +423,8 @@ impl<'a> Worker<'a> {
     ///
     /// The cache holds at least one whole context, so there is always room for the oldest
     /// task, and every task gets to be the oldest.
-    fn make_room(&mut self, s: usize, younger: &[usize]) -> bool {
+    fn make_room(&mut self, s: usize, len: usize, younger: &[usize]) -> bool {
         let engine = &mut self.engine.as_mut().expect("there is an engine").0;
-        let len = self.tasks[s].as_ref().expect("has a task").tokens.len();
         engine.select(s);
         if engine.reserve(len) {
             return true;
@@ -383,13 +477,15 @@ impl<'a> Worker<'a> {
         let room = engine.max_seq_len() - tokens.len();
         self.admitted += 1;
         self.last_used[sequence] = self.admitted;
+        let temperature = req.temperature.unwrap_or(d.temperature);
         self.tasks[sequence] = Some(Task {
+            speculate: req.seed.is_none() || temperature <= 0.0,
             events: job.events.clone(),
             usage: Usage { prompt: tokens.len(), cached, completion: 0 },
             tokens,
             budget: req.max_tokens.map_or(room, |m| m.min(room)),
             sampler: Sampler::new(
-                req.temperature.unwrap_or(d.temperature),
+                temperature,
                 req.top_k.unwrap_or(d.top_k),
                 req.top_p.unwrap_or(d.top_p),
                 req.seed.unwrap_or_else(rand::random),
@@ -462,14 +558,25 @@ impl Task {
         }
     }
 
+    /// Reports that the prompt has been processed, the first time. Returns whether the client is
+    /// still there.
+    fn report_start(&mut self) -> bool {
+        // Sending fails when the client has disconnected; nobody needs the rest then.
+        std::mem::replace(&mut self.started, true) || self.events.send(Event::Started).is_ok()
+    }
+
     /// Samples a token from the selected sequence's logits and reports the text. Returns
     /// whether the generation goes on.
     fn sample(&mut self, engine: &InferenceEngine) -> bool {
-        // Sending fails when the client has disconnected; nobody needs the rest then.
-        if !std::mem::replace(&mut self.started, true) && self.events.send(Event::Started).is_err() {
+        if !self.report_start() {
             return false;
         }
         let next = self.sampler.sample(engine.logits());
+        self.accept(next, engine)
+    }
+
+    /// Adds a generated token and reports its text. Returns whether the generation goes on.
+    fn accept(&mut self, next: u32, engine: &InferenceEngine) -> bool {
         if engine.tokenizer().stop_ids().contains(&next) {
             self.finish(FinishReason::Stop);
             return false;
