@@ -303,28 +303,27 @@ except for the last 64 tokens, which are decoded greedily. TTFT is the time to r
 
 **GPU, Llama 3.2 1B, q8 weights:**
 
-| Context | KV format | KV-cache | TTFT, one token per workgroup | TTFT, tiled | Decode |
-| --- | --- | --- | --- | --- | --- |
-| 512 | f32 | 32 MiB | 1.00 s | 0.79 s | 59.0 tok/s |
-| 512 | q8 | 8.5 MiB | 0.93 s | 0.78 s | |
-| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 51.7 tok/s |
-| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | |
-| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 44.4 tok/s |
-| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 46.6 tok/s |
-| 8192 | f16 | 256 MiB | | 18.1 s | |
-| 16384 | f16 | 512 MiB | | 44.5 s | 31.2 tok/s |
+| Context | KV format | KV-cache | TTFT, one token per workgroup | TTFT, tiled attention | TTFT, faster products | Decode |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 | f16 | 16 MiB | | | 0.38 s | 60.8 tok/s |
+| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 1.90 s | 51.9 tok/s |
+| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | 1.89 s | 53.1 tok/s |
+| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 4.41 s | 44.1 tok/s |
+| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 4.31 s | 48.0 tok/s |
+| 8192 | f16 | 256 MiB | | 18.1 s | 10.8 s | 40.8 tok/s |
+| 16384 | f16 | 512 MiB | | 44.5 s | 29.7 s | 30.9 tok/s |
 
-(Means of two runs up to 4,096, one run above. Decode is with the kernel of §1 for single tokens,
-not measured again in every row.) Qwen2.5-0.5B, q8 weights and an f16 cache, at
-4,096: 15.1 s before, 3.42 s now.
+(The last two columns are from one run.) The products with the weights are described in
+[docs/07](07-gpu-backend.md) §6. Qwen2.5-0.5B, q8 weights and an f16 cache, at 4,096: 15.1 s, then
+3.42 s, now 2.09 s.
 
 The KV format hardly changes the prompt's time. At a 40,960-token context the f32 cache (2.5 GiB)
 does not fit beside the weights and loading fails with an out-of-memory error. The f16
 (1,280 MiB) and q8 (680 MiB) caches load and run.
 
-**Prompts.** From 2,048 to 4,096 tokens, TTFT now grows 2.2×, where it grew 3.2× with one
-workgroup per token: attention no longer dominates, and most of the rest is products with the
-weights, which grow linearly.
+**Prompts.** From 2,048 to 4,096 tokens, TTFT grows 2.3×, where it grew 3.2× with one
+workgroup per token: most of the time goes to products with the weights, which grow linearly. Above
+that attention takes over: at 16,384 tokens it is about half of the time.
 
 **Decode.** The kernel of §1 keeps more of the speed as the context grows (Llama 3.2 1B with q8
 weights; Qwen2.5 0.5B with f16 weights):

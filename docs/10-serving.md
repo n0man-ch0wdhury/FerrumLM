@@ -136,13 +136,14 @@ Measured over HTTP on an RTX 2050, with the draft length chosen by the engine:
 | Prompts of 3,100 and 3,600 tokens, 200 tokens | 37, 35 | 37, 35 |
 | Four requests together, total | 145 | 145 |
 
-The greedy texts of the single requests are the same in both.
+The greedy texts of the single requests are the same in both. The first token of the two long prompts
+comes after 5.3 and 6.3 s.
 
-* **Long prompts.** The draft has to process the prompt as well, about 1.3 s for 3,500 tokens. A short answer would
+* **Long prompts.** The draft has to process the prompt as well, about 1 s for 3,500 tokens. A short answer would
   end before that pays. So the draft starts only once the answer has one token for every 8 that the
   draft is behind (at once if that is 64 or fewer). It keeps its own cache of each conversation, so
   later turns start quickly. The worst case is an answer that ends just after the draft has caught up:
-  with 3,100 tokens of prompt and 480 of output, decoding was 10% slower (32.5 against 36.1 tok/s).
+  with 3,100 tokens of prompt and 480 of output, decoding was 7% slower (33.4 against 36.1 tok/s).
 * **Seeds.** Whether the draft is used depends on measured times and on other requests, and it changes
   how random numbers are used. A request with a `seed` and a temperature above 0 therefore runs
   without the draft.
@@ -202,7 +203,8 @@ Four chats sent together, each with another question about the same text of 1,60
 | Llama 3.2 1B, q8 | 16.6 s | 4.0 s | 15.9 s → 3.1 s |
 | SmolLM2 1.7B, q8 | 29.9 s | 7.3 s | 29.4 s → 6.0 s |
 
-The outputs are the same in both. The prompts also need less memory: Llama runs all four as fast
+The times are from before the faster products with the weights ([docs/07](07-gpu-backend.md) §6), which
+halve the part for the prompt. The outputs are the same in both. The prompts also need less memory: Llama runs all four as fast
 with `--kv-tokens 4096`, although they have 6,400 tokens in total.
 
 `cached_tokens` and the response time tell a client whether someone else has recently sent the same
