@@ -22,6 +22,15 @@ type Distribution = Vec<(u32, f32)>;
 /// takes in one tile.
 const LOOK_BACK: usize = 64;
 
+/// Most tokens the draft catches up with between two passes of the target, so that a long prompt
+/// does not hold up the output. The target decodes alone meanwhile.
+const CATCH_UP: usize = 256;
+
+/// The draft catches up with more than [`LOOK_BACK`] tokens only after the generation has got one
+/// token for this many of them. A short answer to a long prompt would end before the draft has
+/// made up for processing the prompt.
+const CATCH_UP_PER_TOKEN: usize = 8;
+
 /// Largest number of draft tokens per round.
 pub const MAX_DRAFT_TOKENS: usize = 16;
 
@@ -45,11 +54,13 @@ impl SpeculativeStats {
     }
 }
 
-/// A target model and the draft model that speeds it up.
-pub struct SpeculativeDecoder {
-    target: InferenceEngine,
+/// A draft model that proposes tokens for a target, which stays with the caller.
+///
+/// A generation is a list of tokens of which the target has cached all but the last.
+/// [`Self::round`] adds to it. Rounds and plain decode steps can be mixed freely, as the draft
+/// catches up with what it has not seen.
+pub struct Speculator {
     draft: InferenceEngine,
-    sampler: Sampler,
     /// Proposals per round, or `None` to choose while generating.
     k: Option<usize>,
     length: DraftLength,
@@ -63,22 +74,17 @@ pub struct SpeculativeDecoder {
     /// Dense scratch `[V]`, all zero between uses.
     dense: Vec<f32>,
     stats: SpeculativeStats,
+    /// Tokens at the start of the generation.
+    started_at: usize,
+    /// When each of the draft's sequences was last followed, as a count of generations.
+    last_used: Vec<usize>,
+    generations: usize,
 }
 
-impl SpeculativeDecoder {
-    /// Pairs `target` with `draft`, which proposes `k` tokens per round. Both must use the
-    /// same vocabulary. `sampler` serves both; the engines' own samplers are not used.
-    ///
-    /// With `None`, the number is chosen while generating, from the measured times and the share
-    /// of accepted proposals, and the draft is not used where plain decoding is faster. The
-    /// output has the same distribution. But since times vary, sampling with the same seed can
-    /// then give another text each time.
-    pub fn new(
-        target: InferenceEngine,
-        draft: InferenceEngine,
-        sampler: Sampler,
-        k: Option<usize>,
-    ) -> anyhow::Result<Self> {
+impl Speculator {
+    /// Makes `draft` propose `k` tokens per round for `target`, which must have the same
+    /// vocabulary. `None` chooses the number as [`SpeculativeDecoder::new`] describes.
+    pub fn new(draft: InferenceEngine, target: &InferenceEngine, k: Option<usize>) -> anyhow::Result<Self> {
         let most = k.unwrap_or(MAX_ADAPTIVE);
         ensure!((1..=MAX_DRAFT_TOKENS).contains(&most), "draft tokens must be 1 to {MAX_DRAFT_TOKENS}, not {most}");
         let (t, d) = (target.tokenizer(), draft.tokenizer());
@@ -97,18 +103,23 @@ impl SpeculativeDecoder {
             p: Vec::new(),
             dense: vec![0.0; vocab],
             stats: SpeculativeStats::default(),
-            target,
+            started_at: 0,
+            last_used: vec![0; draft.sequences()],
+            generations: 0,
             draft,
-            sampler,
             k,
             length: DraftLength::new(),
             plain: Vec::new(),
         })
     }
 
-    /// The target model's engine.
-    pub fn target(&self) -> &InferenceEngine {
-        &self.target
+    /// Gives the draft `n` sequences, which share a KV-cache of one context on a GPU. A
+    /// generation takes what it needs from those followed the longest time ago.
+    pub fn with_sequences(mut self, n: usize) -> anyhow::Result<Self> {
+        let context = self.draft.max_seq_len();
+        self.draft = self.draft.with_kv_pool(n, context)?;
+        self.last_used = vec![0; n];
+        Ok(self)
     }
 
     /// The draft model's engine.
@@ -116,68 +127,46 @@ impl SpeculativeDecoder {
         &self.draft
     }
 
-    /// Statistics of the last generation.
+    /// Most tokens that a round proposes.
+    pub fn most(&self) -> usize {
+        self.q.len()
+    }
+
+    /// Statistics since the last [`Self::start`].
     pub fn stats(&self) -> SpeculativeStats {
         self.stats
     }
 
-    /// Generates like [`InferenceEngine::generate_stream`], with the target's output.
-    pub fn generate_stream(
-        &mut self,
-        prompt: &str,
-        max_tokens: usize,
-        mut callback: impl FnMut(&str),
-    ) -> GenerationStats {
+    /// Begins a generation on the draft's `sequence`, which keeps what it has cached of `tokens`.
+    pub fn start(&mut self, sequence: usize, tokens: &[u32]) {
         self.stats = SpeculativeStats::default();
         self.length = DraftLength::new();
         self.plain.clear();
-        let context = self.target.max_seq_len().min(self.draft.max_seq_len());
-        let mut tokens = self.target.tokenizer().encode(prompt, true, false);
-        truncate_prompt(&mut tokens, context.saturating_sub(1).max(1), self.target.tokenizer().bos_id());
-        let prompt_tokens = tokens.len();
-        assert!(prompt_tokens > 0, "prefill needs at least one token");
-        let mut utf8 = Utf8Stream::with_capacity(self.target.longest_token + 4);
+        self.started_at = tokens.len();
+        self.generations += 1;
+        self.last_used[sequence] = self.generations;
+        self.draft.select(sequence);
+        let cached = self.draft.history().iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        self.draft.rewind(cached.min(tokens.len().saturating_sub(1)));
+    }
 
-        // Both caches hold a prefix of `tokens`, and never its last token: each round runs
-        // that one, so its logits come with those of the proposals.
-        let t0 = Instant::now();
-        for engine in [&mut self.target, &mut self.draft] {
-            match &tokens[..prompt_tokens - 1] {
-                [] => engine.rewind(0),
-                rest => {
-                    engine.prefill_into(rest);
-                }
+    /// Makes sure that the draft has KV-cache for `len` tokens of the current generation.
+    fn make_room(&mut self, len: usize) {
+        if self.draft.reserve(len) {
+            return;
+        }
+        let current = self.last_used.iter().position(|&u| u == self.generations).expect("a generation was started");
+        let mut others: Vec<usize> = (0..self.last_used.len()).filter(|&s| s != current).collect();
+        others.sort_by_key(|&s| self.last_used[s]);
+        for other in others {
+            self.draft.select(other);
+            self.draft.rewind(0);
+            self.draft.select(current);
+            if self.draft.reserve(len) {
+                return;
             }
         }
-        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        let t1 = Instant::now();
-        // The last token may fall on the position after the context, as it never runs.
-        let end = (prompt_tokens + max_tokens).min(context + 1);
-        let mut stopped_on_eos = false;
-        while tokens.len() < end && !stopped_on_eos {
-            let first_new = tokens.len();
-            if self.k.is_none() && self.length.look_is_due() {
-                self.look_back(&tokens);
-            }
-            self.round(&mut tokens, end);
-            for i in first_new..tokens.len() {
-                if self.target.tokenizer().stop_ids().contains(&tokens[i]) {
-                    tokens.truncate(i);
-                    stopped_on_eos = true;
-                    break;
-                }
-                utf8.push(self.target.tokenizer().token_bytes(tokens[i]), &mut callback);
-            }
-        }
-        utf8.finish(&mut callback);
-        GenerationStats {
-            prompt_tokens,
-            generated_tokens: tokens.len() - prompt_tokens,
-            prefill_ms,
-            decode_ms: t1.elapsed().as_secs_f64() * 1e3,
-            stopped_on_eos,
-        }
+        unreachable!("the draft's KV-cache holds a whole context");
     }
 
     /// Lets the draft catch up with `tokens` after rounds without it, and estimates from this how
@@ -185,8 +174,9 @@ impl SpeculativeDecoder {
     ///
     /// A proposal is accepted with probability `sum(min(p, q))`. The mean of `min(1, q/p)` over
     /// tokens drawn from `p` is an estimate of that without bias.
-    fn look_back(&mut self, tokens: &[u32]) {
-        let Self { draft, sampler, logits, q, length, plain, .. } = self;
+    fn look_back(&mut self, sampler: &mut Sampler, tokens: &[u32]) {
+        self.make_room(tokens.len() - 1);
+        let Self { draft, logits, q, length, plain, .. } = self;
         let vocab = draft.config().vocab_size;
         let new = &tokens[draft.pos()..tokens.len() - 1];
         let (before, last) = new.split_at(new.len().saturating_sub(LOOK_BACK));
@@ -206,13 +196,47 @@ impl SpeculativeDecoder {
         plain.clear();
     }
 
-    /// Runs `k` proposals through both models. Adds between 1 and `k + 1` tokens to `tokens`, which grows to `end` at most.
-    fn round(&mut self, tokens: &mut Vec<u32>, end: usize) {
-        let Self { target, draft, sampler, logits, q, p, dense, stats, length, plain, .. } = self;
-        let vocab = target.config().vocab_size;
+    /// The number of proposals for the next round of at most `room`, after what the draft has to
+    /// do before it.
+    fn plan(&mut self, sampler: &mut Sampler, tokens: &[u32], room: usize) -> usize {
+        let (known, context) = (tokens.len(), self.draft.max_seq_len());
+        if known > context {
+            return 0; // the draft has no room for the last token
+        }
+        let behind = known - 1 - self.draft.pos();
+        if behind > LOOK_BACK && behind > CATCH_UP_PER_TOKEN * (known - self.started_at) {
+            return 0;
+        }
+        if behind > CATCH_UP {
+            let from = self.draft.pos();
+            self.make_room(from + CATCH_UP);
+            self.draft.extend(&tokens[from..from + CATCH_UP]);
+            return 0;
+        }
+        if self.k.is_none() && behind > 0 && self.length.look_is_due() {
+            self.look_back(sampler, tokens);
+        }
+        // Of `k` proposals, the last one does not run in the draft.
+        let k = self.k.unwrap_or_else(|| self.length.next()).min(room).min(context + 1 - known);
+        if k > 0 {
+            self.make_room(known + k - 1);
+        }
+        k
+    }
+
+    /// Lets the draft propose some tokens and `target` check them in one pass. Adds between 1 and
+    /// [`Self::most`]` + 1` tokens to `tokens`, which grows to `end` at most.
+    ///
+    /// The target's selected sequence must have cached all of `tokens` but the last, and needs
+    /// room for `tokens.len() + most()` tokens or `end - 1`. Afterwards it has again cached all
+    /// but the last.
+    pub fn round(&mut self, target: &mut InferenceEngine, sampler: &mut Sampler, tokens: &mut Vec<u32>, end: usize) {
         let known = tokens.len();
+        assert!(target.pos() + 1 == known && known < end, "the target must have cached all tokens but the last");
         // The round also yields one token of the target's own.
-        let k = self.k.unwrap_or_else(|| length.next()).min(end - known - 1);
+        let k = self.plan(sampler, tokens, end - known - 1);
+        let Self { draft, logits, q, p, dense, stats, length, plain, .. } = self;
+        let vocab = target.config().vocab_size;
 
         if k > 0 {
             plain.clear(); // the draft catches up now
@@ -267,6 +291,102 @@ impl SpeculativeDecoder {
         // Drop the rejected proposals. The newest token has not run in either model.
         for engine in [target, draft] {
             engine.rewind(engine.pos().min(tokens.len() - 1));
+        }
+    }
+}
+
+/// A target model and the draft model that speeds it up.
+pub struct SpeculativeDecoder {
+    target: InferenceEngine,
+    sampler: Sampler,
+    speculator: Speculator,
+}
+
+impl SpeculativeDecoder {
+    /// Pairs `target` with `draft`, which proposes `k` tokens per round. Both must use the
+    /// same vocabulary. `sampler` serves both; the engines' own samplers are not used.
+    ///
+    /// With `None`, the number is chosen while generating, from the measured times and the share
+    /// of accepted proposals, and the draft is not used where plain decoding is faster. The
+    /// output has the same distribution. But since times vary, sampling with the same seed can
+    /// then give another text each time.
+    pub fn new(
+        target: InferenceEngine,
+        draft: InferenceEngine,
+        sampler: Sampler,
+        k: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let speculator = Speculator::new(draft, &target, k)?;
+        Ok(Self { target, sampler, speculator })
+    }
+
+    /// The target model's engine.
+    pub fn target(&self) -> &InferenceEngine {
+        &self.target
+    }
+
+    /// The draft model's engine.
+    pub fn draft(&self) -> &InferenceEngine {
+        self.speculator.draft()
+    }
+
+    /// Statistics of the last generation.
+    pub fn stats(&self) -> SpeculativeStats {
+        self.speculator.stats()
+    }
+
+    /// Generates like [`InferenceEngine::generate_stream`], with the target's output.
+    pub fn generate_stream(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        mut callback: impl FnMut(&str),
+    ) -> GenerationStats {
+        let Self { target, sampler, speculator } = self;
+        let context = target.max_seq_len().min(speculator.draft.max_seq_len());
+        let mut tokens = target.tokenizer().encode(prompt, true, false);
+        truncate_prompt(&mut tokens, context.saturating_sub(1).max(1), target.tokenizer().bos_id());
+        let prompt_tokens = tokens.len();
+        assert!(prompt_tokens > 0, "prefill needs at least one token");
+        let mut utf8 = Utf8Stream::with_capacity(target.longest_token + 4);
+
+        // Both caches hold a prefix of `tokens`, and never its last token: each round runs
+        // that one, so its logits come with those of the proposals.
+        let t0 = Instant::now();
+        speculator.start(0, &[]);
+        for engine in [&mut *target, &mut speculator.draft] {
+            match &tokens[..prompt_tokens - 1] {
+                [] => engine.rewind(0),
+                rest => {
+                    engine.prefill_into(rest);
+                }
+            }
+        }
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        // The last token may fall on the position after the context, as it never runs.
+        let end = (prompt_tokens + max_tokens).min(context + 1);
+        let mut stopped_on_eos = false;
+        while tokens.len() < end && !stopped_on_eos {
+            let first_new = tokens.len();
+            speculator.round(target, sampler, &mut tokens, end);
+            for i in first_new..tokens.len() {
+                if target.tokenizer().stop_ids().contains(&tokens[i]) {
+                    tokens.truncate(i);
+                    stopped_on_eos = true;
+                    break;
+                }
+                utf8.push(target.tokenizer().token_bytes(tokens[i]), &mut callback);
+            }
+        }
+        utf8.finish(&mut callback);
+        GenerationStats {
+            prompt_tokens,
+            generated_tokens: tokens.len() - prompt_tokens,
+            prefill_ms,
+            decode_ms: t1.elapsed().as_secs_f64() * 1e3,
+            stopped_on_eos,
         }
     }
 }
@@ -438,6 +558,70 @@ mod tests {
         let tv: usize = keys.iter().map(|k| count(&a, k).abs_diff(count(&b, k))).sum();
         assert!((tv as f64) / (2.0 * n as f64) < 0.06, "k = {k:?}: {}", tv as f64 / (2.0 * n as f64));
         assert!(spec.stats().rounds > 0);
+    }
+
+    /// Three conversations in turn, whose prompts are too long for the draft to catch up with at
+    /// once and too many for its KV-cache. Now and then the target goes on without a round.
+    #[test]
+    fn rounds_continue_any_generation() {
+        let cfg = ModelConfig { max_seq_len: 1500, ..ModelConfig::tiny_test() };
+        let on = |device, seed, context| {
+            let cfg = ModelConfig { max_seq_len: context, ..cfg.clone() };
+            let (model, tok) = (FerrumForCausalLM::new(cfg, seed).unwrap(), ByteLevelBpeTokenizer::new());
+            InferenceEngine::on_device_with(model, tok, Sampler::greedy(), device, GpuWeights::F32)
+        };
+        let gpu = device::gpu_for_test("speculation on several sequences");
+        for device in [Device::Cpu].into_iter().chain(gpu.then_some(Device::Gpu)) {
+            // The draft's context is shorter, and ends during the last turn.
+            for (seed, k) in [(1, Some(4)), (2, Some(3)), (1, None), (2, None)] {
+                let mut target = on(device, 1, 1500).with_sequences(3).unwrap();
+                let mut spec = Speculator::new(on(device, seed, 1300), &target, k).unwrap().with_sequences(3).unwrap();
+                let mut sampler = Sampler::greedy();
+                let mut texts: Vec<Vec<u32>> =
+                    (0..3).map(|s| (0..700 + 10 * s).map(|i| 5 + (i * (7 + s) % 90) as u32).collect()).collect();
+                for turn in 0..2 {
+                    for (s, tokens) in texts.iter_mut().enumerate() {
+                        target.select(s);
+                        let last = tokens.len() - 1;
+                        target.extend(&tokens[target.pos()..last]);
+                        spec.start(s, tokens);
+                        let (first, end) = (tokens.len(), tokens.len() + [150, 510][turn]);
+                        let mut steps = 0;
+                        while tokens.len() < end {
+                            steps += 1;
+                            if steps % 7 == 0 {
+                                target.extend(&tokens[target.pos()..]);
+                                tokens.push(crate::argmax(target.logits()));
+                            } else {
+                                spec.round(&mut target, &mut sampler, tokens, end);
+                            }
+                            assert_eq!(target.history(), &tokens[..tokens.len() - 1]);
+                        }
+                        assert_eq!(tokens.len(), end);
+                        let stats = spec.stats();
+                        assert!(stats.drafted > 0 && stats.plain_rounds > 0, "{stats:?}");
+                        assert!(seed != 1 || stats.accepted == stats.drafted, "{stats:?}");
+                        // What was generated is the target's choice at every position.
+                        let mut plain = on(Device::Cpu, 1, 1500);
+                        let mut rows = vec![0.0; (end - first) * plain.config().vocab_size];
+                        plain.extend(&tokens[..first - 1]);
+                        for (part, rows) in
+                            tokens[first - 1..end - 1].chunks(512).zip(rows.chunks_mut(512 * plain.config().vocab_size))
+                        {
+                            plain.extend_into(part, rows);
+                        }
+                        for (i, row) in rows.chunks(plain.config().vocab_size).enumerate() {
+                            let (got, best) = (row[tokens[first + i] as usize], row[crate::argmax(row) as usize]);
+                            assert!(
+                                best - got < 1e-3,
+                                "{device:?}, draft {seed}, k = {k:?}, token {i}: {got} < {best}"
+                            );
+                        }
+                        tokens.extend([9, 8, 7]); // the next message
+                    }
+                }
+            }
+        }
     }
 
     #[test]
