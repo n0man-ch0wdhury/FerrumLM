@@ -2,19 +2,21 @@
 // `attention` in attention.wgsl, but 64 query tokens share every key and value that is read.
 //
 // Workgroup (h, b) handles query head h of new tokens 64b..64b+64 against the cache, in
-// tiles of 64 keys. A tile is two matrix products of the shape matmul.wgsl computes:
-//   scores  S[64 q, 64 keys] = Q · K^T   16 dimensions at a time
-//   output  O[64 q, d_head] += P · V     16 keys at a time, P = exp(S - max)
-// Each of the 16×16 lanes holds a 4×4 block of S (queries 4·y.., keys 4·x..) and one of O
-// (queries 4·y.., dimensions 4·x..) in registers, hence d_head <= 64. In between, each query
-// row takes its online softmax step: the running max m and sum l, with the output rescaled by
-// exp(m_old - m_new). Keys after a query's own position are masked.
+// tiles of 128 keys. A tile is two matrix products of the shape matmul_weights.wgsl computes:
+//   scores  S[64 q, 128 keys] = Q · K^T   16 dimensions at a time
+//   output  O[64 q, d_head] += P · V      P = exp(S - max)
+// Each of the 32×8 lanes holds an 8×4 block of S (queries 8·y.., keys 4·x..) in registers, and
+// one of O (queries 8·y.., dimensions 4·(x % 16)..), hence d_head <= 64. For O the tile is split:
+// lanes x < 16 add up its first 64 keys and the others the rest, 16 keys at a time each, and
+// only at the end are the two halves put together. In between, each query takes its online
+// softmax step: the running max m and sum l, with the output rescaled by exp(m_old - m_new).
+// Keys after a query's own position are masked.
 //
 // The tokens are consecutive ones of a single sequence. A tile lies within one page of the
-// cache, as a page holds four.
+// cache, as a page holds two.
 //
 // `load4_k`/`load4_v` come from kv.rs: four adjacent values of a cache row.
-// Workgroup memory: 12 KiB, within the 16 KiB every WebGPU device has.
+// Workgroup memory: 16 KiB, all that every WebGPU device has.
 
 struct Params {
     unused: u32, n_q_heads: u32, n_kv_heads: u32, d_head: u32,
@@ -34,154 +36,245 @@ struct Params {
 
 //{{LOADERS}}
 
-const ROWS: u32 = 64u; // queries per workgroup, and keys per tile
+const QUERIES: u32 = 64u; // per workgroup
+const KEYS: u32 = 128u; // per tile
 const NONE: f32 = -3.0e38;
 
 // The left operand of the current slice: Q [64 queries][4 groups of 4 dimensions], then P
-// [16 keys][16 groups of 4 queries].
-var<workgroup> left: array<vec4<f32>, 256>;
-// The right operand: K [64 keys][4 groups of 4 dimensions], then V [16 keys][16 groups].
-var<workgroup> right: array<vec4<f32>, 256>;
-// Partial maxima and sums, [16 query groups][16 lanes].
-var<workgroup> part: array<vec4<f32>, 256>;
+// [64 queries][2 halves][4 groups of 4 keys]. In between, partial maxima and sums.
+var<workgroup> left: array<vec4<f32>, 512>;
+// The right operand: K [128 keys][4 groups of 4 dimensions], then V [2 halves][16 keys][16 groups].
+var<workgroup> right: array<vec4<f32>, 512>;
 
-fn row_max(y: u32) -> vec4<f32> {
-    var m = part[y * 16u];
-    for (var x = 1u; x < 16u; x++) {
-        m = max(m, part[y * 16u + x]);
+// A value for each of a lane's 8 queries.
+struct Rows { lo: vec4<f32>, hi: vec4<f32> }
+
+// The maxima (or sums) over the 32 lanes of row y of what each passes. Half of the lanes reduce
+// 4 lanes each, and then all read these 8 results.
+fn reduce(x: u32, y: u32, v: Rows, maximum: bool) -> Rows {
+    let base = y * 64u;
+    left[base + x * 2u] = v.lo;
+    left[base + x * 2u + 1u] = v.hi;
+    workgroupBarrier();
+    if (x < 16u) {
+        let at = base + (x / 2u) * 8u + x % 2u;
+        let a = left[at];
+        let b = left[at + 2u];
+        let c = left[at + 4u];
+        let d = left[at + 6u];
+        right[y * 16u + x] = select(a + b + c + d, max(max(a, b), max(c, d)), maximum);
     }
-    return m;
+    workgroupBarrier();
+    var r = Rows(right[y * 16u], right[y * 16u + 1u]);
+    for (var i = 1u; i < 8u; i++) {
+        let lo = right[y * 16u + i * 2u];
+        let hi = right[y * 16u + i * 2u + 1u];
+        r.lo = select(r.lo + lo, max(r.lo, lo), maximum);
+        r.hi = select(r.hi + hi, max(r.hi, hi), maximum);
+    }
+    workgroupBarrier();
+    return r;
 }
 
-fn row_sum(y: u32) -> vec4<f32> {
-    var s = part[y * 16u];
-    for (var x = 1u; x < 16u; x++) {
-        s += part[y * 16u + x];
-    }
-    return s;
+fn hmax(v: vec4<f32>) -> f32 {
+    return max(max(v.x, v.y), max(v.z, v.w));
 }
 
-@compute @workgroup_size(16, 16, 1)
+fn hsum(v: vec4<f32>) -> f32 {
+    return v.x + v.y + v.z + v.w;
+}
+
+// acc + a · [v0, v1, v2, v3]
+fn add(acc: vec4<f32>, a: vec4<f32>, v0: vec4<f32>, v1: vec4<f32>, v2: vec4<f32>, v3: vec4<f32>) -> vec4<f32> {
+    let one = fma(vec4<f32>(a.x), v0, acc);
+    let two = fma(vec4<f32>(a.y), v1, one);
+    let three = fma(vec4<f32>(a.z), v2, two);
+    return fma(vec4<f32>(a.w), v3, three);
+}
+
+// Four scaled values of the query of new token t in head h, 0 past the last token.
+fn query(t: u32, h: u32, g: u32) -> vec4<f32> {
+    if (t >= p.n || g >= p.d_head / 4u) {
+        return vec4<f32>(0.0);
+    }
+    let i = (t * p.n_q_heads + h) * p.d_head + g * 4u;
+    return vec4<f32>(at_q[i], at_q[i + 1u], at_q[i + 2u], at_q[i + 3u]) * p.scale;
+}
+
+@compute @workgroup_size(32, 8, 1)
 fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let x = lid.x;
     let y = lid.y;
-    let li = y * 16u + x;
+    let li = y * 32u + x;
     let h = wg.x;
-    let t0 = wg.y * ROWS;
+    let t0 = wg.y * QUERIES;
     let dh = p.d_head;
     let groups = dh / 4u;
     let kvd = p.n_kv_heads * dh;
     let head = (h / (p.n_q_heads / p.n_kv_heads)) * dh;
-    // Positions of this lane's four queries, and the keys the last query of the block sees.
+    // Position of this lane's first query, and the keys the last query of the block sees.
     let start_pos = kv_tokens[0].x;
     let pages = kv_tokens[0].z;
-    let pos = vec4<u32>(start_pos + t0 + y * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
-    let len = start_pos + min(t0 + ROWS, p.n);
+    let pos = start_pos + t0 + y * 8u;
+    let len = start_pos + min(t0 + QUERIES, p.n);
+    let half = x / 16u;
+    let og = x % 16u;
 
-    var m = vec4<f32>(NONE);
-    var l = vec4<f32>(0.0);
-    // Named vectors, not arrays: arrays indexed by a loop variable leave registers.
+    var m = Rows(vec4<f32>(NONE), vec4<f32>(NONE));
+    var l = Rows(vec4<f32>(0.0), vec4<f32>(0.0));
+    // One vector per query. Named, not arrays: arrays indexed by a loop variable leave registers.
     var o0 = vec4<f32>(0.0);
     var o1 = vec4<f32>(0.0);
     var o2 = vec4<f32>(0.0);
     var o3 = vec4<f32>(0.0);
-    for (var s0 = 0u; s0 < len; s0 += ROWS) {
-        let tile = kv_pages[pages + s0 / 256u] * 256u + s0 % 256u;
-        // Scores: s_j holds key s0 + 4x + j against the four queries.
-        var s_0 = vec4<f32>(0.0);
-        var s_1 = vec4<f32>(0.0);
-        var s_2 = vec4<f32>(0.0);
-        var s_3 = vec4<f32>(0.0);
+    var o4 = vec4<f32>(0.0);
+    var o5 = vec4<f32>(0.0);
+    var o6 = vec4<f32>(0.0);
+    var o7 = vec4<f32>(0.0);
+    for (var tile = 0u; tile < len; tile += KEYS) {
+        let rows = kv_pages[pages + tile / 256u] * 256u + tile % 256u;
+        // Scores: s_i holds query i of the lane against its four keys.
+        var s0 = vec4<f32>(0.0);
+        var s1 = vec4<f32>(0.0);
+        var s2 = vec4<f32>(0.0);
+        var s3 = vec4<f32>(0.0);
+        var s4 = vec4<f32>(0.0);
+        var s5 = vec4<f32>(0.0);
+        var s6 = vec4<f32>(0.0);
+        var s7 = vec4<f32>(0.0);
         for (var g0 = 0u; g0 < groups; g0 += 4u) {
-            let row = li / 4u;
-            let g = g0 + li % 4u;
-            var qv = vec4<f32>(0.0);
-            var kv = vec4<f32>(0.0);
-            if (g < groups) {
-                if (t0 + row < p.n) {
-                    let i = ((t0 + row) * p.n_q_heads + h) * dh + g * 4u;
-                    qv = vec4<f32>(at_q[i], at_q[i + 1u], at_q[i + 2u], at_q[i + 3u]) * p.scale;
+            left[li] = query(t0 + li / 4u, h, g0 + li % 4u);
+            for (var e = 0u; e < 2u; e++) {
+                let i = li + e * 256u;
+                let g = g0 + i % 4u;
+                var kv = vec4<f32>(0.0);
+                if (g < groups && tile + i / 4u < len) {
+                    kv = load4_k(p.k_off + (rows + i / 4u) * p.row_words, head + g * 4u, kvd);
                 }
-                if (s0 + row < len) {
-                    kv = load4_k(p.k_off + (tile + row) * p.row_words, head + g * 4u, kvd);
-                }
+                right[i] = kv;
             }
-            left[li] = qv;
-            right[li] = kv;
             workgroupBarrier();
             for (var e = 0u; e < 4u; e++) {
-                let qi = y * 16u + e;
-                let q = mat4x4<f32>(left[qi], left[qi + 4u], left[qi + 8u], left[qi + 12u]);
                 let ki = x * 16u + e;
+                let k = mat4x4<f32>(right[ki], right[ki + 4u], right[ki + 8u], right[ki + 12u]);
+                let qi = y * 32u + e;
                 // v * M is the dot product of v with each column of M.
-                s_0 += right[ki] * q;
-                s_1 += right[ki + 4u] * q;
-                s_2 += right[ki + 8u] * q;
-                s_3 += right[ki + 12u] * q;
+                s0 += left[qi] * k;
+                s1 += left[qi + 4u] * k;
+                s2 += left[qi + 8u] * k;
+                s3 += left[qi + 12u] * k;
+                s4 += left[qi + 16u] * k;
+                s5 += left[qi + 20u] * k;
+                s6 += left[qi + 24u] * k;
+                s7 += left[qi + 28u] * k;
             }
             workgroupBarrier();
         }
 
-        // Online softmax step of each query row.
-        let key = s0 + x * 4u;
+        // Online softmax step of each query.
+        let key = vec4<u32>(tile + x * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
         let no = vec4<f32>(NONE);
-        s_0 = select(no, s_0, vec4<u32>(key) <= pos);
-        s_1 = select(no, s_1, vec4<u32>(key + 1u) <= pos);
-        s_2 = select(no, s_2, vec4<u32>(key + 2u) <= pos);
-        s_3 = select(no, s_3, vec4<u32>(key + 3u) <= pos);
-        part[li] = max(max(s_0, s_1), max(s_2, s_3));
-        workgroupBarrier();
-        let m_new = max(m, row_max(y));
-        workgroupBarrier();
+        s0 = select(no, s0, key <= vec4<u32>(pos));
+        s1 = select(no, s1, key <= vec4<u32>(pos + 1u));
+        s2 = select(no, s2, key <= vec4<u32>(pos + 2u));
+        s3 = select(no, s3, key <= vec4<u32>(pos + 3u));
+        s4 = select(no, s4, key <= vec4<u32>(pos + 4u));
+        s5 = select(no, s5, key <= vec4<u32>(pos + 5u));
+        s6 = select(no, s6, key <= vec4<u32>(pos + 6u));
+        s7 = select(no, s7, key <= vec4<u32>(pos + 7u));
+        let best = reduce(x, y, Rows(vec4<f32>(hmax(s0), hmax(s1), hmax(s2), hmax(s3)),
+                                     vec4<f32>(hmax(s4), hmax(s5), hmax(s6), hmax(s7))), true);
+        let top = Rows(max(m.lo, best.lo), max(m.hi, best.hi));
         let zero = vec4<f32>(0.0);
-        s_0 = select(zero, exp(s_0 - m_new), vec4<u32>(key) <= pos);
-        s_1 = select(zero, exp(s_1 - m_new), vec4<u32>(key + 1u) <= pos);
-        s_2 = select(zero, exp(s_2 - m_new), vec4<u32>(key + 2u) <= pos);
-        s_3 = select(zero, exp(s_3 - m_new), vec4<u32>(key + 3u) <= pos);
-        part[li] = s_0 + s_1 + s_2 + s_3;
-        workgroupBarrier();
-        let c = exp(m - m_new);
-        l = l * c + row_sum(y);
-        m = m_new;
-        o0 *= c.x;
-        o1 *= c.y;
-        o2 *= c.z;
-        o3 *= c.w;
-        workgroupBarrier();
+        s0 = select(zero, exp(s0 - top.lo.x), key <= vec4<u32>(pos));
+        s1 = select(zero, exp(s1 - top.lo.y), key <= vec4<u32>(pos + 1u));
+        s2 = select(zero, exp(s2 - top.lo.z), key <= vec4<u32>(pos + 2u));
+        s3 = select(zero, exp(s3 - top.lo.w), key <= vec4<u32>(pos + 3u));
+        s4 = select(zero, exp(s4 - top.hi.x), key <= vec4<u32>(pos + 4u));
+        s5 = select(zero, exp(s5 - top.hi.y), key <= vec4<u32>(pos + 5u));
+        s6 = select(zero, exp(s6 - top.hi.z), key <= vec4<u32>(pos + 6u));
+        s7 = select(zero, exp(s7 - top.hi.w), key <= vec4<u32>(pos + 7u));
+        let sum = reduce(x, y, Rows(vec4<f32>(hsum(s0), hsum(s1), hsum(s2), hsum(s3)),
+                                    vec4<f32>(hsum(s4), hsum(s5), hsum(s6), hsum(s7))), false);
+        let c = Rows(exp(m.lo - top.lo), exp(m.hi - top.hi));
+        l = Rows(l.lo * c.lo + sum.lo, l.hi * c.hi + sum.hi);
+        m = top;
+        o0 *= c.lo.x;
+        o1 *= c.lo.y;
+        o2 *= c.lo.z;
+        o3 *= c.lo.w;
+        o4 *= c.hi.x;
+        o5 *= c.hi.y;
+        o6 *= c.hi.z;
+        o7 *= c.hi.w;
 
-        // Output: 16 keys at a time, published by the four lane columns that hold them.
-        let n_keys = min(ROWS, len - s0);
-        for (var k0 = 0u; k0 < n_keys; k0 += 16u) {
-            if (x / 4u == k0 / 16u) {
-                let k = (x % 4u) * 4u;
-                left[k * 16u + y] = s_0;
-                left[(k + 1u) * 16u + y] = s_1;
-                left[(k + 2u) * 16u + y] = s_2;
-                left[(k + 3u) * 16u + y] = s_3;
+        // Output: 16 keys of each half at a time, published by the four lane columns that hold them.
+        for (var k0 = 0u; k0 < min(64u, len - tile); k0 += 16u) {
+            if (og / 4u == k0 / 16u) {
+                let i = y * 64u + half * 4u + x % 4u;
+                left[i] = s0;
+                left[i + 8u] = s1;
+                left[i + 16u] = s2;
+                left[i + 24u] = s3;
+                left[i + 32u] = s4;
+                left[i + 40u] = s5;
+                left[i + 48u] = s6;
+                left[i + 56u] = s7;
             }
-            var vv = vec4<f32>(0.0);
-            if (s0 + k0 + y < len && x < groups) {
-                vv = load4_v(p.v_off + (tile + k0 + y) * p.row_words, head + x * 4u, kvd);
+            for (var e = 0u; e < 2u; e++) {
+                let i = li + e * 256u;
+                let k = e * 64u + k0 + (i / 16u) % 16u;
+                let g = i % 16u;
+                var vv = vec4<f32>(0.0);
+                if (g < groups && tile + k < len) {
+                    vv = load4_v(p.v_off + (rows + k) * p.row_words, head + g * 4u, kvd);
+                }
+                right[i] = vv;
             }
-            right[li] = vv;
             workgroupBarrier();
-            for (var k = 0u; k < 16u; k++) {
-                let pr = left[k * 16u + y];
-                let v = right[k * 16u + x];
-                o0 += pr.x * v;
-                o1 += pr.y * v;
-                o2 += pr.z * v;
-                o3 += pr.w * v;
+            for (var e = 0u; e < 4u; e++) {
+                let vi = half * 256u + e * 64u + og;
+                let v0 = right[vi];
+                let v1 = right[vi + 16u];
+                let v2 = right[vi + 32u];
+                let v3 = right[vi + 48u];
+                let pi = y * 64u + half * 4u + e;
+                o0 = add(o0, left[pi], v0, v1, v2, v3);
+                o1 = add(o1, left[pi + 8u], v0, v1, v2, v3);
+                o2 = add(o2, left[pi + 16u], v0, v1, v2, v3);
+                o3 = add(o3, left[pi + 24u], v0, v1, v2, v3);
+                o4 = add(o4, left[pi + 32u], v0, v1, v2, v3);
+                o5 = add(o5, left[pi + 40u], v0, v1, v2, v3);
+                o6 = add(o6, left[pi + 48u], v0, v1, v2, v3);
+                o7 = add(o7, left[pi + 56u], v0, v1, v2, v3);
             }
             workgroupBarrier();
         }
     }
 
-    if (x < groups) {
-        store(h, t0 + y * 4u, x, o0 / l.x);
-        store(h, t0 + y * 4u + 1u, x, o1 / l.y);
-        store(h, t0 + y * 4u + 2u, x, o2 / l.z);
-        store(h, t0 + y * 4u + 3u, x, o3 / l.w);
+    // The second half of the lanes hands over its sums.
+    let i = (y * 16u + og) * 4u;
+    if (half == 1u) {
+        left[i] = o0;
+        left[i + 1u] = o1;
+        left[i + 2u] = o2;
+        left[i + 3u] = o3;
+        right[i] = o4;
+        right[i + 1u] = o5;
+        right[i + 2u] = o6;
+        right[i + 3u] = o7;
+    }
+    workgroupBarrier();
+    if (half == 0u && og < groups) {
+        let t = t0 + y * 8u;
+        store(h, t, og, (o0 + left[i]) / l.lo.x);
+        store(h, t + 1u, og, (o1 + left[i + 1u]) / l.lo.y);
+        store(h, t + 2u, og, (o2 + left[i + 2u]) / l.lo.z);
+        store(h, t + 3u, og, (o3 + left[i + 3u]) / l.lo.w);
+        store(h, t + 4u, og, (o4 + right[i]) / l.hi.x);
+        store(h, t + 5u, og, (o5 + right[i + 1u]) / l.hi.y);
+        store(h, t + 6u, og, (o6 + right[i + 2u]) / l.hi.z);
+        store(h, t + 7u, og, (o7 + right[i + 3u]) / l.hi.w);
     }
 }
 

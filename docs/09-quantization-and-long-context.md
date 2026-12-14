@@ -45,24 +45,31 @@ speed did not change.
 **Prompts: 64 queries per workgroup.** With one workgroup per (head, token), every token of a
 prompt reads all the keys before it from video memory again, and only `d_head` of the 256
 lanes work on the values. Passes of 5 tokens or more therefore use `attention_tile.wgsl`,
-which takes 64 query tokens at once. For each tile of 64 keys it computes
+which takes 64 query tokens at once. For each tile of 128 keys it computes
 
 ```text
-S = Q · Kᵀ / √d_head      [64 queries, 64 keys]     16 dimensions at a time
+S = Q · Kᵀ / √d_head      [64 queries, 128 keys]    16 dimensions at a time
 P = exp(S − m_new)        masked where key > query; m, l and O rescaled per query as above
-O = O·c + P · V           [64 queries, d_head]      16 keys at a time
+O = O·c + P · V           [64 queries, d_head]      2 × 16 keys at a time
 ```
 
-Both products have the shape of the SGEMM kernel: slices staged in workgroup memory, and a 4×4
-block of `S` and one of `O` in each lane's registers. Each key and value is read once for 64
+Both products have the shape of `matmul_weights` ([docs/07](07-gpu-backend.md) §6): slices staged in
+workgroup memory, and an 8×4 block of `S` and one of `O` in each lane's registers. `O` is at most 64
+values wide, which is work for half of the lanes, so each half of them adds up half of the keys and
+the two sums are put together at the end. Each key and value is read once for 64
 queries. One layer's pass of 512 tokens over a 4,096-token context, with Llama 3.2 1B's heads
 (`cargo run --release -p ferrum-gpu --example attention_bench`):
 
-| KV format | One token per workgroup | Tiled |
-| --- | --- | --- |
-| f32 | 328 ms | 15.5 ms |
-| f16 | 278 ms | 14.8 ms |
-| q8 | 312 ms | 14.7 ms |
+| KV format | One token per workgroup | Tiled, 4×4 blocks, 64 keys | Tiled, 8×4 blocks, 128 keys |
+| --- | --- | --- | --- |
+| f32 | 328 ms | 15.4 ms | 11.2 ms |
+| f16 | 278 ms | 14.7 ms | 10.8 ms |
+| q8 | 312 ms | 14.6 ms | 11.0 ms |
+
+A pass of 64 tokens or fewer takes 1.5 instead of 2.2 ms. The kernel does about 1.6 TFLOP/s, where
+`matmul_weights` reaches 2.5. With the cache reads, the exponentials and both products removed, about 4 of
+its 11 ms remained. Fewer registers, fewer barriers and fused multiply-adds for the scores
+changed little, so what takes that time is still open.
 
 The tiled kernel does the work of 64 queries however few there are, so it does not suit
 shorter passes.
@@ -303,19 +310,19 @@ except for the last 64 tokens, which are decoded greedily. TTFT is the time to r
 
 **GPU, Llama 3.2 1B, q8 weights:**
 
-| Context | KV format | KV-cache | TTFT, one token per workgroup | TTFT, tiled attention | TTFT, faster products | Decode |
-| --- | --- | --- | --- | --- | --- | --- |
-| 512 | f16 | 16 MiB | | | 0.38 s | 60.8 tok/s |
-| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 1.90 s | 51.9 tok/s |
-| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | 1.89 s | 53.1 tok/s |
-| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 4.41 s | 44.1 tok/s |
-| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 4.31 s | 48.0 tok/s |
-| 8192 | f16 | 256 MiB | | 18.1 s | 10.8 s | 40.8 tok/s |
-| 16384 | f16 | 512 MiB | | 44.5 s | 29.7 s | 30.9 tok/s |
+| Context | KV format | KV-cache | TTFT, one token per workgroup | TTFT, tiled attention | TTFT, faster products | TTFT, 8×4 attention | Decode |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 512 | f16 | 16 MiB | | | 0.38 s | | 60.8 tok/s |
+| 2048 | f32 | 128 MiB | 8.13 s | 3.67 s | 1.90 s | 1.84 s | 51.9 tok/s |
+| 2048 | q8 | 34 MiB | 7.35 s | 3.68 s | 1.89 s | 1.83 s | 53.1 tok/s |
+| 4096 | f32 | 256 MiB | 25.9 s | 8.02 s | 4.41 s | 4.13 s | 44.1 tok/s |
+| 4096 | q8 | 68 MiB | 25.4 s | 7.96 s | 4.31 s | 4.05 s | 48.0 tok/s |
+| 8192 | f16 | 256 MiB | | 18.1 s | 10.8 s | 9.70 s | 40.8 tok/s |
+| 16384 | f16 | 512 MiB | | 44.5 s | 29.7 s | 25.3 s | 30.9 tok/s |
 
-(The last two columns are from one run.) The products with the weights are described in
+(The last three columns are from one run each.) The products with the weights are described in
 [docs/07](07-gpu-backend.md) §6. Qwen2.5-0.5B, q8 weights and an f16 cache, at 4,096: 15.1 s, then
-3.42 s, now 2.09 s.
+3.42 s and 2.09 s, now 1.90 s.
 
 The KV format hardly changes the prompt's time. At a 40,960-token context the f32 cache (2.5 GiB)
 does not fit beside the weights and loading fails with an out-of-memory error. The f16
@@ -323,7 +330,7 @@ does not fit beside the weights and loading fails with an out-of-memory error. T
 
 **Prompts.** From 2,048 to 4,096 tokens, TTFT grows 2.3×, where it grew 3.2× with one
 workgroup per token: most of the time goes to products with the weights, which grow linearly. Above
-that attention takes over: at 16,384 tokens it is about half of the time.
+that attention takes over: at 16,384 tokens it is still more than 40% of the time.
 
 **Decode.** The kernel of §1 keeps more of the speed as the context grows (Llama 3.2 1B with q8
 weights; Qwen2.5 0.5B with f16 weights):

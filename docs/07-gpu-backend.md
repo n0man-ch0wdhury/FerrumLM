@@ -154,7 +154,7 @@ decode kernels need.
 | `matmul_weights` (prefill, more rows; `matmul_weights.wgsl`) | tiles of 64 rows × 128 columns, 8 × 4 values per thread (§6) |
 | `rope` | one invocation per rotated pair, in place; each token's position comes from `tokens` |
 | `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over positions `0..=pos` in tiles of 256 keys, a page each, with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
-| `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 5 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 64 keys ([docs/09](09-quantization-and-long-context.md) §1) |
+| `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 5 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 128 keys ([docs/09](09-quantization-and-long-context.md) §1) |
 | `attention_decode` (`attention_decode.wgsl`, per KV format) | the same for up to 4 tokens, or tokens of different sequences: every lane works on the values too, loading 4 at a time ([docs/09](09-quantization-and-long-context.md) §1) |
 | `kv_store` (`attention.wgsl`) | new f32 K/V rows into their cache rows, in the cache's format |
 | `silu_mul`, `add_assign` | one invocation per element |
@@ -403,6 +403,10 @@ Time for a prompt in parts of 512 tokens, f16 KV-cache:
 | Llama 3.2 1B, q8 | 897 → 439 ms | 1,080 → 627 ms |
 | SmolLM2 360M, f16 | 318 → 179 ms | 506 → 364 ms |
 | Qwen2.5 0.5B, f16 | 344 → 194 ms | 467 → 317 ms |
+
+The attention kernel for prompts has since got larger blocks as well
+([docs/09](09-quantization-and-long-context.md) §1). The seventh part now takes 943 ms with SmolLM2 1.7B
+and 306 ms with 360M.
 
 Known limits and next steps:
 
