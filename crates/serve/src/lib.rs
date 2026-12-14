@@ -15,6 +15,7 @@
 
 pub mod api;
 mod http;
+mod step_size;
 mod suspend;
 mod worker;
 

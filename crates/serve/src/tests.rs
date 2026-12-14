@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::api::FinishReason;
+use crate::step_size::StepSize;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 /// One token per byte (id = byte + 2), and ChatML's markers as 0 and 1.
 fn tokenizer() -> ByteLevelBpeTokenizer {
@@ -290,7 +292,9 @@ fn request(prompt: &str, max_tokens: usize) -> GenRequest {
 }
 
 fn worker<'a, E: Into<Engines>>(build: impl FnMut() -> anyhow::Result<E> + 'a, parallel: usize) -> Worker<'a> {
-    Worker::new(build, "auto", config().defaults, Some(parallel), None).unwrap()
+    let mut w = Worker::new(build, "auto", config().defaults, Some(parallel), None).unwrap();
+    w.step_size = StepSize::new(Duration::ZERO); // always the smallest, whatever the machine
+    w
 }
 
 /// Queues `request` and returns where its events arrive.

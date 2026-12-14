@@ -54,14 +54,16 @@ step:  start waiting requests on free sequences
        sample a token for every request whose logits are ready, and send its text
        find KV-cache pages for every request, the oldest first
        run in one GPU pass the new token of each request that is generating, and as much of the
-         oldest prompt as fits in 64 tokens together with them (512 if nothing is generating)
+         oldest prompt as fits in a step of 64 to 512 tokens with them (512 if nothing is
+         generating)
 ```
 
 A request's state is its tokens. Those that the engine has not cached yet are what is left to
 run: many are a prompt, one is a token to decode, none means that there are logits to sample.
 
 * **Prompts in small parts.** A prompt of 2,000 tokens takes seconds, in which nothing else
-  would move. In steps of 64 tokens, the size of the kernels' tiles, the others continue, slower.
+  would move. In steps of at least 64 tokens, the size of the kernels' tiles, the others
+  continue, slower.
   The oldest prompt goes first. It shares the pass of the generating requests
   ([docs/13](13-batched-decoding.md) §2).
 * **How many.** `--parallel` defaults to 4 on the GPU, as more mostly divide the same
@@ -104,8 +106,19 @@ tokens of the prompt in two passes, as the server did before:
 | | **shared, 64** | 3.98 s | 14.6 tok/s | 82 ms |
 | | shared, 128 | 2.36 s | 12.4 tok/s | 101 ms |
 
-The server uses 64. Steps of 128 tokens answer the new request sooner, but slow the running chat by
-over a third with the two larger models.
+Steps of 128 tokens answer the new request sooner, but slow the running chat by over a third with the
+two larger models. So the server measures (`step_size.rs`). It starts with 64 tokens and doubles the step,
+up to 512, while it expects the pass to take at most 100 ms. Before a size has run, it assumes 1.2
+times the time of the smaller one. If two passes in a row take longer than the limit, it goes
+back and remembers how much longer they took. With that:
+
+| Model, prompt | First token, 64 → measured size | Running chat | Longest pause |
+| --- | --- | --- | --- |
+| SmolLM2 360M f16, 3,612 tokens | 3.98 → 2.53 s | 14.6 → 11.5 tok/s | 82 → 108 ms |
+| Qwen2.5 0.5B f16, 3,193 tokens | 3.24 → 2.01 s | 15.8 → 12.4 tok/s | 72 → 114 ms |
+
+Llama 3.2 1B and SmolLM2 1.7B stay at 64 almost all the time. The limit is for the GPU pass alone, and a
+size that proves too large has run at least twice by then, so single pauses can be somewhat longer.
 
 SmolLM2 1.7B (q8) has room for only two contexts of 4,096 tokens on this GPU. They are enough to
 run four such chats at once, at 141 tok/s in total. While each request reserved a whole context, only

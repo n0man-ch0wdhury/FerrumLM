@@ -11,6 +11,7 @@ use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream, KV_PAGE};
 use ferrum_tensor::device::Device;
 
 use crate::api::{ApiError, FinishReason, Input, Usage};
+use crate::step_size::{StepSize, MAX_PAUSE};
 use crate::suspend::SuspendClock;
 use crate::{Job, SamplingDefaults};
 
@@ -32,10 +33,6 @@ pub enum Event {
 /// otherwise. The weight kernels read each weight once per 4 rows, so more requests mostly
 /// divide the same throughput (`docs/13`).
 const DEFAULT_PARALLEL: usize = 4;
-
-/// Most tokens of a step while requests are generating, theirs and those of prompts: one tile of
-/// the matrix kernels. More would hold the generating ones up longer.
-const TOKENS_PER_STEP: usize = 64;
 
 /// Most prompt tokens of a step while nothing is generating, when nobody waits for the next one.
 const PROMPT_TOKENS_PER_IDLE_STEP: usize = 512;
@@ -96,6 +93,8 @@ pub struct Worker<'a> {
     /// When each sequence was last given to a task, as a count of tasks (0: never).
     last_used: Vec<usize>,
     admitted: usize,
+    /// Most tokens of a step while requests are generating, theirs and those of prompts.
+    pub(crate) step_size: StepSize,
     /// Tokens in the KV-cache that the sequences share.
     kv_tokens: usize,
     /// How often a running request had to give up its cache.
@@ -157,6 +156,7 @@ impl<'a> Worker<'a> {
             tasks: (0..n).map(|_| None).collect(),
             last_used: vec![0; n],
             admitted: 0,
+            step_size: StepSize::new(MAX_PAUSE),
             kv_tokens: tokens,
             #[cfg(test)]
             preempted: 0,
@@ -306,7 +306,7 @@ impl<'a> Worker<'a> {
         let mut room = if batch.is_empty() {
             PROMPT_TOKENS_PER_IDLE_STEP
         } else {
-            TOKENS_PER_STEP.saturating_sub(batch.len()).max(1)
+            self.step_size.tokens().saturating_sub(batch.len()).max(1)
         };
         for s in order {
             if room == 0 {
@@ -326,7 +326,12 @@ impl<'a> Worker<'a> {
             let left = &task.tokens[engine.pos()..];
             let n = left.len().min(room);
             if n > 0 {
-                engine.decode_batch_with(&std::mem::take(&mut batch), Some((s, &left[..n])));
+                let steps = std::mem::take(&mut batch);
+                let start = Instant::now();
+                engine.decode_batch_with(&steps, Some((s, &left[..n])));
+                if !steps.is_empty() && steps.len() + n == self.step_size.tokens() {
+                    self.step_size.record(start.elapsed());
+                }
                 room -= n;
             }
         }
