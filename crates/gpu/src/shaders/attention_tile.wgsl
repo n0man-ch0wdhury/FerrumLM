@@ -12,7 +12,7 @@
 // softmax step: the running max m and sum l, with the output rescaled by exp(m_old - m_new).
 // Keys after a query's own position are masked.
 //
-// The tokens are consecutive ones of a single sequence. A tile lies within one page of the
+// The tokens are consecutive ones of a single sequence, the first of the pass. A tile lies within one page of the
 // cache, as a page holds two.
 //
 // `load4_k`/`load4_v` come from kv.rs: four adjacent values of a cache row.

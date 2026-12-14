@@ -14,6 +14,7 @@ let mut engine = engine.with_sequences(4)?;   // room for 4 contexts; forgets wh
 engine.select(2);                              // the other methods now work on sequence 2
 engine.prefill_reusing(&prompt);               // or `extend`, to process a prompt in parts
 engine.decode_batch(&[(0, a), (2, b)]);        // a token each, in one pass
+engine.decode_batch_with(&[(0, a)], Some((1, &part))); // and a part of a prompt
 let logits = engine.logits_of(2);
 ```
 
@@ -46,6 +47,13 @@ it. There is one plan per batch size.
 The projections use `gemv_rows` ([docs/11](11-speculative-decoding.md) §3), which reads each
 weight once for 4 rows. A batch of one takes the ordinary step with the fused kernels.
 
+`decode_batch_with` adds a part of one prompt to the pass. The tiled matrix kernel works on blocks of
+64 rows, so a token next to 63 of a prompt costs little, while a pass of its own reads all the weights
+again. The prompt's tokens come first, then one of each other sequence. Attention is two dispatches: the
+tiled kernel for the prompt, whose tokens share what they read, and the one for single tokens for the
+others. The logits needed are those of the prompt's last token and of all that follow it, which are
+simply the last rows of the pass.
+
 On the CPU, `decode_batch` runs the sequences one after the other. The results are right, but
 there is no gain. If the GPU fails, every sequence is rebuilt on the CPU from its tokens.
 
@@ -56,7 +64,8 @@ there is no gain. If the GPU fails, every sequence is rebuilt on the CPU from it
 * 20 sequences of unequal length, in batches whose members change, with a rewind and a sequence
   that starts over, match an engine that holds only that sequence. This runs on the CPU with f32
   and quantized weights, on the GPU in three combinations of formats, with and without Q, K and
-  V biases, and with a GPU failure during a batch.
+  V biases, and with a GPU failure during a batch. Most of the batches also carry a part of a prompt,
+  of 1 to 130 tokens, for a sequence that takes no step.
 
 ## 4. Measurements
 

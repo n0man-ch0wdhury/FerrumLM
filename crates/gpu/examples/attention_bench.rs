@@ -29,7 +29,7 @@ fn main() {
                 let run = |iters: usize| {
                     let mut batch = ctx.batch();
                     for _ in 0..iters {
-                        batch.attention(&q, &k, &v, 0, &out, n, true, hq, hkv, dh, kv, map).unwrap();
+                        batch.attention(&q, &k, &v, 0, &out, n, n, hq, hkv, dh, kv, map).unwrap();
                     }
                     let t = Instant::now();
                     batch.submit();

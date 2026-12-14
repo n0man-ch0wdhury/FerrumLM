@@ -33,11 +33,11 @@ pub enum Event {
 /// divide the same throughput (`docs/13`).
 const DEFAULT_PARALLEL: usize = 4;
 
-/// Most prompt tokens processed between two decode steps while other requests are
-/// generating: one tile of the matrix and attention kernels. More would hold those up longer.
-const PROMPT_TOKENS_PER_STEP: usize = 64;
+/// Most tokens of a step while requests are generating, theirs and those of prompts: one tile of
+/// the matrix kernels. More would hold the generating ones up longer.
+const TOKENS_PER_STEP: usize = 64;
 
-/// The same while nothing is generating, when nobody waits for the next step.
+/// Most prompt tokens of a step while nothing is generating, when nobody waits for the next one.
 const PROMPT_TOKENS_PER_IDLE_STEP: usize = 512;
 
 /// A request that holds one of the engine's sequences.
@@ -301,15 +301,19 @@ impl<'a> Worker<'a> {
                 batch.push((s, task.tokens[engine.pos()]));
             }
         }
-        if !batch.is_empty() {
-            engine.decode_batch(&batch);
-        }
-
-        // Prompts, the oldest first, so that each is finished as soon as possible.
-        let mut room = if batch.is_empty() { PROMPT_TOKENS_PER_IDLE_STEP } else { PROMPT_TOKENS_PER_STEP };
+        // Prompts, the oldest first, so that each is finished as soon as possible. The first one
+        // shares the pass of the batch.
+        let mut room = if batch.is_empty() {
+            PROMPT_TOKENS_PER_IDLE_STEP
+        } else {
+            TOKENS_PER_STEP.saturating_sub(batch.len()).max(1)
+        };
         for s in order {
             if room == 0 {
                 break;
+            }
+            if batch.iter().any(|b| b.0 == s) {
+                continue;
             }
             // An older prompt may just have got ahead of this one. Two requests with the same
             // beginning that arrive together run it once this way.
@@ -322,9 +326,12 @@ impl<'a> Worker<'a> {
             let left = &task.tokens[engine.pos()..];
             let n = left.len().min(room);
             if n > 0 {
-                engine.extend(&left[..n]);
+                engine.decode_batch_with(&std::mem::take(&mut batch), Some((s, &left[..n])));
                 room -= n;
             }
+        }
+        if !batch.is_empty() {
+            self.engine.as_mut().expect("just built").0.decode_batch(&batch);
         }
         Ok(())
     }
