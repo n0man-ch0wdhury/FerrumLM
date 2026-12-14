@@ -27,6 +27,7 @@ use anyhow::Context;
 use ferrum_infer::InferenceEngine;
 
 use api::GenRequest;
+pub use worker::Engines;
 use worker::{Event, Worker};
 
 /// Sampling settings for requests that do not give their own.
@@ -113,14 +114,15 @@ impl Server {
         Stopper(self.http.clone())
     }
 
-    /// Builds the engine with `build`, calls `ready` with it, and serves until stopped.
+    /// Builds the engine with `build`, calls `ready` with it and the draft model's, if it has one,
+    /// and serves until stopped.
     ///
     /// `build` is called again when the engine has to be replaced: after a system suspend
     /// (which can wipe GPU memory) or an unrecoverable failure.
-    pub fn run(
+    pub fn run<E: Into<Engines>>(
         self,
-        build: impl FnMut() -> anyhow::Result<InferenceEngine>,
-        ready: impl FnOnce(&InferenceEngine),
+        build: impl FnMut() -> anyhow::Result<E>,
+        ready: impl FnOnce(&InferenceEngine, Option<&InferenceEngine>),
     ) -> anyhow::Result<()> {
         let config = &self.shared.config;
         let mut worker = Worker::new(build, &config.chat_template, config.defaults, config.parallel, config.kv_tokens)?;
@@ -128,7 +130,8 @@ impl Server {
         if worker.template().is_none() {
             eprintln!("ferrum: no chat template, so only /v1/completions is available");
         }
-        ready(worker.engine()?);
+        let (engine, draft) = worker.engines()?;
+        ready(engine, draft);
 
         let (jobs, queue) = channel::<Job>();
         let (http, shared) = (self.http, self.shared);

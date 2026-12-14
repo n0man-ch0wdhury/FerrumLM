@@ -60,7 +60,7 @@ fn with_server(
     let server = Server::bind("127.0.0.1:0", config).unwrap();
     let (addr, stopper) = (server.addr(), server.stopper());
     std::thread::scope(|s| {
-        let running = s.spawn(move || server.run(build, |_| {}).unwrap());
+        let running = s.spawn(move || server.run(build, |_, _| {}).unwrap());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(addr)));
         stopper.stop();
         running.join().unwrap();
@@ -289,7 +289,7 @@ fn request(prompt: &str, max_tokens: usize) -> GenRequest {
     api::parse_completion(json!({"prompt": prompt, "max_tokens": max_tokens}).to_string().as_bytes()).unwrap()
 }
 
-fn worker<'a>(build: impl FnMut() -> anyhow::Result<InferenceEngine> + 'a, parallel: usize) -> Worker<'a> {
+fn worker<'a, E: Into<Engines>>(build: impl FnMut() -> anyhow::Result<E> + 'a, parallel: usize) -> Worker<'a> {
     Worker::new(build, "auto", config().defaults, Some(parallel), None).unwrap()
 }
 
@@ -606,4 +606,88 @@ fn requests_share_the_beginning_of_their_prompts() {
         assert_eq!(got, want, "{device:?}");
         assert_eq!(cached, [0, 580, 580, 580, 580], "{device:?}");
     }
+}
+
+/// With a draft model, whether it guesses everything or nearly nothing, a server gives the output
+/// it gives without one: to requests on their own, to those that others join, and across a suspend.
+#[test]
+fn a_draft_model_does_not_change_the_output() {
+    use ferrum_infer::speculative::Speculator;
+    let on = |device, seed| {
+        let cfg = ModelConfig { vocab_size: 258, max_seq_len: 1024, ..ModelConfig::tiny_test() };
+        let model = FerrumForCausalLM::new(cfg, seed).unwrap();
+        InferenceEngine::on_device(model, tokenizer(), Sampler::greedy(), device)
+    };
+    let long = "A prompt that the draft cannot catch up with at once. ".repeat(13); // 702 tokens
+    let with_stop = |stop: &str| GenRequest { stop: vec![stop.into()], ..request("Hello", 60) };
+    // Alone, with others that come and go, and the first conversation again.
+    let run = |w: &mut Worker, stop: &str| {
+        let mut events = Vec::new();
+        for alone in [request("Hello", 60), with_stop(stop), request("Hello", 1), request(&long, 1000)] {
+            events.push(submit(w, alone));
+            finish(w);
+        }
+        events.push(submit(w, request(&long, 80)));
+        (0..9).for_each(|_| w.step());
+        events.push(submit(w, request("Joins", 10)));
+        finish(w);
+        events.push(submit(w, request("Hello", 70)));
+        w.lose_after = Some(5);
+        finish(w);
+        let end = |e: &Receiver<Event>| match read(e) {
+            (text, Some(Event::Finished(reason, usage))) => (text, reason, usage.completion),
+            (_, other) => panic!("{other:?}"),
+        };
+        events.iter().map(end).collect::<Vec<_>>()
+    };
+    let gpu = ferrum_tensor::device::gpu_for_test("serving with a draft model");
+    for device in [Device::Cpu].into_iter().chain(gpu.then_some(Device::Gpu)) {
+        let mut plain = worker(|| Ok(on(device, 5)), 2);
+        let hello = submit(&mut plain, request("Hello", 60));
+        finish(&mut plain);
+        let stop: String = read(&hello).0.chars().skip(11).take(2).collect();
+        let want = run(&mut plain, &stop);
+        assert!(want[1].0.len() < want[0].0.len(), "the stop sequence does nothing");
+        for (seed, k) in [(5, Some(3)), (6, Some(3)), (5, None), (6, None)] {
+            let build = || {
+                let target = on(device, 5);
+                let draft = Some(Speculator::new(on(device, seed), &target, k)?);
+                Ok(Engines { target, draft })
+            };
+            let mut w = worker(build, 2);
+            assert_eq!(run(&mut w, &stop), want, "{device:?}, draft {seed}, k = {k:?}");
+            assert!(w.drafted.0 > 0, "the draft was not used");
+        }
+    }
+}
+
+/// The draft helps a request that runs alone. It stays out of the way of several, and of one whose
+/// client wants the same output again.
+#[test]
+fn the_draft_model_is_for_single_requests() {
+    use ferrum_infer::speculative::Speculator;
+    let build = || {
+        let target = engine();
+        let draft = Some(Speculator::new(engine(), &target, Some(3))?);
+        Ok(Engines { target, draft })
+    };
+    let mut w = worker(build, 2);
+    let mut rounds = |requests: Vec<GenRequest>| {
+        w.drafted = (0, 0);
+        let events: Vec<_> = requests.into_iter().map(|r| submit(&mut w, r)).collect();
+        finish(&mut w);
+        for e in &events {
+            assert!(matches!(e.try_recv(), Ok(Event::Started)));
+            assert!(matches!(read(e).1, Some(Event::Finished(..))));
+        }
+        w.drafted
+    };
+    let sampled = |seed| GenRequest { seed, temperature: Some(1.0), top_k: Some(1), ..request("Hello", 21) };
+    // The first token comes from the prompt, and the others four at a time.
+    assert_eq!(rounds(vec![request("Hello", 21)]), (15, 5));
+    // Now the prompt is cached up to its last token, so that the first round starts there.
+    assert_eq!(rounds(vec![sampled(None)]), (15, 6));
+    assert_eq!(rounds(vec![sampled(Some(1))]), (0, 0));
+    assert_eq!(rounds(vec![GenRequest { seed: Some(1), ..request("Hello", 21) }]), (15, 6));
+    assert_eq!(rounds(vec![request("Hello", 21), request("Hello", 21)]), (0, 0));
 }

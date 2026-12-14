@@ -194,5 +194,8 @@ pair of models pays, `--draft-tokens 3` is slightly faster.
 The tests run the chooser against simulated times, with every share of accepted proposals and with
 text that changes.
 
-**Limits.** The draft model processes the prompt even if it is not used afterwards. `ferrum-cli
-serve` does not use a draft model yet. Both models take GPU memory, and both use the same formats.
+`ferrum-cli serve` takes the same options and uses the draft model while a single request runs
+([docs/10](10-serving.md) §2).
+
+**Limits.** In `ferrum-cli chat`, the draft model processes the prompt even if it is not used
+afterwards. Both models take GPU memory, and both use the same formats.
