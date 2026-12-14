@@ -170,11 +170,11 @@ GeForce RTX 2050 (4 GB, Vulkan). CPU: 12 threads. Both were measured in the same
 
 | Preset | GPU prefill | GPU decode | CPU prefill | CPU decode | KV-cache |
 | ------ | ----------- | ---------- | ----------- | ---------- | -------- |
-| nano   | 7.8 ms      | 626 tok/s  | 32 ms       | 372 tok/s  | 3.15 MB  |
-| small  | 14.6 ms     | 310 tok/s  | 68 ms       | 145 tok/s  | 8.39 MB  |
+| nano   | 5.5 ms      | 626 tok/s  | 32 ms       | 372 tok/s  | 3.15 MB  |
+| small  | 9.8 ms      | 310 tok/s  | 68 ms       | 145 tok/s  | 8.39 MB  |
 
 Device-resident SGEMM (`cargo run --release -p ferrum-gpu --example matmul_bench`) reaches
-about 0.9–1.3 TFLOP/s on this card. Training also runs faster on the GPU for the `nano` and
+about 1.3–2.2 TFLOP/s on this card. Training also runs faster on the GPU for the `nano` and
 `small` presets (about 1.1–1.3×), even though each training matmul still round-trips
 through host memory. These figures depend on the machine, so run `bench` to measure your own.
 

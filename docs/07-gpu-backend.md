@@ -87,7 +87,8 @@ On the GPU these call `GpuContext::matmul`, which:
 1. uploads `A` and `B` (and `C` when accumulating) into grow-only pooled buffers,
 2. dispatches `matmul.wgsl`, a strided, batched SGEMM. Each 16×16 workgroup computes a
    64×64 output tile, and each invocation keeps a 4×4 register block, with 64×16 / 16×64
-   operand slices staged in workgroup memory,
+   operand slices staged in workgroup memory. A product without transposes or batches takes
+   the faster `matmul_weights.wgsl` (§6),
 3. copies `C` to a staging buffer and maps it back.
 
 Transposes (`Aᵀ`, `Bᵀ` in the backward pass) and batch layouts are expressed through
@@ -149,8 +150,8 @@ decode kernels need.
 | `embed` (`embed.wgsl`) | one invocation per output element, reading a column of the `[d, V]` table |
 | `rms_norm` | one 256-wide workgroup per row, `wg_sum` reduction |
 | `gemv` (decode, `m = 1`; `gemv.wgsl`) | 4 column threads × 8 columns each, 64 contiguous k-runs per workgroup, shared-memory reduction |
-| `gemv_rows` (a few rows, `gemv_rows.wgsl`) | as `gemv` for 4 rows at once; up to 12 to 44 rows, depending on the weights, and for rows left over by full tiles ([docs/11](11-speculative-decoding.md) §3) |
-| SGEMM (prefill, more rows) | `matmul.wgsl`, tiles of 64 rows |
+| `gemv_rows` (a few rows, `gemv_rows.wgsl`) | as `gemv` for 4 rows at once; up to a number of rows that depends on the weights, and for rows left over by full tiles ([docs/11](11-speculative-decoding.md) §3) |
+| `matmul_weights` (prefill, more rows; `matmul_weights.wgsl`) | tiles of 64 rows × 128 columns, 8 × 4 values per thread (§6) |
 | `rope` | one invocation per rotated pair, in place; each token's position comes from `tokens` |
 | `attention` (`attention.wgsl`, per KV format) | one workgroup per (query head, token), over positions `0..=pos` in tiles of 256 keys, a page each, with an online softmax: no length limit ([docs/09](09-quantization-and-long-context.md)) |
 | `attention_tile` (`attention_tile.wgsl`, per KV format) | the same for 5 tokens or more: one workgroup per (query head, 64 tokens), as two matrix products per tile of 64 keys ([docs/09](09-quantization-and-long-context.md) §1) |
@@ -174,8 +175,8 @@ reciprocal RMS is reduced alongside the dot products and applied once. Like `gem
 thread owns 8 adjacent output columns (see weight formats below), and RoPE rotates the
 four pairs among them. They therefore require Q, K/V and FFN widths that are multiples of
 8 and an even head size, which every preset and SmolLM2 have. Any other model keeps the
-general kernels; a test covers that fallback. Prompts (prefill) also keep them, since the
-SGEMM is the better shape there.
+general kernels; a test covers that fallback. Prompts (prefill) also keep them, since tiles
+are the better shape there.
 
 **Workgroup reductions.** Whole-workgroup sums and maxima (`wg_sum`, `wg_max`) come from a
 prelude prepended to the kernel modules. When the adapter supports subgroups
@@ -208,10 +209,10 @@ Encoding runs on the host in parallel, as the model is uploaded, and adds about 
 the scales follow each matrix's integers, so a matrix is addressed by one word offset and
 its shape.
 
-Every kernel that reads weights (`gemv`, the SGEMM, both fused decode kernels, `embed`) is compiled
+Every kernel that reads weights (`gemv`, `gemv_rows`, `matmul_weights`, both fused decode kernels, `embed`) is compiled
 once per format, on first use, from the same WGSL: the weight binding becomes
 `array<u32>`, and generated loaders replace a marker. These are `load_w` per element for
-the SGEMM and odd shapes, and `w8_raw`/`w8_scale` for 8 adjacent columns. Unpacking uses
+odd shapes, and `w8_raw`/`w8_scale` for 8 adjacent columns. Unpacking uses
 only core WGSL (`unpack2x16float`, shifts), so no optional device feature is needed. All
 arithmetic stays f32. Norms and RoPE tables stay f32 in every format.
 
@@ -289,7 +290,8 @@ RTX 2050 (4 GB GDDR6, Vulkan) against a 12-thread CPU:
 | nano  | 7.8 ms  | 626 tok/s | 32 ms | 372 tok/s |
 | small | 14.6 ms | 310 tok/s | 68 ms | 145 tok/s |
 
-(Measured before the fused decode kernels; see below.)
+(Measured before the fused decode kernels and `matmul_weights`; see below. Prefill is now 5.5 ms for
+nano and 9.8 ms for small.)
 
 With f16 projection weights (`--gpu-weights f16`), decode rises to about 640–670 tok/s
 (nano) and 385–395 tok/s (small), and prefill is unchanged. These models are small enough
@@ -361,14 +363,46 @@ Subgroup reductions change little on this GPU: within run-to-run noise at a 128-
 prompt, and about +2% for `small` decoding at 256–1016 tokens of context, where attention's
 reductions grow. The barriers they remove were not the bottleneck.
 
-`cargo run --release -p ferrum-gpu --example matmul_bench` reports 0.9–1.3 TFLOP/s for
-device-resident SGEMM (1024³: about 1.07 TFLOP/s).
+`cargo run --release -p ferrum-gpu --example matmul_bench` reports 1.3–2.2 TFLOP/s for
+device-resident products (1024³: about 2.05 TFLOP/s).
 
 **SGEMM register block.** The kernel's 4×4 accumulator and its per-k A/B fragments are
 `vec4` variables, never function-local arrays. Arrays indexed by loop variables get
 bounds-checked dynamic indexing from the shader compiler, which moves them out of
 registers into local memory. In the earlier array version the RTX 2050 reached only
 27–59 GFLOP/s at full clock, and GPU prefill was slower than the CPU.
+
+**Products with the weights.** A prompt of 3,600 tokens took SmolLM2 1.7B over 11 s. Timing it in
+parts of 512 tokens showed 1.46 s for the first and 1.75 s for the last. Only attention grows with the
+position, so the products took 83–97% of the time. q4 weights were as slow as q8, so reading them was
+not the limit, and `matmul.wgsl` reached 1.2 TFLOP/s of a peak near 6.
+
+The limit was workgroup memory. A thread with a 4×4 block reads 8 values from it for 16
+multiply-adds. `matmul_weights.wgsl` gives each thread 8 rows × 4 columns, so it reads 12 values for 32,
+and it loads 8 packed weights at a time instead of one. Shapes tried, for a `[2048, 8192]` q8 matrix and 512
+rows:
+
+| Block per thread | Tile | GFLOP/s |
+| --- | --- | --- |
+| 4 × 4, `matmul.wgsl` | 64 × 64 | 1,200 |
+| 4 × 8 | 64 × 128 | 2,350 |
+| 8 × 4 | 64 × 128 | 2,620 |
+| 8 × 8 | 64 × 128 | 2,650 |
+| 8 × 8 | 128 × 128 | 2,790 |
+
+These are prototypes with unrolled loops; the kernel in use, 8 × 4 with a loop, reaches 2,510. The
+largest tile needs all 16 KiB of workgroup memory that WebGPU guarantees and wastes half its work on the
+64-token parts of the server, so it was not worth 6%. wgpu's bounds checks and loop guards cost up to
+10%, and stay.
+
+Time for a prompt in parts of 512 tokens, f16 KV-cache:
+
+| Model | First part | Seventh part |
+| --- | --- | --- |
+| SmolLM2 1.7B, q8 | 1,461 → 729 ms | 1,754 → 1,015 ms |
+| Llama 3.2 1B, q8 | 897 → 439 ms | 1,080 → 627 ms |
+| SmolLM2 360M, f16 | 318 → 179 ms | 506 → 364 ms |
+| Qwen2.5 0.5B, f16 | 344 → 194 ms | 467 → 317 ms |
 
 Known limits and next steps:
 
@@ -379,8 +413,8 @@ Known limits and next steps:
   over device buffers. Only token ids and the loss would cross PCIe. That is a rewrite of
   the tensor crate's execution model, not an incremental change.
 * **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
-  reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
-  Vectorised global loads and subgroup operations are the next steps.
+  reachable from WGSL today, so peak throughput stays below what cuBLAS reaches. Transposed
+  products, in training's backward pass, still use the older 4×4 kernel.
 * **System suspend wipes GPU memory on some drivers.** NVIDIA's Linux driver does not save
   video memory across a suspend unless it is told to (`NVreg_PreserveVideoMemoryAllocations=1`
   plus its suspend/resume services), and it reports no error afterwards. In our runs, an

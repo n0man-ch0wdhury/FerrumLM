@@ -649,77 +649,83 @@ Also test the counter itself, so that a broken one cannot pass.
 When the work is smaller than the cost of handing it out. Products of fewer than 64K
 multiplications run on the calling thread here, since they finish within microseconds.
 
+**137. A GPU kernel reaches 20% of peak. How do you find what limits it?**
+Change one input at a time. Here 4-bit weights were as slow as 8-bit ones, so video memory was not the
+limit. Counting reads showed 8 values from workgroup memory per 16 multiply-adds, more than it can
+deliver. Giving each thread 8×4 results instead of 4×4 lowers that to 12 per 32, and with whole packed
+words loaded at once the kernel became 2.1 times as fast. ([docs/07](07-gpu-backend.md) §6)
+
 ### Speculative decoding
 
-**137. Why can speculative decoding speed up a model without changing its output?**
+**138. Why can speculative decoding speed up a model without changing its output?**
 Checking `k` proposals in one pass costs about as much as producing one token, because the
 weights are read once. The target decides every token, so a bad draft costs time, not quality.
 
-**138. Derive the acceptance rule for sampling.**
+**139. Derive the acceptance rule for sampling.**
 Draw `x` from the draft's `q` and accept it with probability `min(1, p(x)/q(x))`. A token then
 comes out accepted with probability `min(p, q)`. What is missing is `p − min(p, q) = max(0, p − q)`,
 and its total is exactly the probability of a rejection. Drawing the replacement from that
 remainder makes the sum equal `p`.
 
-**139. What decides whether it pays?**
+**140. What decides whether it pays?**
 How much cheaper the draft is, and how often it is right. A 135M draft made a 1.7B target 86%
 faster on code. With a 360M target, only about twice as slow as the draft, it lost 22% on prose.
 The context matters too: every checked token reads the whole history for itself, so with a prompt
 of 3,000 tokens the gain on code fell to 33%. The engine here measures both the times and the share
 of accepted proposals, and stops using the draft where plain decoding is faster.
 
-**140. Why not simply propose more tokens?**
+**141. Why not simply propose more tokens?**
 A proposal only counts if all before it were accepted, so each further one is less likely to
 help, while its cost stays the same. With 7 instead of 3 proposals, the 1.7B model's speed on
 prose fell from 54 to 30 tok/s.
 
-**141. Which state must be rolled back after a rejection?**
+**142. Which state must be rolled back after a rejection?**
 The KV-caches of both models, to just before the newest token. Old rows may stay in memory as
 long as nothing reads past the new length and they are overwritten later. A paged cache also
 returns whole pages that are no longer used.
 
-**142. How do you test that sampled output still has the right distribution?**
+**143. How do you test that sampled output still has the right distribution?**
 Run the acceptance rule many times (200,000 here) with fixed `p` and `q`, and compare the
 frequencies with `p`, allowing for statistical error. Then compare the whole loop with plain
 sampling. A single run cannot show a bias.
 
 ### Systems and debugging
 
-**143. Perplexity is sometimes enormous, but the failure does not repeat. How do you approach it?**
+**144. Perplexity is sometimes enormous, but the failure does not repeat. How do you approach it?**
 Look at the number. One window had a perplexity of exactly 151,936, the vocabulary size, which
 means that all logits were equal. So this was not a loss of precision: the weights were gone. The
 logs then showed that the laptop had been suspended during every bad run.
 
-**144. Why did nothing report an error in that case?**
+**145. Why did nothing report an error in that case?**
 By default, NVIDIA's Linux driver does not save video memory during a suspend, and the API calls
 afterwards still succeed. A long-lived process has to check for itself. The server compares the
 time since boot, which counts suspends, with the monotonic clock, which does not.
 
-**145. What did that bug teach about explanations?**
+**146. What did that bug teach about explanations?**
 The first suspects were the 4-bit format and PCIe errors in the kernel log, because they were
 present. Neither had been tested. A cause should predict *when* the failure happens, and the
 suspends matched all four cases.
 
-**146. A 4,032-token prompt crashed the GPU engine, though all tests passed. Why?**
+**147. A 4,032-token prompt crashed the GPU engine, though all tests passed. Why?**
 A dispatch may have at most 65,535 workgroups per dimension. The tests used narrow models, and
 only a wide FFN (8,192) with a long prompt exceeded the limit. The fix runs prompts in chunks of
 512 tokens, and the new test has a wide FFN.
 
-**147. Why did loading a 1.7B model run out of memory although its weights fit?**
+**148. Why did loading a 1.7B model run out of memory although its weights fit?**
 An upload goes through a staging buffer of the same size, so for a moment twice the memory was
 needed. Uploading in pieces of 64 MiB and waiting for each bounds the overhead.
 
-**148. Weights are 2.5 GB, but a GPU binds at most 2 GiB per buffer. What do you do?**
+**149. Weights are 2.5 GB, but a GPU binds at most 2 GiB per buffer. What do you do?**
 Split them into several buffers at natural borders, such as between layers, and store a buffer
 index with each offset. A layer's matrices stay together, because one kernel reads several of
 them.
 
-**149. How do you handle a GPU failure in the middle of a generation?**
+**150. How do you handle a GPU failure in the middle of a generation?**
 Keep the token history on the host. From it, the KV-cache can be rebuilt on the CPU or on a new
 GPU engine, and the generation continues. Without a copy of the weights on the host, they must
 be loaded again.
 
-**150. What would you build next in this engine, and why?**
+**151. What would you build next in this engine, and why?**
 Good answers name a measured bottleneck. Examples: training entirely on the GPU, because
 PCIe transfers dominate a training step. Processing several prompts in one pass, because `serve` runs
 them one after the other, so the last of several different long prompts waits for all of them.

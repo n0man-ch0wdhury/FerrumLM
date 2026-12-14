@@ -67,36 +67,42 @@ One `[2048, 8192]` product on the RTX 2050 (`cargo run --release -p ferrum-gpu -
 | 4 | 0.39 ms | 0.24 ms | 0.21 ms |
 | 8 | 0.76 ms | 0.44 ms | 0.37 ms |
 | 16 | 1.56 ms | 0.91 ms | 0.71 ms |
-| up to 64, tiled | about 1.75 ms | about 1.8 ms | about 1.8 ms |
+| up to 64, tiled | about 1.0 ms | about 1.0 ms | about 1.0 ms |
+
+The tiled kernel took about 1.8 ms when speculative decoding was added
+([docs/07](07-gpu-backend.md) §6).
 
 Since `gemv_rows` works in groups of 4, `k = 3` and `k = 7` use it fully.
 
 **Where to switch.** Short prompts, such as the next message of a chat, take the same path. The
-time of `gemv_rows` grows with the rows and that of a tile does not, so one of them wins up to some
-number of rows. `gemv_rows` reads the weights once per 4 rows, so this number depends on their size:
+time of `gemv_rows` grows with the rows and the columns of the weight matrix. That of one row of tiles
+does not depend on the number of rows, and grows little with the columns until the tiles fill the GPU. So
+`gemv_rows` wins up to some number of rows, which is larger for narrow matrices and for small weights, as
+it reads them once per 4 rows. `a + b / columns` fits the measurements:
 
-| Weights | Up to this many rows | Rows left over after full tiles |
-| --- | --- | --- |
-| f32 | 12 | 8 |
-| f16 | 20 | 8 |
-| q8 | 32 | 24 |
-| q4, q4g16 | 44 | 36 |
+| Weights | Switch at | 960 columns | 2,048 | 8,192 | Rows left over after full tiles |
+| --- | --- | --- | --- | --- | --- |
+| f32 | 4 + 12,000 / columns | 16 | 9 | 5 | 0 |
+| f16 | 8 + 14,000 / columns | 22 | 14 | 9 | 4 |
+| q8 | 12 + 22,000 / columns | 34 | 22 | 14 | 8 |
+| q4, q4g16 | 15 + 40,000 / columns | 56 | 34 | 19 | 8 |
 
-A product of 65 rows is one tile and one row, which go to the kernel that suits each. The second
-limit is lower, because a second tile costs less than the first. Before, the limit was 16 rows for
-every format, and 65 rows took two tiles.
+A product of 65 rows is one tile and one row, which go to the kernel that suits each. For matrices
+with fewer than 2,048 columns a second row of tiles is nearly free, so it takes the rest.
 
-A whole pass after an empty cache, before and now:
+One limit per format, whatever the width, was not enough. It made passes of 9 to 16 tokens of SmolLM2
+360M twice as slow (53 instead of 27 ms).
+
+A whole pass after an empty cache, before the faster tiled kernel and now:
 
 | Tokens | Qwen2.5 0.5B, f16 | Llama 3.2 1B, q8 | SmolLM2 1.7B, q8 |
 | --- | --- | --- | --- |
-| 16 | 33 ms | 56 ms | 85 ms |
-| 17 | 77 → 39 ms | 140 → 70 ms | 211 → 108 ms |
-| 24 | 78 ms | 141 → 89 ms | 212 → 135 ms |
-| 32 | 79 ms | 142 → 120 ms | 214 → 186 ms |
-| 64 | 86 ms | 150 ms | 226 ms |
-| 65 | 107 → 96 ms | 237 → 164 ms | 376 → 245 ms |
-| 200 | | 451 → 382 ms | 740 → 622 ms |
+| 16 | 33 → 27 ms | 56 → 55 ms | 85 ms |
+| 24 | 78 → 45 ms | 89 → 68 ms | 135 → 108 ms |
+| 32 | 79 → 46 ms | 120 → 70 ms | 186 → 109 ms |
+| 64 | 86 → 54 ms | 150 → 80 ms | 226 → 115 ms |
+| 65 | 96 → 57 ms | 164 → 91 ms | 245 → 135 ms |
+| 200 | 173 → 100 ms | 382 → 196 ms | 622 → 313 ms |
 
 ## 4. Measurements
 

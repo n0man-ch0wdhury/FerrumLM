@@ -113,6 +113,25 @@ impl MatmulDims {
             0,
         ]
     }
+
+    /// The kernel that computes tiles of 64 rows of this product, its parameters (with the offsets
+    /// of `a`, `b` and `c`) and its number of workgroups.
+    fn tiled(
+        &self,
+        (a, b, c): (usize, usize, usize),
+        format: WeightFormat,
+    ) -> Result<(Kernel, KernelParams, Groups), GpuError> {
+        let rows = self.m.div_ceil(TILE);
+        if self.batch == 1 && !self.a_trans && !self.b_trans {
+            let params = [self.m, self.n, self.k, self.accumulate as usize, a, b, c, 0].map(|v| v as u32);
+            return Ok((Kernel::MatmulWeights(format), params8(params), (self.n.div_ceil(WEIGHT_TILE_COLS), rows, 1)));
+        }
+        if format != WeightFormat::F32 {
+            let message = format!("{} weights must be a single non-transposed matrix", format.name());
+            return Err(GpuError::TooLarge(message));
+        }
+        Ok((Kernel::Matmul, self.params(a, b, c), (self.n.div_ceil(TILE), rows, self.batch)))
+    }
 }
 
 /// Output columns per GEMV workgroup (`CT · 8` in `gemv.wgsl`).
@@ -121,25 +140,33 @@ const GEMV_COLS: usize = 32;
 /// Rows per workgroup of the few-row product (`RT` in `gemv_rows.wgsl`).
 const GEMV_ROWS: usize = 4;
 
-/// Up to how many rows the few-row kernel beats the tiled one, which always does the work of 64:
-/// for a product that has no more, and for those left over after full tiles, which would only
-/// make a larger tiled product a little larger. The few-row kernel reads the weights once per 4
-/// rows, so it lasts longer the smaller they are. (Measured with `examples/rows_bench.rs` on
-/// the weight shapes of three models.)
-fn few_rows_max(format: WeightFormat) -> (usize, usize) {
-    match format {
-        WeightFormat::F32 => (12, 8),
-        WeightFormat::F16 => (20, 8),
-        WeightFormat::Q8 => (32, 24),
-        WeightFormat::Q4 | WeightFormat::Q4G16 => (44, 36),
-    }
+/// Up to how many rows the few-row kernel beats the tiled one for a weight matrix with `n` columns:
+/// for a product that has no more, and for those left over after full tiles.
+///
+/// The few-row kernel takes time for every 4 rows and every column. The tiled one always does the
+/// work of 64 rows, and its time grows little with `n` while its few workgroups do not fill the
+/// GPU. They are equal at `a + b / n` rows. The smaller the weights, the cheaper it is to read
+/// them once per 4 rows. Left-over rows make the GPU do another row of tiles, which costs little
+/// for narrow matrices. (Measured with `examples/rows_bench.rs` on the weight shapes of four models.)
+fn few_rows_max(format: WeightFormat, n: usize) -> (usize, usize) {
+    let (a, b, left_over) = match format {
+        WeightFormat::F32 => (4, 12_000, 0),
+        WeightFormat::F16 => (8, 14_000, 4),
+        WeightFormat::Q8 => (12, 22_000, 8),
+        WeightFormat::Q4 | WeightFormat::Q4G16 => (15, 40_000, 8),
+    };
+    ((a + b / n.max(1)).min(TILE - 1), if n >= 2048 { left_over } else { 0 })
 }
 
 /// Output columns per fused decode workgroup (`CT · 8` in `decode.wgsl`).
 const FUSED_DECODE_GROUP_COLUMNS: usize = 32;
 
-/// Matmul output tile edge (must match `BM`/`BN` in `matmul.wgsl`).
+/// Matmul output tile edge (must match `BM`/`BN` in `matmul.wgsl`, and `BM` in
+/// `matmul_weights.wgsl`).
 const TILE: usize = 64;
+
+/// Output columns per tile of the product with a weight matrix (`BN` in `matmul_weights.wgsl`).
+const WEIGHT_TILE_COLS: usize = 128;
 
 /// Grow-only staging buffers reused across host-side matmuls.
 #[derive(Default)]
@@ -155,6 +182,8 @@ struct HostPool {
 
 /// Compiled compute pipelines.
 struct Pipelines {
+    /// Tiled, batched SGEMM (`matmul.wgsl`).
+    matmul: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
@@ -164,8 +193,8 @@ struct Pipelines {
 
 /// The kernels that read weight matrices, compiled for one [`WeightFormat`].
 struct WeightPipelines {
-    /// Tiled, batched SGEMM (`matmul.wgsl`).
-    matmul: wgpu::ComputePipeline,
+    /// Product of many rows (`matmul_weights.wgsl`).
+    matmul_weights: wgpu::ComputePipeline,
     /// Single-row product (`gemv.wgsl`).
     gemv: wgpu::ComputePipeline,
     /// Product of a few rows (`gemv_rows.wgsl`).
@@ -296,21 +325,18 @@ fn reduce_prelude(subgroups: bool) -> &'static str {
     }
 }
 
-/// WGSL sources (label, code) of the weight-reading modules for `format`: the tiled matmul,
+/// WGSL sources (label, code) of the weight-reading modules for `format`: the many-row product,
 /// the single-row and few-row GEMVs and the fused decode kernels.
 fn weight_shader_sources(format: WeightFormat, subgroups: bool) -> [(String, String); 5] {
     let name = format.name();
-    // The tiled matmul also serves training with transposed and batched operands, so its
-    // f32/f16 loads go through the strides.
-    let matmul =
-        weights::specialize(include_str!("shaders/matmul.wgsl"), format, "B", "base + r * p.b_rs + c * p.b_cs");
-    let gemv = weights::specialize(include_str!("shaders/gemv.wgsl"), format, "wp", "base + r * n + c");
-    let gemv_rows = weights::specialize(include_str!("shaders/gemv_rows.wgsl"), format, "wp", "base + r * n + c");
+    let matmul = weights::specialize(include_str!("shaders/matmul_weights.wgsl"), format, "wp");
+    let gemv = weights::specialize(include_str!("shaders/gemv.wgsl"), format, "wp");
+    let gemv_rows = weights::specialize(include_str!("shaders/gemv_rows.wgsl"), format, "wp");
     let decode_src = format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/decode.wgsl"));
-    let decode = weights::specialize(&decode_src, format, "wp", "base + r * n + c");
-    let embed = weights::specialize(include_str!("shaders/embed.wgsl"), format, "wp", "base + r * n + c");
+    let decode = weights::specialize(&decode_src, format, "wp");
+    let embed = weights::specialize(include_str!("shaders/embed.wgsl"), format, "wp");
     [
-        (format!("matmul_{name}"), matmul),
+        (format!("matmul_weights_{name}"), matmul),
         (format!("gemv_{name}"), gemv),
         (format!("gemv_rows_{name}"), gemv_rows),
         (format!("decode_{name}"), decode),
@@ -372,8 +398,13 @@ impl GpuContext {
                 format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/transformer.wgsl")).into(),
             ),
         });
+        let matmul = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("matmul"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/matmul.wgsl").into()),
+        });
         let pipeline = |entry: &str| compute_pipeline(&device, &tf, entry);
         let kernels = Pipelines {
+            matmul: compute_pipeline(&device, &matmul, "main"),
             rms_norm: pipeline("rms_norm"),
             rope: pipeline("rope"),
             silu_mul: pipeline("silu_mul"),
@@ -426,7 +457,7 @@ impl GpuContext {
             let [matmul, gemv, gemv_rows, decode, embed] =
                 weight_shader_sources(format, self.subgroups).map(|(label, source)| module(&label, source));
             WeightPipelines {
-                matmul: compute_pipeline(&self.device, &matmul, "main"),
+                matmul_weights: compute_pipeline(&self.device, &matmul, "matmul_weights"),
                 gemv: compute_pipeline(&self.device, &gemv, "gemv"),
                 gemv_rows: compute_pipeline(&self.device, &gemv_rows, "gemv_rows"),
                 norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
@@ -485,13 +516,9 @@ impl GpuContext {
         b: &wgpu::Buffer,
         c: &wgpu::Buffer,
     ) -> Result<(), GpuError> {
-        let gx = dims.n.div_ceil(TILE);
-        let gy = dims.m.div_ceil(TILE);
-        let max = self.limits.max_compute_workgroups_per_dimension as usize;
-        if gx > max || gy > max || dims.batch > max {
-            return Err(GpuError::TooLarge(format!("dispatch {gx}x{gy}x{} exceeds {max}", dims.batch)));
-        }
-        let params = dims.params(offsets.0, offsets.1, offsets.2);
+        let (kernel, params, groups) = dims.tiled(offsets, WeightFormat::F32)?;
+        let (gx, gy, gz) = checked_groups(self, kernel, groups)?;
+        let pipeline = self.pipeline(kernel);
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matmul-params"),
             contents: bytemuck::cast_slice(&params),
@@ -499,7 +526,7 @@ impl GpuContext {
         });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("matmul"),
-            layout: &self.pipeline(Kernel::Matmul(WeightFormat::F32)).get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: a.as_entire_binding() },
@@ -509,9 +536,9 @@ impl GpuContext {
         });
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("matmul"), timestamp_writes: None });
-        pass.set_pipeline(self.pipeline(Kernel::Matmul(WeightFormat::F32)));
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(gx as u32, gy as u32, dims.batch as u32);
+        pass.dispatch_workgroups(gx, gy, gz);
         Ok(())
     }
 
@@ -847,8 +874,10 @@ impl GpuContext {
 /// A compute kernel of this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kernel {
-    /// Tiled, batched SGEMM with `B` in the given format.
-    Matmul(WeightFormat),
+    /// Tiled, batched SGEMM with transposes.
+    Matmul,
+    /// Product of many rows with the weights in the given format.
+    MatmulWeights(WeightFormat),
     /// Single-row matrix product with the weights in the given format.
     Gemv(WeightFormat),
     /// Product of a few rows with the weights in the given format.
@@ -891,11 +920,15 @@ fn params8(p: [u32; 8]) -> KernelParams {
     out
 }
 
+/// Workgroups of a dispatch in each dimension.
+type Groups = (usize, usize, usize);
+
 impl GpuContext {
     fn pipeline(&self, kernel: Kernel) -> &wgpu::ComputePipeline {
         let k = &self.kernels;
         match kernel {
-            Kernel::Matmul(f) => &self.weight_pipelines(f).matmul,
+            Kernel::Matmul => &k.matmul,
+            Kernel::MatmulWeights(f) => &self.weight_pipelines(f).matmul_weights,
             Kernel::Gemv(f) => &self.weight_pipelines(f).gemv,
             Kernel::GemvRows(f) => &self.weight_pipelines(f).gemv_rows,
             Kernel::NormQkvRope(f) => &self.weight_pipelines(f).norm_qkv_rope,
@@ -976,11 +1009,7 @@ fn groups_256(n: usize) -> usize {
 
 /// Checks a dispatch against `max_compute_workgroups_per_dimension` (65535 on most devices).
 /// Exceeding it is a wgpu validation error, so it must be rejected before recording.
-fn checked_groups(
-    ctx: &GpuContext,
-    kernel: Kernel,
-    groups: (usize, usize, usize),
-) -> Result<(u32, u32, u32), GpuError> {
+fn checked_groups(ctx: &GpuContext, kernel: Kernel, groups: Groups) -> Result<(u32, u32, u32), GpuError> {
     let max = ctx.limits.max_compute_workgroups_per_dimension as usize;
     if groups.0 > max || groups.1 > max || groups.2 > max {
         return Err(GpuError::TooLarge(format!(
@@ -1029,7 +1058,8 @@ pub struct NormSwiglu {
 
 pub trait Kernels: KernelSink {
     /// `c[c_off..] (+)= op(a[a_off..]) · op(b[b_off..])`. Single-row, non-transposed products
-    /// (decode) use a dedicated GEMV kernel; everything else uses the tiled SGEMM.
+    /// (decode) use a dedicated GEMV kernel, and products of a few rows another. The rest is
+    /// computed in tiles, by a faster kernel if nothing is transposed or batched.
     fn matmul(
         &mut self,
         dims: &MatmulDims,
@@ -1041,7 +1071,7 @@ pub trait Kernels: KernelSink {
     }
 
     /// [`Kernels::matmul`] with `b` holding weights in `format` (see [`WeightFormat`]):
-    /// its offset is in that format's units, and quantized weights must be a plain
+    /// its offset is in that format's units, and weights in any other than `F32` must be a plain
     /// row-major `[k, n]` matrix (no transpose, no batch). Arithmetic stays f32.
     fn matmul_weights(
         &mut self,
@@ -1051,13 +1081,7 @@ pub trait Kernels: KernelSink {
         c: (&GpuBuffer, usize),
         format: WeightFormat,
     ) -> Result<(), GpuError> {
-        if format.is_quantized() && (dims.b_trans || dims.batch != 1) {
-            return Err(GpuError::TooLarge(format!(
-                "{} weights must be a single non-transposed matrix",
-                format.name()
-            )));
-        }
-        let (few, left_over) = few_rows_max(format);
+        let (few, left_over) = few_rows_max(format, dims.n);
         let rest = dims.m % TILE;
         if dims.m > TILE && (1..=left_over).contains(&rest) && dims.batch == 1 && !dims.a_trans && !dims.b_trans {
             let full = dims.m - rest;
@@ -1083,9 +1107,9 @@ pub trait Kernels: KernelSink {
             self.emit(gemv, params, &[a.0, b.0, c.0], groups);
             return Ok(());
         }
-        let tiled = Kernel::Matmul(format);
-        let groups = checked_groups(self.context(), tiled, (dims.n.div_ceil(TILE), dims.m.div_ceil(TILE), dims.batch))?;
-        self.emit(tiled, dims.params(a.1, b.1, c.1), &[a.0, b.0, c.0], groups);
+        let (kernel, params, groups) = dims.tiled((a.1, b.1, c.1), format)?;
+        let groups = checked_groups(self.context(), kernel, groups)?;
+        self.emit(kernel, params, &[a.0, b.0, c.0], groups);
         Ok(())
     }
 
@@ -1602,6 +1626,7 @@ mod tests {
             sources.push((format!("attention_tile_{}", kv.name()), kv::tile_shader_source(kv)));
             sources.push((format!("attention_decode_{}", kv.name()), kv::decode_shader_source(kv)));
         }
+        sources.push(("matmul".into(), include_str!("shaders/matmul.wgsl").into()));
         for format in WeightFormat::ALL {
             for subgroups in [false, true] {
                 sources.extend(
@@ -1619,6 +1644,8 @@ mod tests {
             assert!(shader.contains(&format!("const KS: u32 = {}u; // 256 / CT", 256 / (cols / 8))));
         }
         assert!(include_str!("shaders/gemv_rows.wgsl").contains(&format!("const RT: u32 = {GEMV_ROWS}u;")));
+        let tiled = include_str!("shaders/matmul_weights.wgsl");
+        assert!(tiled.contains(&format!("const BM: u32 = {TILE}u;\nconst BN: u32 = {WEIGHT_TILE_COLS}u;")));
         for (label, source) in sources {
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&source)));
@@ -1658,7 +1685,8 @@ mod tests {
         // cover partial quantization groups, padded rows and both halves of a packed f16 word; a matrix
         // encoded after another exercises non-zero offsets.
         for format in WeightFormat::ALL {
-            for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (4, 384, 1024), (70, 129, 65)] {
+            for &(m, k, n) in &[(1, 37, 51), (1, 384, 1024), (5, 33, 70), (4, 384, 1024), (70, 129, 65), (130, 46, 300)]
+            {
                 let a = pseudo(m * k, 1);
                 let b = pseudo(k * n, 2);
                 let mut words = Vec::new();
@@ -1700,9 +1728,9 @@ mod tests {
     #[test]
     fn every_number_of_rows_takes_a_kernel_that_covers_it() {
         let Some(ctx) = gpu() else { return };
-        let (k, n, x_off, c_off) = (45, 70, 3, 5);
-        for format in WeightFormat::ALL {
-            let (few, left_over) = few_rows_max(format);
+        let (k, x_off, c_off) = (45, 3, 5);
+        for (format, n) in WeightFormat::ALL.into_iter().flat_map(|f| [(f, 70), (f, 2050)]) {
+            let (few, left_over) = few_rows_max(format, n);
             assert!(left_over <= few && few < TILE, "{format:?}: the rest must fit the few-row kernel");
             let w = pseudo(k * n, 2);
             let mut words = Vec::new();
@@ -1710,8 +1738,8 @@ mod tests {
             let w = format.decode(&words, w_off, k, n);
             let wb = ctx.upload_u32(&words, "w").unwrap();
             let after = [1, 2, left_over, left_over + 1].map(|r| TILE + r);
-            let rows = [1, 2, few - 1, few, few + 1, TILE - 1, TILE].into_iter().chain(after);
-            for m in rows.chain([2 * TILE, 2 * TILE + 3]) {
+            let rows = [1, 2, few - 1, few, few + 1, TILE - 1, TILE];
+            for m in rows.into_iter().chain(after).chain([2 * TILE, 2 * TILE + 3]) {
                 let (x, c) = (pseudo(x_off + m * k, 1), pseudo(c_off + m * n + 7, 3));
                 let xb = ctx.upload(&x, "x").unwrap();
                 for accumulate in [false, true] {
@@ -1726,7 +1754,7 @@ mod tests {
                         let sum: f32 = row.iter().enumerate().map(|(q, x)| x * w[q * n + i % n]).sum();
                         *v = if accumulate { *v + sum } else { sum };
                     }
-                    let what = format!("{format:?}, {m} rows, accumulate {accumulate}");
+                    let what = format!("{format:?}, {m} rows, {n} columns, accumulate {accumulate}");
                     assert_close(&read_all(ctx, &cb), &want, 1e-3, &what);
                 }
             }
