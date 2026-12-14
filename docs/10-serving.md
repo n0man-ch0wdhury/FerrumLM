@@ -53,16 +53,17 @@ steps.
 step:  start waiting requests on free sequences
        sample a token for every request whose logits are ready, and send its text
        find KV-cache pages for every request, the oldest first
-       run the new tokens of all of them in one GPU pass
-       process up to 64 tokens of the prompts of the others (512 if nothing is generating)
+       run in one GPU pass the new token of each request that is generating, and as much of the
+         oldest prompt as fits in 64 tokens together with them (512 if nothing is generating)
 ```
 
 A request's state is its tokens. Those that the engine has not cached yet are what is left to
 run: many are a prompt, one is a token to decode, none means that there are logits to sample.
 
 * **Prompts in small parts.** A prompt of 2,000 tokens takes seconds, in which nothing else
-  would move. In parts of 64, the size of the kernels' tiles, the others continue, slower. The
-  oldest prompt goes first.
+  would move. In steps of 64 tokens, the size of the kernels' tiles, the others continue, slower.
+  The oldest prompt goes first. It shares the pass of the generating requests
+  ([docs/13](13-batched-decoding.md) §2).
 * **How many.** `--parallel` defaults to 4 on the GPU, as more mostly divide the same
   throughput. On the CPU the default is 1, because several gain no speed there.
 * **Memory.** On the GPU the requests share a pool of KV-cache pages
@@ -88,8 +89,23 @@ sent together:
 | Qwen2.5 0.5B, f16 | 87 tok/s | 232 tok/s | 5.2 s → 0.13 s |
 | Llama 3.2 1B, q8 | 61 tok/s | 185 tok/s | 7.4 s → 0.38 s |
 
-While a prompt of about 2,000 tokens was processed, a running chat went on at about 9 (Qwen) and
-6 tok/s (Llama), and never paused for more than 0.12 and 0.18 s.
+A long prompt that arrives while a chat is running, over HTTP. "Separate" runs the chat's token and 64
+tokens of the prompt in two passes, as the server did before:
+
+| Model, prompt | Step | First token | Running chat | Longest pause |
+| --- | --- | --- | --- | --- |
+| SmolLM2 1.7B q8, 3,612 tokens | separate, 64 | 8.70 s | 6.6 tok/s | 168 ms |
+| | **shared, 64** | 7.66 s | 7.6 tok/s | 148 ms |
+| | shared, 128 | 6.36 s | 4.5 tok/s | 251 ms |
+| Llama 3.2 1B q8, 3,086 tokens | separate, 64 | 5.08 s | 9.7 tok/s | 114 ms |
+| | **shared, 64** | 4.35 s | 11.3 tok/s | 97 ms |
+| | shared, 128 | 3.41 s | 7.2 tok/s | 154 ms |
+| SmolLM2 360M f16, 3,612 tokens | separate, 64 | 4.40 s | 13.0 tok/s | 91 ms |
+| | **shared, 64** | 3.98 s | 14.6 tok/s | 82 ms |
+| | shared, 128 | 2.36 s | 12.4 tok/s | 101 ms |
+
+The server uses 64. Steps of 128 tokens answer the new request sooner, but slow the running chat by
+over a third with the two larger models.
 
 SmolLM2 1.7B (q8) has room for only two contexts of 4,096 tokens on this GPU. They are enough to
 run four such chats at once, at 141 tok/s in total. While each request reserved a whole context, only
