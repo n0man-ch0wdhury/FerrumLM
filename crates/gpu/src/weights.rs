@@ -262,23 +262,20 @@ fn quantize_q4(x: &[f32], q: &mut [i32]) -> f16 {
 
 /// WGSL for `load_w(base, r, c, n, k) -> f32` (element `(r, c)` of the `[k, n]` matrix at
 /// `base`) and `load_w2(base, r, c, n, k) -> vec2<f32>` (elements `c` and `c + 1`, `c` even)
-/// reading the `u32` (or `f32` for [`WeightFormat::F32`]) array `array`.
-///
-/// For `F32` and `F16` the element index is `index`, an expression over `base`, `r`, `c`
-/// and `n` (the tiled matmul passes its strides here); quantized formats need the plain
-/// row-major layout of [`WeightFormat::encode`].
-pub(crate) fn loaders(format: WeightFormat, array: &str, index: &str) -> String {
+/// reading the `u32` (or `f32` for [`WeightFormat::F32`]) array `array`, in the layout of
+/// [`WeightFormat::encode`].
+pub(crate) fn loaders(format: WeightFormat, array: &str) -> String {
     match format {
         WeightFormat::F32 => format!(
-            "fn load_w(base: u32, r: u32, c: u32, n: u32, k: u32) -> f32 {{ return {array}[{index}]; }}\n\
+            "fn load_w(base: u32, r: u32, c: u32, n: u32, k: u32) -> f32 {{ return {array}[base + r * n + c]; }}\n\
              fn load_w2(base: u32, r: u32, c: u32, n: u32, k: u32) -> vec2<f32> {{\n\
              \x20   return vec2<f32>(load_w(base, r, c, n, k), load_w(base, r, c + 1u, n, k));\n}}\n"
         ),
         WeightFormat::F16 => format!(
             "fn load_w(base: u32, r: u32, c: u32, n: u32, k: u32) -> f32 {{\n\
-             \x20   let i = {index};\n    return unpack2x16float({array}[i >> 1u])[i & 1u];\n}}\n\
+             \x20   let i = base + r * n + c;\n    return unpack2x16float({array}[i >> 1u])[i & 1u];\n}}\n\
              fn load_w2(base: u32, r: u32, c: u32, n: u32, k: u32) -> vec2<f32> {{\n\
-             \x20   let i = {index};\n    return unpack2x16float({array}[i >> 1u]);\n}}\n"
+             \x20   let i = base + r * n + c;\n    return unpack2x16float({array}[i >> 1u]);\n}}\n"
         ),
         _ => {
             let (epw, bits, group) = (format.per_word(), 32 / format.per_word(), format.group());
@@ -360,14 +357,14 @@ fn loaders8(format: WeightFormat, array: &str) -> String {
 
 /// `source` with the weight array's element type switched to `u32` for packed formats (on
 /// the line marked `// FERRUM_W_BINDING`) and the loaders inserted at `// FERRUM_W_LOADERS`.
-pub(crate) fn specialize(source: &str, format: WeightFormat, array: &str, index: &str) -> String {
+pub(crate) fn specialize(source: &str, format: WeightFormat, array: &str) -> String {
     let binding = source
         .lines()
         .find(|l| l.contains("// FERRUM_W_BINDING"))
         .expect("weight shader without a FERRUM_W_BINDING line");
     let packed = binding.replace("array<f32>", "array<u32>");
     assert!(format == WeightFormat::F32 || packed != binding, "FERRUM_W_BINDING line has no array<f32>");
-    let code = loaders(format, array, index) + &loaders8(format, array);
+    let code = loaders(format, array) + &loaders8(format, array);
     let out = source.replace("// FERRUM_W_LOADERS", &code);
     if format == WeightFormat::F32 {
         out

@@ -13,8 +13,11 @@ fn main() {
         Err(e) => return eprintln!("{e}"),
     };
     println!("device: {}", ctx.description());
-    // The weight shapes of Qwen2.5 0.5B, Llama 3.2 1B and SmolLM2 1.7B: up, down, attention.
-    for (k, n) in [(896, 4864), (4864, 896), (2048, 8192), (8192, 2048), (2048, 2048)] {
+    // Weight shapes of Qwen2.5 0.5B, SmolLM2 360M, and Llama 3.2 1B and SmolLM2 1.7B: up, down,
+    // attention.
+    for (k, n) in
+        [(896, 4864), (4864, 896), (960, 2560), (960, 960), (960, 320), (2048, 8192), (8192, 2048), (2048, 2048)]
+    {
         let b: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 * 0.1).collect();
         for format in WeightFormat::ALL {
             let mut words = Vec::new();

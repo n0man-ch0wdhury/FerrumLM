@@ -2,7 +2,8 @@
 //
 // Each 16×16 workgroup computes a 64×64 tile of C. Every invocation accumulates a 4×4
 // register block, staging 64×16 slices of A and 16×64 slices of B in workgroup memory.
-// Transposes and batch layouts are expressed purely through element strides.
+// Transposes and batch layouts are expressed purely through element strides. Products without
+// either take matmul_weights.wgsl, which is faster.
 
 struct Params {
     m: u32, n: u32, k: u32, accumulate: u32,
@@ -13,11 +14,7 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> A: array<f32>;
-@group(0) @binding(2) var<storage, read> B: array<f32>; // FERRUM_W_BINDING
-// ferrum-gpu builds one module per weight format: B's element type and load_w (element
-// (r, c) of B, inserted at the loaders marker) differ. f32 and f16 B honour the strides;
-// quantized B must be a plain row-major [k, n] matrix (no transpose, no batch).
-// FERRUM_W_LOADERS
+@group(0) @binding(2) var<storage, read> B: array<f32>;
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
 
 const BM: u32 = 64u;
@@ -63,7 +60,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let gc = col0 + nn;
             var bv = 0.0;
             if (gkb < p.k && gc < p.n) {
-                bv = load_w(b_base, gkb, gc, p.n, p.k);
+                bv = B[b_base + gkb * p.b_rs + gc * p.b_cs];
             }
             Bs[kb * BN + nn] = bv;
         }
