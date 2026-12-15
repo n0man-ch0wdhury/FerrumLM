@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use ferrum_infer::chat::ChatTemplate;
-use ferrum_infer::speculative::Speculator;
+use ferrum_infer::speculative::{Follow, Speculator};
 use ferrum_infer::{InferenceEngine, Sampler, Utf8Stream, KV_PAGE};
 use ferrum_tensor::device::Device;
 
@@ -83,8 +83,8 @@ pub struct Worker<'a> {
     build: Box<dyn FnMut() -> anyhow::Result<Engines> + 'a>,
     engine: Option<(InferenceEngine, SuspendClock)>,
     draft: Option<Speculator>,
-    /// The generation that the draft follows, as its number among those admitted.
-    drafting: usize,
+    /// The generation that the draft follows on each sequence, as its number among those admitted.
+    drafting: Vec<usize>,
     template: Option<ChatTemplate>,
     defaults: SamplingDefaults,
     waiting: VecDeque<Job>,
@@ -150,7 +150,7 @@ impl<'a> Worker<'a> {
             template: ChatTemplate::select(template, engine.tokenizer()).map_err(anyhow::Error::msg)?,
             engine: Some((engine, clock)),
             draft,
-            drafting: 0,
+            drafting: vec![0; n],
             defaults,
             waiting: VecDeque::new(),
             tasks: (0..n).map(|_| None).collect(),
@@ -188,7 +188,7 @@ impl<'a> Worker<'a> {
             self.draft = None;
             let Engines { target, draft } = (self.build)()?;
             self.draft = draft.map(|d| d.with_sequences(n)).transpose()?;
-            self.drafting = 0;
+            self.drafting.fill(0);
             self.engine = Some((target.with_kv_pool(n, self.kv_tokens)?, clock));
         }
         Ok(&mut self.engine.as_mut().expect("just built").0)
@@ -285,10 +285,17 @@ impl<'a> Worker<'a> {
         let ready = (0..order.len()).map(ready).take_while(|&r| r).count();
         order.truncate(ready);
 
-        // With a single request, a draft model can help. Several already share the cost of
+        // With one or two requests, a draft model can help. More already share the cost of
         // reading the weights, and checking proposals for each would take that away again.
-        if self.draft.is_some() && self.tasks.iter().flatten().count() == 1 && self.speculate(order[0]) {
-            return Ok(());
+        if self.draft.is_some() && self.tasks.iter().flatten().count() == order.len() {
+            let done = match order[..] {
+                [s] => self.speculate(s),
+                [a, b] => self.speculate_for_two([a, b]),
+                _ => false,
+            };
+            if done {
+                return Ok(());
+            }
         }
         let engine = &mut self.engine.as_mut().expect("just built").0;
 
@@ -359,9 +366,10 @@ impl<'a> Worker<'a> {
         let task = self.tasks[s].as_mut().expect("has a task");
         let engine = &mut self.engine.as_mut().expect("there is an engine").0;
         let draft = self.draft.as_mut().expect("there is a draft");
-        if std::mem::replace(&mut self.drafting, self.last_used[s]) != self.last_used[s] {
+        if std::mem::replace(&mut self.drafting[s], self.last_used[s]) != self.last_used[s] {
             draft.start(s, &task.tokens);
         }
+        draft.go_on(s);
         #[cfg(test)]
         let before = draft.stats().drafted;
         draft.round(engine, &mut task.sampler, &mut task.tokens, end);
@@ -377,6 +385,57 @@ impl<'a> Worker<'a> {
         // A prompt that was cached up to its last token comes here directly.
         if !task.report_start() || !new.into_iter().all(|t| task.accept(t, engine)) {
             self.tasks[s] = None;
+        }
+        true
+    }
+
+    /// [`Self::speculate`] for two tasks, the only ones. Both must be past their prompts.
+    fn speculate_for_two(&mut self, pair: [usize; 2]) -> bool {
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let (mut known, mut end) = ([0; 2], [0; 2]);
+        for (i, &s) in pair.iter().enumerate() {
+            let task = self.tasks[s].as_ref().expect("has a task");
+            engine.select(s);
+            known[i] = task.tokens.len();
+            end[i] = known[i] + task.budget - task.usage.completion;
+            if !task.speculate || engine.pos() + 1 != known[i] {
+                return false;
+            }
+        }
+        // Neither must give up its cache for a guess.
+        if !(0..2).all(|i| self.make_room(pair[i], (known[i] + 1).min(end[i] - 1), &[])) {
+            return false;
+        }
+
+        let engine = &mut self.engine.as_mut().expect("there is an engine").0;
+        let draft = self.draft.as_mut().expect("there is a draft");
+        for s in pair {
+            if std::mem::replace(&mut self.drafting[s], self.last_used[s]) != self.last_used[s] {
+                draft.start(s, &self.tasks[s].as_ref().expect("has a task").tokens);
+            }
+        }
+        // In their places, so that they hear of it if this panics.
+        let mut tasks =
+            self.tasks.get_disjoint_mut(pair).expect("two sequences").map(|t| t.as_mut().expect("has a task"));
+        let mut follow = tasks.iter_mut().zip(pair).zip(end).map(|((task, sequence), end)| {
+            let Task { sampler, tokens, .. } = &mut **task;
+            Follow { sequence, sampler, tokens, end }
+        });
+        let both = [(); 2].map(|()| follow.next().expect("two tasks"));
+        let _drafted = draft.round_two(engine, both);
+        #[cfg(test)]
+        {
+            self.drafted = (self.drafted.0 + _drafted, self.drafted.1 + 1);
+        }
+        let new = [0, 1].map(|i| tasks[i].tokens.split_off(known[i]));
+        // The system may have been suspended during the round, and the tokens be garbage.
+        self.drop_if_lost();
+        let Some((engine, _)) = &self.engine else { return true };
+        for (s, new) in pair.into_iter().zip(new) {
+            let task = self.tasks[s].as_mut().expect("has a task");
+            if !task.report_start() || !new.into_iter().all(|t| task.accept(t, engine)) {
+                self.tasks[s] = None;
+            }
         }
         true
     }

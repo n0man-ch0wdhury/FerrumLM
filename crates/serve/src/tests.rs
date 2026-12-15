@@ -665,17 +665,17 @@ fn a_draft_model_does_not_change_the_output() {
     }
 }
 
-/// The draft helps a request that runs alone. It stays out of the way of several, and of one whose
-/// client wants the same output again.
+/// The draft helps one request or two. It stays out of the way of more, and of those whose client
+/// wants the same output again.
 #[test]
-fn the_draft_model_is_for_single_requests() {
+fn the_draft_model_is_for_one_or_two_requests() {
     use ferrum_infer::speculative::Speculator;
     let build = || {
         let target = engine();
         let draft = Some(Speculator::new(engine(), &target, Some(3))?);
         Ok(Engines { target, draft })
     };
-    let mut w = worker(build, 2);
+    let mut w = worker(build, 3);
     let mut rounds = |requests: Vec<GenRequest>| {
         w.drafted = (0, 0);
         let events: Vec<_> = requests.into_iter().map(|r| submit(&mut w, r)).collect();
@@ -693,5 +693,11 @@ fn the_draft_model_is_for_single_requests() {
     assert_eq!(rounds(vec![sampled(None)]), (15, 6));
     assert_eq!(rounds(vec![sampled(Some(1))]), (0, 0));
     assert_eq!(rounds(vec![GenRequest { seed: Some(1), ..request("Hello", 21) }]), (15, 6));
-    assert_eq!(rounds(vec![request("Hello", 21), request("Hello", 21)]), (0, 0));
+    // Two at a time, and the last token alone.
+    let (proposals, steps) = rounds(vec![request("Hello", 21), request("Hello", 21)]);
+    assert!(proposals >= 18 && (10..=14).contains(&steps), "{proposals} proposals in {steps} rounds");
+    let seeded = GenRequest { seed: Some(1), ..sampled(Some(1)) };
+    assert_eq!(rounds(vec![request("Hello", 2), seeded]), (0, 0));
+    let (_, steps) = rounds(vec![request("Hello", 21), request("Hello", 21), request("Hello", 21)]);
+    assert!(steps <= 1, "{steps} rounds with three requests");
 }
