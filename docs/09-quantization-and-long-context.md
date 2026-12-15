@@ -381,6 +381,25 @@ checkpoint):
 
 `q8_0` weights are close to lossless. `q4_0` costs Qwen2.5-0.5B about 20%.
 
+These runs feed one token at a time, so they do not use the kernels for prompts. The same text in
+passes of 256 tokens does, here in windows of 2,048 tokens. "Before" is the version before the larger blocks in
+`matmul_weights` and `attention_tile`:
+
+| Model, weights, KV-cache | Tokens | Before | Now |
+| --- | --- | --- | --- |
+| SmolLM2-135M, f32, f32 (CPU: 19.2460) | 8,188 | 19.2460 | 19.2460 |
+| SmolLM2-135M, f16, f16 | 8,188 | 19.2462 | 19.2461 |
+| Qwen2.5-0.5B, f16, f16 | 16,376 | 15.4163 | 15.4161 |
+| Qwen2.5-0.5B, q8, f16 | 16,376 | 15.4185 | 15.4185 |
+| Qwen2.5-0.5B, q4, f16 | 16,376 | 18.1932 | 18.1934 |
+| Qwen2.5-0.5B, f16, q8 | 16,376 | 15.7094 | 15.7001 |
+| Llama 3.2 1B, q8, f16 | 16,376 | 19.2110 | 19.2111 |
+| SmolLM2-1.7B, q8, f16 | 8,188 | 8.9945 | 8.9944 |
+| SmolLM2-1.7B, q4, f16 | 8,188 | 10.3005 | 10.3006 |
+
+The faster kernels cost no accuracy. With the q8 cache, rounding can move a stored value by a whole step, so
+that row differs more, by 0.06%.
+
 **Longer context.** With 8,192-token windows, Qwen2.5-0.5B's perplexity (GPU, f16 weights,
 f32 cache, 16,382 tokens) falls from 20.44 to 12.81, so the model uses the extra context.
 The f16 and q8 caches were not measured at that length.

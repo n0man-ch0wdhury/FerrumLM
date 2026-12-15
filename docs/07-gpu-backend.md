@@ -117,7 +117,9 @@ data. They are bound by moving activations and gradients across PCIe, not by com
 and weights are only about a tenth of that traffic. So caching weights on the device, or
 merging the two gradient products (`linear_backward`, about +4% for nano), helps only a
 little. The CPU-side work bounds the rest: even free matmuls would give at most about
-1.6×.
+1.6×. The kernel for weight products that is twice as fast (§6) confirms this. Forty steps
+at batch 4 × 256 took 23.2 to 25.1 s before and 22.1 to 23.2 s after it (nano), and 39.3 to 41.3 s and
+39.6 to 40.0 s (small), which is within the noise. The printed losses are the same.
 
 ## 4. Inference path: everything resident
 
