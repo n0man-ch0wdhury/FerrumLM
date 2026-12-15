@@ -200,8 +200,22 @@ pair of models pays, `--draft-tokens 3` is slightly faster.
 The tests run the chooser against simulated times, with every share of accepted proposals and with
 text that changes.
 
-`ferrum-cli serve` takes the same options and uses the draft model while a single request runs
+`ferrum-cli serve` takes the same options and uses the draft model while one or two requests run
 ([docs/10](10-serving.md) §2).
+
+**Two generations at once** (`Speculator::round_two`). The GPU reads the weights once for 4 rows, and
+without proposals two generations use 2 of them. Times of a pass with prompts of 200 tokens:
+
+| Rows | 1 | 2 | 3 | 4 | 6 | 8 | 12 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1.7B, q8 | 20.4 ms | 24.2 | 26.0 | 27.1 | 48.8 | 51.1 | 76.9 |
+| 135M, f16 (draft) | 4.7 ms | 7.2 | 7.6 | 8.2 | | | |
+
+So one proposal for each costs 3 ms in the target and about 8 ms in the draft, while three for each would
+double the target's pass. `PairChoice` therefore chooses between a proposal for both, for the one
+where more are accepted, and for none. It compares `(2 + a₁ + a₂) / time` with measured times.
+A fixed `--draft-tokens` counts as 1 here. The draft's KV-cache holds one context for all. If two long
+conversations do not fit, the second goes on without proposals.
 
 **Limits.** In `ferrum-cli chat`, the draft model processes the prompt even if it is not used
 afterwards. Both models take GPU memory, and both use the same formats.

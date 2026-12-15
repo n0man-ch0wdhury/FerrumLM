@@ -92,7 +92,7 @@ cargo run --release -p ferrum-cli -- chat \
 #    --draft-model DIR speeds up a large model with a small one that shares its vocabulary
 #    (25-86% faster for SmolLM2-1.7B on an RTX 2050 with short prompts, little with long
 #    ones), with the same output. See docs/11 for when it pays. serve takes it too, and uses
-#    it while a single request runs (docs/10 §2).
+#    it while one or two requests run (docs/10 §2).
 
 # 5. Benchmark prefill latency, decode throughput and KV-cache footprint
 cargo run --release -p ferrum-cli -- bench --preset nano --prompt-len 128 --gen-tokens 128

@@ -54,6 +54,9 @@ tiled kernel for the prompt, whose tokens share what they read, and the one for 
 others. The logits needed are those of the prompt's last token and of all that follow it, which are
 simply the last rows of the pass.
 
+`extend_batch_into` runs several tokens of each of several sequences and returns the logits of all of
+them. Speculative decoding for two generations uses it ([docs/11](11-speculative-decoding.md) §5).
+
 On the CPU, `decode_batch` runs the sequences one after the other. The results are right, but
 there is no gain. If the GPU fails, every sequence is rebuilt on the CPU from its tokens.
 

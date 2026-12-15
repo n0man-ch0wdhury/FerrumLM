@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::ensure;
 
-use crate::draft_length::{DraftLength, MAX_ADAPTIVE};
+use crate::draft_length::{DraftLength, PairChoice, MAX_ADAPTIVE};
 use crate::{truncate_prompt, GenerationStats, InferenceEngine, Sampler, Utf8Stream};
 
 /// `(token, probability)` pairs with distinct tokens; every other token has probability 0.
@@ -57,28 +57,63 @@ impl SpeculativeStats {
 /// A draft model that proposes tokens for a target, which stays with the caller.
 ///
 /// A generation is a list of tokens of which the target has cached all but the last.
-/// [`Self::round`] adds to it. Rounds and plain decode steps can be mixed freely, as the draft
-/// catches up with what it has not seen.
+/// [`Self::round`] adds to it, and [`Self::round_two`] to two at once. Rounds and plain decode
+/// steps can be mixed freely, as the draft catches up with what it has not seen.
 pub struct Speculator {
     draft: InferenceEngine,
     /// Proposals per round, or `None` to choose while generating.
     k: Option<usize>,
-    length: DraftLength,
-    /// Index and probability of the tokens from rounds without proposals, since the draft last ran.
-    plain: Vec<(usize, f32)>,
+    /// Most proposals of a round.
+    most: usize,
+    /// The generation on each of the draft's sequences.
+    following: Vec<Generation>,
+    /// The sequence of the one that [`Self::round`] goes on with.
+    current: usize,
+    generations: usize,
+    pair: PairChoice,
     /// The target's logits `[k + 1, V]`, or the draft's when it looks back.
     logits: Vec<f32>,
     /// The draft's distribution at each proposal.
     q: Vec<Distribution>,
-    p: Distribution,
-    /// Dense scratch `[V]`, all zero between uses.
-    dense: Vec<f32>,
+    scratch: Scratch,
+}
+
+/// What [`Speculator`] knows about a generation that it follows.
+#[derive(Clone)]
+struct Generation {
+    length: DraftLength,
+    /// Index and probability of the tokens from rounds without proposals, since the draft last ran.
+    plain: Vec<(usize, f32)>,
     stats: SpeculativeStats,
-    /// Tokens at the start of the generation.
+    /// Tokens at its start.
     started_at: usize,
-    /// When each of the draft's sequences was last followed, as a count of generations.
-    last_used: Vec<usize>,
-    generations: usize,
+    /// Its number among all generations (0: there was none).
+    number: usize,
+}
+
+impl Generation {
+    fn new(started_at: usize, number: usize) -> Self {
+        let (length, stats) = (DraftLength::new(), SpeculativeStats::default());
+        Self { length, plain: Vec::new(), stats, started_at, number }
+    }
+}
+
+/// One of the generations of [`Speculator::round_two`].
+pub struct Follow<'a> {
+    /// Its sequence in both engines.
+    pub sequence: usize,
+    /// How its tokens are chosen.
+    pub sampler: &'a mut Sampler,
+    /// The prompt and the output so far.
+    pub tokens: &'a mut Vec<u32>,
+    /// The most that `tokens` may grow to.
+    pub end: usize,
+}
+
+struct Scratch {
+    p: Distribution,
+    /// Dense, `[V]`, all zero between uses.
+    dense: Vec<f32>,
 }
 
 impl Speculator {
@@ -98,18 +133,17 @@ impl Speculator {
             "the draft model's vocabulary differs from the target's"
         );
         Ok(Self {
-            logits: vec![0.0; if k.is_none() { LOOK_BACK } else { most + 1 } * vocab],
-            q: vec![Vec::new(); most],
-            p: Vec::new(),
-            dense: vec![0.0; vocab],
-            stats: SpeculativeStats::default(),
-            started_at: 0,
-            last_used: vec![0; draft.sequences()],
+            // A round of two takes up to 4 rows.
+            logits: vec![0.0; if k.is_none() { LOOK_BACK } else { (most + 1).max(4) } * vocab],
+            q: vec![Vec::new(); most.max(2)],
+            scratch: Scratch { p: Vec::new(), dense: vec![0.0; vocab] },
+            following: vec![Generation::new(0, 0); draft.sequences()],
+            current: 0,
             generations: 0,
+            pair: PairChoice::default(),
             draft,
             k,
-            length: DraftLength::new(),
-            plain: Vec::new(),
+            most,
         })
     }
 
@@ -118,7 +152,8 @@ impl Speculator {
     pub fn with_sequences(mut self, n: usize) -> anyhow::Result<Self> {
         let context = self.draft.max_seq_len();
         self.draft = self.draft.with_kv_pool(n, context)?;
-        self.last_used = vec![0; n];
+        self.following = vec![Generation::new(0, 0); n];
+        self.current = 0;
         Ok(self)
     }
 
@@ -127,56 +162,63 @@ impl Speculator {
         &self.draft
     }
 
-    /// Most tokens that a round proposes.
+    /// Most tokens that a round proposes for a generation.
     pub fn most(&self) -> usize {
-        self.q.len()
+        self.most
     }
 
-    /// Statistics since the last [`Self::start`].
+    /// Statistics of the generation that [`Self::round`] goes on with.
     pub fn stats(&self) -> SpeculativeStats {
-        self.stats
+        self.following[self.current].stats
     }
 
     /// Begins a generation on the draft's `sequence`, which keeps what it has cached of `tokens`.
     pub fn start(&mut self, sequence: usize, tokens: &[u32]) {
-        self.stats = SpeculativeStats::default();
-        self.length = DraftLength::new();
-        self.plain.clear();
-        self.started_at = tokens.len();
         self.generations += 1;
-        self.last_used[sequence] = self.generations;
+        self.following[sequence] = Generation::new(tokens.len(), self.generations);
+        self.current = sequence;
         self.draft.select(sequence);
         let cached = self.draft.history().iter().zip(tokens).take_while(|(a, b)| a == b).count();
         self.draft.rewind(cached.min(tokens.len().saturating_sub(1)));
     }
 
-    /// Makes sure that the draft has KV-cache for `len` tokens of the current generation.
-    fn make_room(&mut self, len: usize) {
+    /// Makes the generation on `sequence` the one that [`Self::round`] goes on with.
+    pub fn go_on(&mut self, sequence: usize) {
+        assert!(self.following[sequence].number > 0, "no generation was started on sequence {sequence}");
+        self.current = sequence;
+    }
+
+    /// Makes sure that the draft has KV-cache for `len` tokens of `sequence`, which becomes the
+    /// selected one. Others lose theirs for it, but not `partner`. Without one this always succeeds.
+    fn make_room(&mut self, sequence: usize, partner: Option<usize>, len: usize) -> bool {
+        self.draft.select(sequence);
         if self.draft.reserve(len) {
-            return;
+            return true;
         }
-        let current = self.last_used.iter().position(|&u| u == self.generations).expect("a generation was started");
-        let mut others: Vec<usize> = (0..self.last_used.len()).filter(|&s| s != current).collect();
-        others.sort_by_key(|&s| self.last_used[s]);
+        let mut others: Vec<usize> =
+            (0..self.following.len()).filter(|&s| s != sequence && Some(s) != partner).collect();
+        others.sort_by_key(|&s| self.following[s].number);
         for other in others {
             self.draft.select(other);
             self.draft.rewind(0);
-            self.draft.select(current);
+            self.draft.select(sequence);
             if self.draft.reserve(len) {
-                return;
+                return true;
             }
         }
-        unreachable!("the draft's KV-cache holds a whole context");
+        assert!(partner.is_some(), "the draft's KV-cache holds a whole context");
+        false
     }
 
-    /// Lets the draft catch up with `tokens` after rounds without it, and estimates from this how
+    /// Lets the selected sequence of the draft catch up with `tokens` after rounds without it, for
+    /// which it must have room, and estimates from this how
     /// many of its proposals would have been accepted.
     ///
     /// A proposal is accepted with probability `sum(min(p, q))`. The mean of `min(1, q/p)` over
     /// tokens drawn from `p` is an estimate of that without bias.
     fn look_back(&mut self, sampler: &mut Sampler, tokens: &[u32]) {
-        self.make_room(tokens.len() - 1);
-        let Self { draft, logits, q, length, plain, .. } = self;
+        let Self { draft, logits, q, following, .. } = self;
+        let Generation { length, plain, .. } = &mut following[draft.selected];
         let vocab = draft.config().vocab_size;
         let new = &tokens[draft.pos()..tokens.len() - 1];
         let (before, last) = new.split_at(new.len().saturating_sub(LOOK_BACK));
@@ -196,30 +238,51 @@ impl Speculator {
         plain.clear();
     }
 
-    /// The number of proposals for the next round of at most `room`, after what the draft has to
-    /// do before it.
-    fn plan(&mut self, sampler: &mut Sampler, tokens: &[u32], room: usize) -> usize {
-        let (known, context) = (tokens.len(), self.draft.max_seq_len());
-        if known > context {
-            return 0; // the draft has no room for the last token
+    /// Does what the draft has to do before the next round of the generation on `sequence`, and
+    /// selects it. Returns whether it can propose tokens then: it has room for `tokens` and is not
+    /// far behind them.
+    fn prepare(&mut self, sequence: usize, partner: Option<usize>, sampler: &mut Sampler, tokens: &[u32]) -> bool {
+        self.draft.select(sequence);
+        let known = tokens.len();
+        if known > self.draft.max_seq_len() {
+            return false; // the draft has no room for the last token
         }
-        let behind = known - 1 - self.draft.pos();
-        if behind > LOOK_BACK && behind > CATCH_UP_PER_TOKEN * (known - self.started_at) {
-            return 0;
+        let from = self.draft.pos();
+        let behind = known - 1 - from;
+        let Generation { started_at, length, .. } = &self.following[sequence];
+        if behind > LOOK_BACK && behind > CATCH_UP_PER_TOKEN * (known - started_at) {
+            return false;
         }
+        let look = match partner {
+            None => length.look_is_due(),
+            Some(_) => length.look_is_due_in_pair(),
+        };
         if behind > CATCH_UP {
-            let from = self.draft.pos();
-            self.make_room(from + CATCH_UP);
-            self.draft.extend(&tokens[from..from + CATCH_UP]);
-            return 0;
+            if self.make_room(sequence, partner, from + CATCH_UP) {
+                self.draft.extend(&tokens[from..from + CATCH_UP]);
+            }
+            return false;
         }
-        if self.k.is_none() && behind > 0 && self.length.look_is_due() {
+        if !self.make_room(sequence, partner, known) {
+            return false;
+        }
+        if self.k.is_none() && behind > 0 && look {
             self.look_back(sampler, tokens);
         }
+        true
+    }
+
+    /// The number of proposals for the next round of the current generation, at most `room`, after
+    /// what the draft has to do before it.
+    fn plan(&mut self, sampler: &mut Sampler, tokens: &[u32], room: usize) -> usize {
+        if !self.prepare(self.current, None, sampler, tokens) {
+            return 0;
+        }
         // Of `k` proposals, the last one does not run in the draft.
-        let k = self.k.unwrap_or_else(|| self.length.next()).min(room).min(context + 1 - known);
+        let most = room.min(self.draft.max_seq_len() + 1 - tokens.len());
+        let k = self.k.unwrap_or_else(|| self.following[self.current].length.next()).min(most);
         if k > 0 {
-            self.make_room(known + k - 1);
+            self.make_room(self.current, None, tokens.len() + k - 1);
         }
         k
     }
@@ -227,7 +290,7 @@ impl Speculator {
     /// Lets the draft propose some tokens and `target` check them in one pass. Adds between 1 and
     /// [`Self::most`]` + 1` tokens to `tokens`, which grows to `end` at most.
     ///
-    /// The target's selected sequence must have cached all of `tokens` but the last, and needs
+    /// This is for the generation started last, or of [`Self::go_on`]. The target's selected sequence must have cached all of `tokens` but the last, and needs
     /// room for `tokens.len() + most()` tokens or `end - 1`. Afterwards it has again cached all
     /// but the last.
     pub fn round(&mut self, target: &mut InferenceEngine, sampler: &mut Sampler, tokens: &mut Vec<u32>, end: usize) {
@@ -235,7 +298,8 @@ impl Speculator {
         assert!(target.pos() + 1 == known && known < end, "the target must have cached all tokens but the last");
         // The round also yields one token of the target's own.
         let k = self.plan(sampler, tokens, end - known - 1);
-        let Self { draft, logits, q, p, dense, stats, length, plain, .. } = self;
+        let Self { draft, logits, q, scratch, following, current, .. } = self;
+        let Generation { length, plain, stats, .. } = &mut following[*current];
         let vocab = target.config().vocab_size;
 
         if k > 0 {
@@ -259,40 +323,141 @@ impl Speculator {
         let t = Instant::now();
         target.extend_into(&tokens[known - 1..], rows);
         let check_ms = t.elapsed().as_secs_f64() * 1e3;
-        stats.rounds += 1;
-        stats.plain_rounds += usize::from(k == 0);
-        stats.drafted += k;
-
-        let accepted_before = stats.accepted;
-        for (i, row) in rows.chunks(vocab).enumerate() {
-            sampler.distribution(row, p);
-            if i == k {
-                // Every proposal was accepted, and this row predicts the token after them.
-                let u = sampler.uniform();
-                let token = pick(p, u);
-                if k == 0 {
-                    let probability = p.iter().find(|(t, _)| *t == token).map_or(1.0, |x| x.1);
-                    plain.push((known, probability));
-                }
-                tokens.push(token);
-                break;
-            }
-            let (u, v) = (sampler.uniform(), sampler.uniform());
-            match verify(tokens[known + i], p, &q[i], u, v, dense) {
-                None => stats.accepted += 1,
-                Some(replacement) => {
-                    tokens.truncate(known + i);
-                    tokens.push(replacement);
-                    break;
-                }
-            }
-        }
-        length.finished(k, stats.accepted - accepted_before, check_ms);
+        let accepted = check(rows, sampler, tokens, &q[..k], scratch, plain);
+        stats.add(k, accepted);
+        length.finished(k, accepted, check_ms);
         // Drop the rejected proposals. The newest token has not run in either model.
         for engine in [target, draft] {
             engine.rewind(engine.pos().min(tokens.len() - 1));
         }
     }
+
+    /// [`Self::round`] for two generations, which must have been started on their sequences. One
+    /// pass of `target` adds one or two tokens to each: the draft proposes one at most, as more
+    /// would not pay. Returns the number of proposals.
+    ///
+    /// Both sequences of the target must have cached all of their tokens but the last, and need room
+    /// for `tokens.len() + 1` tokens or `end - 1`. The target's selection does not change.
+    pub fn round_two(&mut self, target: &mut InferenceEngine, mut pair: [Follow; 2]) -> usize {
+        let selected = target.selected;
+        let sequences = [pair[0].sequence, pair[1].sequence];
+        let known = [pair[0].tokens.len(), pair[1].tokens.len()];
+        // Those that can have a proposal, the ones more likely to be accepted first.
+        let mut proposed: Vec<usize> = Vec::with_capacity(2);
+        for (i, f) in pair.iter_mut().enumerate() {
+            target.select(f.sequence);
+            assert!(
+                target.pos() + 1 == known[i] && known[i] < f.end,
+                "the target must have cached all tokens but the last"
+            );
+            let ready = self.prepare(f.sequence, Some(sequences[1 - i]), f.sampler, f.tokens);
+            if ready && known[i] + 1 < f.end {
+                proposed.push(i);
+            }
+        }
+        let acceptance = |i: usize| self.following[sequences[i]].length.acceptance();
+        proposed.sort_by(|&a, &b| acceptance(b).total_cmp(&acceptance(a)));
+        if self.k.is_none() {
+            let shares: Vec<f64> = proposed.iter().map(|&i| acceptance(i)).collect();
+            proposed.truncate(self.pair.next(&shares));
+        }
+        let Self { draft, logits, q, scratch, following, .. } = self;
+        let vocab = target.config().vocab_size;
+
+        // The draft also runs what the last round added after its cache ends: one token, or two
+        // if the proposal was accepted. It has more to catch up with after rounds without it.
+        for &i in &proposed {
+            following[sequences[i]].plain.clear();
+            draft.select(sequences[i]);
+            let new = &pair[i].tokens[draft.pos()..];
+            if new.len() > 2 {
+                draft.extend(&new[..new.len() - 1]);
+            }
+        }
+        let t = Instant::now();
+        if !proposed.is_empty() {
+            let mut parts: Vec<(usize, &[u32])> = Vec::with_capacity(2);
+            for &i in &proposed {
+                draft.select(sequences[i]);
+                parts.push((sequences[i], &pair[i].tokens[draft.pos()..]));
+            }
+            let rows = parts.iter().map(|p| p.1.len()).sum::<usize>();
+            draft.extend_batch_into(&parts, &mut logits[..rows * vocab]);
+        }
+        let draft_ms = t.elapsed().as_secs_f64() * 1e3;
+        for &i in &proposed {
+            let Follow { sampler, tokens, sequence, .. } = &mut pair[i];
+            sampler.distribution(draft.logits_of(*sequence), &mut q[i]);
+            let u = sampler.uniform();
+            tokens.push(pick(&q[i], u));
+        }
+
+        let parts = [0, 1].map(|i| (sequences[i], &pair[i].tokens[known[i] - 1..]));
+        let split = parts[0].1.len() * vocab;
+        let rows = &mut logits[..split + parts[1].1.len() * vocab];
+        let t = Instant::now();
+        target.extend_batch_into(&parts, rows);
+        self.pair.finished(proposed.len(), draft_ms, t.elapsed().as_secs_f64() * 1e3);
+
+        let (first, second) = rows.split_at(split);
+        for (i, (f, rows)) in pair.iter_mut().zip([first, second]).enumerate() {
+            let Generation { length, plain, stats, .. } = &mut following[f.sequence];
+            let k = f.tokens.len() - known[i];
+            let accepted = check(rows, f.sampler, f.tokens, &q[i..i + k], scratch, plain);
+            stats.add(k, accepted);
+            length.checked(k, accepted);
+            for engine in [&mut *target, &mut *draft] {
+                engine.select(f.sequence);
+                engine.rewind(engine.pos().min(f.tokens.len() - 1));
+            }
+        }
+        target.select(selected);
+        proposed.len()
+    }
+}
+
+impl SpeculativeStats {
+    /// Counts a round of `k` proposals.
+    fn add(&mut self, k: usize, accepted: usize) {
+        self.rounds += 1;
+        self.plain_rounds += usize::from(k == 0);
+        self.drafted += k;
+        self.accepted += accepted;
+    }
+}
+
+/// Decides on the proposals at the end of `tokens`, which were drawn from `q`, with the target's
+/// `logits` before each and after the last one. Drops those from the first rejected one on and adds a
+/// token of the target's own. Returns the number of accepted ones. Without any proposals, `plain`
+/// gets the index and the probability of the new token.
+fn check(
+    logits: &[f32],
+    sampler: &mut Sampler,
+    tokens: &mut Vec<u32>,
+    q: &[Distribution],
+    Scratch { p, dense }: &mut Scratch,
+    plain: &mut Vec<(usize, f32)>,
+) -> usize {
+    let known = tokens.len() - q.len();
+    let mut rows = logits.chunks(dense.len());
+    for (i, q) in q.iter().enumerate() {
+        sampler.distribution(rows.next().expect("a row per proposal"), p);
+        let (u, v) = (sampler.uniform(), sampler.uniform());
+        if let Some(replacement) = verify(tokens[known + i], p, q, u, v, dense) {
+            tokens.truncate(known + i);
+            tokens.push(replacement);
+            return i;
+        }
+    }
+    // Every proposal was accepted, and the last row predicts the token after them.
+    sampler.distribution(rows.next().expect("a row after the proposals"), p);
+    let u = sampler.uniform();
+    let token = pick(p, u);
+    if q.is_empty() {
+        plain.push((known, p.iter().find(|(t, _)| *t == token).map_or(1.0, |x| x.1)));
+    }
+    tokens.push(token);
+    q.len()
 }
 
 /// A target model and the draft model that speeds it up.
@@ -618,6 +783,84 @@ mod tests {
                             );
                         }
                         tokens.extend([9, 8, 7]); // the next message
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two conversations at once, mixed with rounds of one of them and with plain steps. One starts
+    /// far behind, and the draft's KV-cache is too small for both at the end.
+    #[test]
+    fn rounds_of_two_give_the_targets_output() {
+        let on = |device, seed, context| {
+            let cfg = ModelConfig { max_seq_len: context, ..ModelConfig::tiny_test() };
+            let (model, tok) = (FerrumForCausalLM::new(cfg, seed).unwrap(), ByteLevelBpeTokenizer::new());
+            InferenceEngine::on_device_with(model, tok, Sampler::greedy(), device, GpuWeights::F32)
+        };
+        let gpu = device::gpu_for_test("speculation for two generations");
+        for device in [Device::Cpu].into_iter().chain(gpu.then_some(Device::Gpu)) {
+            for (seed, k) in [(1, Some(1)), (2, Some(3)), (1, None), (2, None)] {
+                let case = format!("{device:?}, draft {seed}, k = {k:?}");
+                let mut target = on(device, 1, 1024).with_sequences(3).unwrap();
+                let mut spec = Speculator::new(on(device, seed, 1024), &target, k).unwrap().with_sequences(3).unwrap();
+                let mut samplers = [Sampler::greedy(), Sampler::greedy()];
+                let first = [20usize, 600];
+                let end = [first[0] + 400, first[1] + 300];
+                let mut texts = first.map(|n| (0..n).map(|i| 5 + (i * 7 % 90) as u32).collect::<Vec<u32>>());
+                let sequences = [2, 0];
+                for (&s, text) in sequences.iter().zip(&texts) {
+                    target.select(s);
+                    target.extend(&text[..text.len() - 1]);
+                    spec.start(s, text);
+                }
+                target.select(1);
+                let mut proposals = 0;
+                for step in 1.. {
+                    let open = [0, 1].map(|i| texts[i].len() < end[i]);
+                    if open == [false, false] {
+                        break;
+                    }
+                    if open == [true, true] && step % 7 != 0 {
+                        let [a, b] = &mut texts;
+                        let [sa, sb] = &mut samplers;
+                        proposals += spec.round_two(
+                            &mut target,
+                            [
+                                Follow { sequence: sequences[0], sampler: sa, tokens: a, end: end[0] },
+                                Follow { sequence: sequences[1], sampler: sb, tokens: b, end: end[1] },
+                            ],
+                        );
+                        assert_eq!(target.selected, 1, "{case}");
+                    } else {
+                        // One that runs alone for a step.
+                        let i = if open[0] { 0 } else { 1 };
+                        target.select(sequences[i]);
+                        target.extend(&texts[i][target.pos()..]);
+                        texts[i].push(crate::argmax(target.logits()));
+                        target.select(1);
+                    }
+                    for (&s, text) in sequences.iter().zip(&texts) {
+                        assert_eq!(target.sequences[s].history, text[..text.len() - 1], "{case}, step {step}");
+                    }
+                }
+                // Left to choose, it finds that a draft as slow as the target hardly pays.
+                assert!(proposals > if k.is_some() { 100 } else { 3 }, "{case}: {proposals} proposals");
+                for i in [0, 1] {
+                    let stats = spec.following[sequences[i]].stats;
+                    // The second one is too far behind at first.
+                    assert!(stats.drafted > 0 && (i == 0 || stats.plain_rounds > 0), "{case}: {stats:?}");
+                    assert!(seed != 1 || stats.accepted == stats.drafted, "{case}: {stats:?}");
+                    assert_eq!(texts[i].len(), end[i]);
+                    // What was generated is the target's choice at every position.
+                    let mut plain = on(Device::Cpu, 1, 1024);
+                    let vocab = plain.config().vocab_size;
+                    let mut rows = vec![0.0; (end[i] - first[i]) * vocab];
+                    plain.extend(&texts[i][..first[i] - 1]);
+                    plain.extend_into(&texts[i][first[i] - 1..end[i] - 1], &mut rows);
+                    for (j, row) in rows.chunks(vocab).enumerate() {
+                        let (got, best) = (row[texts[i][first[i] + j] as usize], row[crate::argmax(row) as usize]);
+                        assert!(best - got < 1e-3, "{case}, text {i}, token {j}: {got} < {best}");
                     }
                 }
             }

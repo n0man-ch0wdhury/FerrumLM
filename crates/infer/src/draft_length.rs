@@ -96,9 +96,14 @@ impl DraftLength {
         }
     }
 
+    /// The share of proposals that are accepted.
+    pub(crate) fn acceptance(&self) -> f64 {
+        (self.accepted / self.judged).min(0.98)
+    }
+
     /// Expected tokens per millisecond with `k` proposals per round.
     fn rate(&self, k: usize) -> f64 {
-        let a = (self.accepted / self.judged).min(0.98);
+        let a = self.acceptance();
         let tokens = (1.0 - a.powi(k as i32 + 1)) / (1.0 - a);
         tokens / (k as f64 * self.draft.ms + self.check_ms(k))
     }
@@ -133,11 +138,16 @@ impl DraftLength {
         self.without >= self.look && self.ranked()[0] == 0
     }
 
+    /// The same for a round of two generations, where [`PairChoice`] decides on the proposals.
+    pub(crate) fn look_is_due_in_pair(&self) -> bool {
+        self.without >= self.look
+    }
+
     /// Takes in how likely the target would have accepted proposals for each of some tokens.
     pub(crate) fn looked(&mut self, accepted: impl IntoIterator<Item = f64>) {
         accepted.into_iter().for_each(|a| self.judge(a));
         self.without = 0;
-        self.look = if self.ranked()[0] == 0 { (4 * self.look).min(LOOK.1) } else { LOOK.0 };
+        self.look = (4 * self.look).min(LOOK.1); // until there are proposals again
     }
 
     fn judge(&mut self, accepted: f64) {
@@ -151,7 +161,16 @@ impl DraftLength {
         if let Some(t) = self.check.get_mut(k) {
             t.add(check_ms);
         }
-        self.without = if k == 0 { self.without + 1 } else { 0 };
+        self.checked(k, accepted);
+    }
+
+    /// [`Self::finished`] without the time, for a pass that other tokens shared.
+    pub(crate) fn checked(&mut self, k: usize, accepted: usize) {
+        if k == 0 {
+            self.without += 1;
+        } else {
+            (self.without, self.look) = (0, LOOK.0);
+        }
         // Those after the first rejected one got no verdict.
         for i in 0..k.min(accepted + 1) {
             self.judge(f64::from(i < accepted));
@@ -164,9 +183,81 @@ impl DraftLength {
     }
 }
 
+/// Chooses for which of two generations the draft proposes a token, when one pass of the target
+/// serves both.
+///
+/// One proposal each is the most that pays: with the tokens of the generations, that makes the 4
+/// rows for which the GPU reads the weights once.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PairChoice {
+    /// Times of the target's pass and the draft's, by the number of proposals.
+    check: [Time; 3],
+    draft: [Time; 3],
+    /// Rounds since the second-best choice was measured.
+    rounds: usize,
+}
+
+impl PairChoice {
+    fn known(&self, proposals: usize) -> bool {
+        self.check[proposals].known() && (proposals == 0 || self.draft[proposals].known())
+    }
+
+    /// The number of proposals for the next round, for the generations where most are accepted.
+    /// `acceptance` is the share of accepted ones in those that can have a proposal, the largest first.
+    pub(crate) fn next(&mut self, acceptance: &[f64]) -> usize {
+        let most = acceptance.len();
+        if let Some(unknown) = [most, 0, 1].into_iter().find(|&c| c <= most && !self.known(c)) {
+            return unknown;
+        }
+        let rate = |c: usize| (2.0 + acceptance[..c].iter().sum::<f64>()) / (self.check[c].ms + self.draft[c].ms);
+        let mut order: Vec<usize> = (0..=most).collect();
+        order.sort_by(|&a, &b| rate(b).total_cmp(&rate(a)));
+        if order[0] != 0 && self.rounds >= REFRESH {
+            self.rounds = 0;
+            return order[1];
+        }
+        self.rounds += 1;
+        order[0]
+    }
+
+    /// Takes in the times of a round.
+    pub(crate) fn finished(&mut self, proposals: usize, draft_ms: f64, check_ms: f64) {
+        self.check[proposals].add(check_ms);
+        if proposals > 0 {
+            self.draft[proposals].add(draft_ms);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pair_gets_the_proposals_that_pay() {
+        // Times with SmolLM2 1.7B and 135M, and with a draft that is as slow as the target.
+        let fast = ([24.2, 26.0, 27.1], [0.0, 4.7, 7.6]);
+        let slow = ([24.2, 26.0, 27.1], [0.0, 20.0, 24.0]);
+        for (times, acceptance, want) in [
+            (fast, &[0.9, 0.8][..], 2),
+            (fast, &[0.9, 0.1], 1),
+            (fast, &[0.2, 0.1], 0),
+            (fast, &[0.9], 1),
+            (fast, &[], 0),
+            (slow, &[0.9, 0.9], 0),
+        ] {
+            let (check, draft) = times;
+            let mut pair = PairChoice::default();
+            let mut chosen = [0; 3];
+            for _ in 0..200 {
+                let c = pair.next(acceptance);
+                assert!(c <= acceptance.len());
+                pair.finished(c, draft[c], check[c]);
+                chosen[c] += 1;
+            }
+            assert!(chosen[want] >= 190, "{acceptance:?}: {chosen:?}");
+        }
+    }
 
     /// Times in ms of a target pass for each `k` in [`CANDIDATES`], and of a draft step.
     struct Costs {
