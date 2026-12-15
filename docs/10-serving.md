@@ -129,7 +129,7 @@ A greedy request can give another text than it did before. Whether its prompt wa
 which requests ran beside it, decide which kernels compute it, and their rounding differs. One
 of our chats changed at its 93rd token, where the two best logits were 20.1237 and 20.1229.
 
-### A draft model for single requests
+### A draft model for one or two requests
 
 ```bash
 ferrum-cli serve --model SmolLM2-1.7B-Instruct --draft-model SmolLM2-135M-Instruct \
@@ -137,7 +137,7 @@ ferrum-cli serve --model SmolLM2-1.7B-Instruct --draft-model SmolLM2-135M-Instru
 ```
 
 With `--draft-model`, a small model proposes tokens that the large one checks several at a time
-([docs/11](11-speculative-decoding.md)). The server does this only while one request runs. The GPU
+([docs/11](11-speculative-decoding.md)). The server does this only while one or two requests run. The GPU
 reads the weights once per 4 tokens of a pass, and parallel requests already fill those places. Expected
 total speed for the models above, from measured pass times with prompts of 200 tokens:
 
@@ -148,11 +148,10 @@ total speed for the models above, from measured pass times with prompts of 200 t
 | 3 | 118 | about 100 |
 | 4 | 151 | about 105 |
 
-Two requests would gain as well, but need a pass that checks proposals for both. The server does not
-have that yet.
-
-When a second request arrives, the first goes on in shared passes. When it is alone again, the draft
-catches up with the tokens it missed, at most 256 between two passes of the large model.
+With two requests, one pass of each model serves both ([docs/11](11-speculative-decoding.md) §5). When a
+third arrives, or while one still has a prompt to process, they go on without the draft. Later the
+draft catches up with the tokens it missed, at most 256 per request between two passes of the large
+model.
 
 Measured over HTTP on an RTX 2050, with the draft length chosen by the engine:
 
@@ -165,7 +164,17 @@ Measured over HTTP on an RTX 2050, with the draft length chosen by the engine:
 | Prompts of 3,100 and 3,600 tokens, 200 tokens | 37, 35 | 37, 35 |
 | Four requests together, total | 145 | 145 |
 
-The greedy texts of the single requests are the same in both. The first token of the two long prompts
+Two requests together, 300 tokens each, total speed:
+
+| SmolLM2 1.7B, q8 | Without | With the draft |
+| --- | --- | --- |
+| Code and code, greedy | 82 tok/s | 113 tok/s |
+| Code and a story, greedy | 83 | 102 |
+| Story and story, greedy | 84 | 99 |
+| Code and code, temperature 0.8 | 82 | 111 |
+| Story and story, temperature 0.8 | 81 | 95 |
+
+The greedy texts of one and of two requests are the same in both. The first token of the two long prompts
 comes after 5.3 and 6.3 s.
 
 * **Long prompts.** The draft has to process the prompt as well, about 1 s for 3,500 tokens. A short answer would
@@ -175,7 +184,7 @@ comes after 5.3 and 6.3 s.
   with 3,100 tokens of prompt and 480 of output, decoding was 7% slower (33.4 against 36.1 tok/s).
 * **Seeds.** Whether the draft is used depends on measured times and on other requests, and it changes
   how random numbers are used. A request with a `seed` and a temperature above 0 therefore runs
-  without the draft.
+  without the draft, and so does one beside it.
 * **Memory.** The draft's weights, and one context of KV-cache that its conversations share. For
   SmolLM2 135M this took about 0.25 GB.
 * **Small models gain little.** With SmolLM2 360M as the large model, code ran at 113 instead of
