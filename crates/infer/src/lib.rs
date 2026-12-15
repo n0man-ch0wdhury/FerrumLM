@@ -938,8 +938,8 @@ impl GpuRunner {
     }
 
     /// Runs `tokens`, `(sequence, position, token)`, in one pass: the first `run` are consecutive
-    /// ones of one sequence, and each of the others is of another sequence. Writes the logits
-    /// of the last one of every sequence, in that order.
+    /// ones of one sequence, and the others can be of any, each after the ones before it. Writes
+    /// the logits of the last one of the run and of all others, in that order.
     fn forward_batch(
         &mut self,
         tokens: &[(usize, usize, u32)],
@@ -1009,6 +1009,18 @@ impl GpuRunner {
         self.plans.push((shape, plan));
         Ok(())
     }
+}
+
+/// Adds the tokens of each of `parts`, `(sequence, tokens)`, to its sequence's history. Returns
+/// all of them as `(sequence, position, token)`.
+fn append(sequences: &mut [Sequence], parts: &[(usize, &[u32])]) -> Vec<(usize, usize, u32)> {
+    let mut placed = Vec::new();
+    for &(s, tokens) in parts {
+        let history = &mut sequences[s].history;
+        placed.extend(tokens.iter().enumerate().map(|(i, &t)| (s, history.len() + i, t)));
+        history.extend_from_slice(tokens);
+    }
+    placed
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1513,15 +1525,7 @@ impl InferenceEngine {
         // Each sequence with its new tokens, as the pass has them.
         let parts: Vec<(usize, &[u32])> =
             prompt.into_iter().chain(steps.iter().map(|(s, t)| (*s, std::slice::from_ref(t)))).collect();
-        for (i, &(s, tokens)) in parts.iter().enumerate() {
-            assert!(parts[..i].iter().all(|p| p.0 != s), "sequence {s} appears twice in a batch");
-            assert!(!tokens.is_empty(), "no tokens for sequence {s}");
-            self.check_ids(tokens);
-            let len = self.sequences[s].history.len() + tokens.len();
-            assert!(len <= self.max_seq_len(), "context window ({}) of sequence {s} is full", self.max_seq_len());
-        }
-        let n = parts.iter().map(|p| p.1.len()).sum();
-        assert!(n <= GPU_PREFILL_CHUNK, "a pass of {n} tokens");
+        self.check_parts(&parts);
         let Backend::Gpu(runner) = &mut self.backend else {
             return self.run_one_by_one(&parts);
         };
@@ -1529,12 +1533,7 @@ impl InferenceEngine {
             return self.run_one_by_one(&parts); // with the fused kernels, if it is a single token
         }
         let vocab = self.config.vocab_size;
-        let mut placed = Vec::with_capacity(n);
-        for &(s, tokens) in &parts {
-            let history = &mut self.sequences[s].history;
-            placed.extend(tokens.iter().enumerate().map(|(i, &t)| (s, history.len() + i, t)));
-            history.extend_from_slice(tokens);
-        }
+        let placed = append(&mut self.sequences, &parts);
         let mut order: Vec<usize> = parts.iter().map(|p| p.0).collect();
         self.batch_logits.resize(order.len() * vocab, 0.0);
         if let Err(e) = runner.forward_batch(&placed, prompt.map_or(0, |p| p.1.len()), &mut self.batch_logits) {
@@ -1546,6 +1545,57 @@ impl InferenceEngine {
         for (s, row) in order.into_iter().zip(self.batch_logits.chunks(vocab)) {
             self.sequences[s].logits.copy_from_slice(row);
         }
+    }
+
+    /// [`Self::extend_into`] for several sequences: runs the tokens of each, `(sequence, tokens)`, after
+    /// what it has cached, and writes the logits of every token to `logits`, in the order of
+    /// `parts`. On the GPU this is one pass of at most 512 tokens. The selection does not change.
+    ///
+    /// # Panics
+    /// As [`Self::decode_batch_with`].
+    pub fn extend_batch_into(&mut self, parts: &[(usize, &[u32])], logits: &mut [f32]) {
+        let n = self.check_parts(parts);
+        let vocab = self.config.vocab_size;
+        assert!(logits.len() == n * vocab, "one row of logits per token");
+        if let (Backend::Gpu(runner), true) = (&mut self.backend, parts.len() > 1) {
+            let placed = append(&mut self.sequences, parts);
+            let Err(e) = runner.forward_batch(&placed, 0, logits) else {
+                let mut end = 0;
+                for &(s, tokens) in parts {
+                    end += tokens.len() * vocab;
+                    self.sequences[s].logits.copy_from_slice(&logits[end - vocab..end]);
+                }
+                return;
+            };
+            for &(s, tokens) in parts {
+                let history = &mut self.sequences[s].history;
+                history.truncate(history.len() - tokens.len());
+            }
+            self.fall_back_to_cpu(&e, |s| s == parts[0].0, &mut vec![0.0; vocab]);
+        }
+        let selected = self.selected;
+        let mut rest = logits;
+        for &(s, tokens) in parts {
+            let (rows, after) = rest.split_at_mut(tokens.len() * vocab);
+            rest = after;
+            self.select(s);
+            self.extend_into(tokens, rows);
+        }
+        self.select(selected);
+    }
+
+    /// Panics unless `parts` can run in one pass, and returns the number of their tokens.
+    fn check_parts(&self, parts: &[(usize, &[u32])]) -> usize {
+        for (i, &(s, tokens)) in parts.iter().enumerate() {
+            assert!(parts[..i].iter().all(|p| p.0 != s), "sequence {s} appears twice in a batch");
+            assert!(!tokens.is_empty(), "no tokens for sequence {s}");
+            self.check_ids(tokens);
+            let len = self.sequences[s].history.len() + tokens.len();
+            assert!(len <= self.max_seq_len(), "context window ({}) of sequence {s} is full", self.max_seq_len());
+        }
+        let n = parts.iter().map(|p| p.1.len()).sum();
+        assert!(n <= GPU_PREFILL_CHUNK, "a pass of {n} tokens");
+        n
     }
 
     fn run_one_by_one(&mut self, parts: &[(usize, &[u32])]) {
@@ -2079,6 +2129,33 @@ mod tests {
             assert_eq!(many.history(), &text[..]);
             many.decode_batch(&[(s, 1)]);
             check(&many, &mut alone, s, &[&text[..], &[1]].concat(), 99);
+        }
+        assert_eq!(many.device() == Device::Cpu, fail_at.is_some() || alone.device() == Device::Cpu);
+        // Several tokens of each of several, with the logits of all of them.
+        let mut many = build().with_sequences(N).unwrap();
+        for (s, text) in texts.iter().enumerate() {
+            many.select(s);
+            many.extend(text);
+        }
+        if fail_at.is_some() {
+            let Backend::Gpu(runner) = &mut many.backend else { panic!("{what}: not on the GPU") };
+            runner.fail_next_forward = true;
+        }
+        let parts = [(9, &[1u32, 2, 3][..]), (2, &[4]), (14, &[5, 6]), (3, &[7, 8, 9, 10, 11, 12])];
+        let mut got = vec![0.0; 12 * vocab];
+        many.extend_batch_into(&parts, &mut got);
+        assert_eq!(many.pos(), texts[N - 1].len(), "the selection does not change");
+        let mut got = &got[..];
+        for (s, tokens) in parts {
+            let mut want = vec![0.0; tokens.len() * vocab];
+            alone.prefill(&texts[s]);
+            alone.extend_into(tokens, &mut want);
+            let (rows, rest) = got.split_at(want.len());
+            got = rest;
+            let worst = rows.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < tolerance, "{what}: tokens of sequence {s}: max |Δ| = {worst}");
+            assert_eq!(many.logits_of(s), &rows[rows.len() - vocab..]);
+            assert_eq!(many.sequences[s].history, [&texts[s][..], tokens].concat());
         }
         assert_eq!(many.device() == Device::Cpu, fail_at.is_some() || alone.device() == Device::Cpu);
     }
