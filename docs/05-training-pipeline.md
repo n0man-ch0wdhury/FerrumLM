@@ -79,6 +79,10 @@ it builds no graph and leaves gradients untouched. It reports the token-weighted
 cross-entropy and its exponential, the perplexity. With `max_windows` it evaluates that many
 evenly spaced windows.
 
+On a GPU, `evaluate` copies the weights there once, and a batch then runs without leaving it (`GpuModel` in
+`crates/train/src/gpu.rs`, see [docs/07](07-gpu-backend.md) §3). Only the loss of each token comes back. If the weights do not fit in GPU memory
+in f32, it prints a note and runs the model operation by operation, as training does.
+
 `pretrain` holds out `--val-fraction` (default 5%). Every `--eval-every` steps it evaluates
 `--eval-windows` windows, and at the end it evaluates the whole held-out set. When the
 validation loss rises while the training loss keeps falling, the model is overfitting.
@@ -97,6 +101,9 @@ m          = max_j z_j
 log p_y    = z_y − m − log Σ_j exp(z_j − m)          (log-sum-exp trick)
 loss       = −(1/N_valid) Σ_{n: y_n ≠ ignore} log p_{y_n}
 ```
+
+The sum over `j` is in f64. Most of its terms are tiny, and an f32 sum loses part of them: with the 151,936 tokens
+of Qwen2.5, it made the mean loss 0.0004 too low.
 
 Subtracting `m` before `exp` keeps every exponent `≤ 0`, so it cannot overflow. The
 largest term is `exp(0) = 1`, so `log` never receives 0.

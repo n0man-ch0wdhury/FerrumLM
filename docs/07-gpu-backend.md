@@ -162,6 +162,23 @@ small 16.9 to 18.9 s (17.5 to 17.8 s). The GPU is busy for only about 28% of a s
 clock. It averaged about 640 MHz in three runs with the faster kernel, and 876 to 1,264 MHz in
 three without it. The gain needs a step that stays on the GPU.
 
+**Forward pass and loss on the GPU.** `GpuModel` (`crates/train/src/gpu.rs`) is the first part of such a step.
+Every parameter has a buffer of its own, in the layout training uses, and a pass records all its kernels into one
+command buffer. It has most kernels in common with inference (§4). New in `train.wgsl` are `gather_rows`, which
+reads the `[V, d]` embedding table, and `cross_entropy`, one workgroup per token. `attention_tile` computes all sequences of a
+batch in one dispatch and reads the fresh keys and values directly, without a KV-cache. The output head runs in parts
+of at most 16M logits, as all of them can take more memory than the model.
+
+Evaluation needs nothing else, so `evaluate` uses it already. 36,352 tokens in windows of 256, 8 at a time:
+
+| Preset | CPU | GPU, one operation at a time | GPU, whole pass |
+| --- | --- | --- | --- |
+| nano | 8.9 s | 6.4 s | 0.6 s |
+| small | 20.5 s | 12.7 s | 1.2 s |
+
+10,240 tokens, 4 windows at a time: SmolLM2-135M 20.9 → 2.1 s, SmolLM2-360M 37.6 → 5.7 s, Qwen2.5-0.5B 50.6 →
+7.2 s. On SmolLM2-135M and Qwen2.5-0.5B the loss of a token differs from the CPU's by about 1e-5 (RMS).
+
 ## 4. Inference path: everything resident
 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:

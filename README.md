@@ -176,7 +176,8 @@ GeForce RTX 2050 (4 GB, Vulkan). CPU: 12 threads. Both were measured in the same
 Device-resident SGEMM (`cargo run --release -p ferrum-gpu --example matmul_bench`) reaches
 about 1.3–2.2 TFLOP/s on this card. Training also runs faster on the GPU for the `nano` and
 `small` presets (about 1.1–1.3×), even though each training matmul still round-trips
-through host memory. These figures depend on the machine, so run `bench` to measure your own.
+through host memory. Evaluation (`eval`, and validation during `pretrain`) stays on the GPU
+and is about 10× faster than one operation at a time. These figures depend on the machine, so run `bench` to measure your own.
 
 ## Testing
 
