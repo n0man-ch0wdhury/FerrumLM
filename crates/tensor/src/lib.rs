@@ -252,11 +252,12 @@ pub mod kernels {
         }
     }
 
-    /// `log Σ exp(row)`, computed stably.
+    /// `log Σ exp(row)`, computed stably. The sum is in f64: over a vocabulary of 150,000, most
+    /// terms are so small that an f32 sum loses part of them.
     pub fn log_sum_exp(row: &[f32]) -> f32 {
         let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let sum: f32 = row.iter().map(|&v| (v - max).exp()).sum();
-        max + sum.ln()
+        let sum: f64 = row.iter().map(|&v| (v - max).exp() as f64).sum();
+        max + sum.ln() as f32
     }
 
     /// Row-major contiguous strides for `shape`.
@@ -1863,6 +1864,10 @@ mod tests {
         let sum: f32 = row.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(row[2] > row[1] && row[1] > row[0]);
+        // One likely token and many that together add 1e-3, each below what f32 can add to 1.
+        let mut row = vec![(1e-8f32).ln(); 100_001];
+        row[0] = 0.0;
+        assert!((kernels::log_sum_exp(&row) - 1.001f32.ln()).abs() < 1e-6);
         let lse = kernels::log_sum_exp(&[1000.0, 1000.0]);
         assert!((lse - (1000.0 + 2f32.ln())).abs() < 1e-3);
     }
