@@ -1,11 +1,11 @@
 // matmul_weights: C (+)= A · W for many rows, with the [k, n] weight matrix W at b_off (in the
 // format's offset units, see ferrum-gpu's weights.rs). The same result as matmul.wgsl, which
-// also takes transposed and batched operands, but more than twice as fast.
+// also takes transposed and batched operands, but faster.
 //
 // Each 32×8 workgroup computes a 64×128 tile of C, and every lane 8 rows × 4 columns of it in
 // registers. What limits a kernel like this is how much the lanes read from workgroup memory.
-// For 4 of k, a lane reads 8 + 4 vectors and does 32 multiply-adds of vectors, where the
-// 4×4 blocks of matmul.wgsl read twice as much per multiply-add. Weights are loaded 8 columns at a
+// For 4 of k, a lane reads 8 + 4 vectors and does 32 multiply-adds of vectors, where
+// 4×4 blocks would read twice as much per multiply-add. Weights are loaded 8 columns at a
 // time, as they are packed.
 //
 // Workgroup memory: 12 KiB, within the 16 KiB every WebGPU device has.
@@ -22,7 +22,7 @@ struct Params {
 
 // FERRUM_W_LOADERS
 
-// Must match TILE and WEIGHT_TILE_COLS in ferrum-gpu.
+// Must match TILE and TILE_COLS in ferrum-gpu.
 const BM: u32 = 64u;
 const BN: u32 = 128u;
 const BK: u32 = 16u; // divides every W_GROUP
