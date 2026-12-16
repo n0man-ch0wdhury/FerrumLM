@@ -97,7 +97,7 @@ jobs:
       - name: Test GPU code with shared-memory reductions
         env:
           FERRUM_GPU_SUBGROUPS: "0"
-        run: cargo test --release --locked -p ferrum-gpu -p ferrum-tensor -p ferrum-infer
+        run: cargo test --release --locked -p ferrum-gpu -p ferrum-tensor -p ferrum-infer -p ferrum-train
 
   msrv:
     name: build on the minimum supported Rust (1.90)
