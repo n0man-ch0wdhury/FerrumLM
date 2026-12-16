@@ -15,8 +15,9 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use ferrum_model::{FerrumForCausalLM, ModelConfig};
 
+mod gpu;
 pub mod hf;
-use ferrum_tensor::{kernels, Tensor};
+use ferrum_tensor::{device, kernels, Tensor};
 use ferrum_tokenizer::{ByteLevelBpeTokenizer, BOS_ID};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -280,6 +281,9 @@ pub struct EvalStats {
 /// non-overlapping `seq_len` windows, each predicting its next `seq_len` tokens, run in
 /// batches of `batch_size`. With `max_windows`, that many windows are taken, evenly spaced
 /// over the stream, so a periodic evaluation stays cheap but representative.
+///
+/// On a GPU the whole pass runs there, with a copy of the weights in its memory. If they do not fit,
+/// or the GPU fails, [`FerrumForCausalLM::forward`] computes the logits instead.
 pub fn evaluate(
     model: &FerrumForCausalLM,
     tokens: &[u32],
@@ -293,24 +297,77 @@ pub fn evaluate(
     let n = max_windows.map_or(available, |m| m.clamp(1, available));
     let starts: Vec<usize> = (0..n).map(|i| i * available / n * seq_len).collect();
 
+    let (total, count) = match evaluate_on_gpu(model, tokens, &starts, seq_len, batch_size) {
+        Some(sums) => sums,
+        None => evaluate_by_op(model, tokens, &starts, seq_len, batch_size),
+    };
+    let loss = if count == 0 { 0.0 } else { (total / count as f64) as f32 };
+    Ok(EvalStats { loss, perplexity: loss.exp(), tokens: count })
+}
+
+/// The summed loss of the windows at `starts` and their number of tokens, computed on the GPU, or
+/// `None` if this thread does not use one or it cannot hold the model.
+fn evaluate_on_gpu(
+    model: &FerrumForCausalLM,
+    tokens: &[u32],
+    starts: &[usize],
+    seq_len: usize,
+    batch_size: usize,
+) -> Option<(f64, usize)> {
+    if device::current() != device::Device::Gpu {
+        return None;
+    }
+    let run = |ctx: &ferrum_gpu::GpuContext| {
+        let batch = batch_size.min(starts.len()).min(gpu::max_sequences(&model.config, seq_len));
+        let mut gpu = gpu::GpuModel::new(ctx, model, batch, seq_len)?;
+        let (mut total, mut inputs, mut targets) = (0.0f64, Vec::new(), Vec::new());
+        for chunk in starts.chunks(batch) {
+            fill_windows(tokens, chunk, seq_len, &mut inputs, &mut targets);
+            total += gpu.losses(&inputs, &targets)?.iter().map(|&l| l as f64).sum::<f64>();
+        }
+        Ok((total, starts.len() * seq_len))
+    };
+    let ctx = device::gpu()?;
+    let sums: Result<_, ferrum_gpu::GpuError> = run(ctx);
+    sums.inspect_err(|e| {
+        eprintln!("ferrum: {e}; evaluating with the weights in main memory instead");
+        // The operations that follow need the memory of the failed copy.
+        ctx.reclaim();
+    })
+    .ok()
+}
+
+/// [`evaluate_on_gpu`] through the tensor operations, on any device.
+fn evaluate_by_op(
+    model: &FerrumForCausalLM,
+    tokens: &[u32],
+    starts: &[usize],
+    seq_len: usize,
+    batch_size: usize,
+) -> (f64, usize) {
     let _no_grad = ferrum_tensor::no_grad();
     let (mut total, mut count) = (0.0f64, 0usize);
     let (mut inputs, mut targets) = (Vec::new(), Vec::new());
     for chunk in starts.chunks(batch_size) {
-        inputs.clear();
-        targets.clear();
-        for &o in chunk {
-            inputs.extend_from_slice(&tokens[o..o + seq_len]);
-            targets.extend_from_slice(&tokens[o + 1..o + seq_len + 1]);
-        }
+        fill_windows(tokens, chunk, seq_len, &mut inputs, &mut targets);
         let logits = model.forward(&inputs, chunk.len(), seq_len);
         let valid = targets.iter().filter(|&&t| t != NO_IGNORED_TARGET).count();
         let loss = cross_entropy_loss(&logits, &targets, NO_IGNORED_TARGET).item();
         total += loss as f64 * valid as f64;
         count += valid;
     }
-    let loss = if count == 0 { 0.0 } else { (total / count as f64) as f32 };
-    Ok(EvalStats { loss, perplexity: loss.exp(), tokens: count })
+    (total, count)
+}
+
+/// Replaces `inputs` by the `seq_len`-token windows at `starts`, and `targets` by the tokens that
+/// follow each of theirs.
+fn fill_windows(tokens: &[u32], starts: &[usize], seq_len: usize, inputs: &mut Vec<u32>, targets: &mut Vec<u32>) {
+    inputs.clear();
+    targets.clear();
+    for &o in starts {
+        inputs.extend_from_slice(&tokens[o..o + seq_len]);
+        targets.extend_from_slice(&tokens[o + 1..o + seq_len + 1]);
+    }
 }
 
 /// The loss's ignore index for training and evaluation: no token has this id, so every

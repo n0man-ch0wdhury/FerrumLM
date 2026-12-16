@@ -507,6 +507,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "ferrum-gpu",
  "ferrum-model",
  "ferrum-tensor",
  "ferrum-tokenizer",
