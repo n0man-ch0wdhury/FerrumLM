@@ -214,6 +214,12 @@ struct KvPipelines {
     kv_store: wgpu::ComputePipeline,
 }
 
+/// The kernels of `train.wgsl`.
+struct TrainPipelines {
+    gather_rows: wgpu::ComputePipeline,
+    cross_entropy: wgpu::ComputePipeline,
+}
+
 /// Largest `d_head` the attention kernel supports (one lane per output dimension).
 pub const MAX_ATTENTION_HEAD_DIM: usize = 256;
 
@@ -241,6 +247,8 @@ pub struct GpuContext {
     weight_kernels: [OnceLock<WeightPipelines>; WeightFormat::ALL.len()],
     /// Attention and `kv_store` per [`KvFormat`], compiled on first use.
     kv_kernels: [OnceLock<KvPipelines>; KvFormat::ALL.len()],
+    /// Kernels for training and evaluation, compiled on first use.
+    train_kernels: OnceLock<TrainPipelines>,
     pool: Mutex<HostPool>,
     /// First asynchronous device error (validation error, device loss) reported by wgpu.
     /// Once set, the device is treated as unusable and every operation returns it.
@@ -418,6 +426,7 @@ impl GpuContext {
             kernels,
             weight_kernels: Default::default(),
             kv_kernels: Default::default(),
+            train_kernels: OnceLock::new(),
             pool: Mutex::new(HostPool::default()),
             fault,
             subgroups,
@@ -462,6 +471,20 @@ impl GpuContext {
                 norm_qkv_rope: compute_pipeline(&self.device, &decode, "norm_qkv_rope"),
                 norm_swiglu: compute_pipeline(&self.device, &decode, "norm_swiglu"),
                 embed: compute_pipeline(&self.device, &embed, "embed"),
+            }
+        })
+    }
+
+    fn train_pipelines(&self) -> &TrainPipelines {
+        self.train_kernels.get_or_init(|| {
+            let source = format!("{}{}", reduce_prelude(self.subgroups), include_str!("shaders/train.wgsl"));
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("train"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            TrainPipelines {
+                gather_rows: compute_pipeline(&self.device, &module, "gather_rows"),
+                cross_entropy: compute_pipeline(&self.device, &module, "cross_entropy"),
             }
         })
     }
@@ -755,6 +778,14 @@ impl GpuContext {
         Ok(b)
     }
 
+    /// Waits until the device has finished all work, so that the memory of buffers dropped before is
+    /// free again.
+    pub fn reclaim(&self) {
+        self.queue.submit([]);
+        // An error here reappears in the next operation.
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     /// Overwrites elements `offset..offset + data.len()` of `buf`.
     pub fn write(&self, buf: &GpuBuffer, offset: usize, data: &[f32]) {
         assert!(offset + data.len() <= buf.len, "write past the end of a GPU buffer");
@@ -894,6 +925,10 @@ pub enum Kernel {
     AddBias,
     /// Embedding gather from a `[d, V]` matrix in the given format.
     Embed(WeightFormat),
+    /// Embedding gather from a `[V, d]` table.
+    GatherRows,
+    /// Cross-entropy of every row of logits.
+    CrossEntropy,
     /// Fused decode: RMSNorm, Q/K/V projections, RoPE, K/V into the cache.
     NormQkvRope(WeightFormat),
     /// Fused decode: RMSNorm, gate and up projections, SwiGLU.
@@ -935,6 +970,8 @@ impl GpuContext {
             Kernel::AddAssign => &k.add_assign,
             Kernel::AddBias => &k.add_bias,
             Kernel::Embed(f) => &self.weight_pipelines(f).embed,
+            Kernel::GatherRows => &self.train_pipelines().gather_rows,
+            Kernel::CrossEntropy => &self.train_pipelines().cross_entropy,
         }
     }
 
@@ -1196,6 +1233,82 @@ pub trait Kernels: KernelSink {
             let groups = checked_groups(self.context(), kernel, (n_q_heads, n - tiled, 1))?;
             self.emit(kernel, params, &buffers, groups);
         }
+        Ok(())
+    }
+
+    /// Causal GQA within each of `batch` sequences of `seq` tokens, without a KV-cache: `q` and
+    /// `out` are `[batch, seq, H_q, d_head]`, `k` and `v` `[batch, seq, H_kv, d_head]`. `map` gives
+    /// every token its position in its sequence, and the page table `0, 1, …` to all of them.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_sequences(
+        &mut self,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+        seq: usize,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        d_head: usize,
+        map: KvMap,
+    ) -> Result<(), GpuError> {
+        if d_head > MAX_ATTENTION_HEAD_DIM {
+            return Err(GpuError::TooLarge(format!("d_head {d_head} > {MAX_ATTENTION_HEAD_DIM}")));
+        }
+        let kv_dim = n_kv_heads * d_head;
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let params = |first: usize, off: usize| {
+            let (hq, hkv, off) = (n_q_heads as u32, n_kv_heads as u32, off as u32);
+            params8([first as u32, hq, hkv, d_head as u32, off, off, scale.to_bits(), kv_dim as u32])
+        };
+        let buffers = [q, k, v, out, map.tokens, map.pages];
+        if narrow_heads(d_head) {
+            let mut params = params(0, 0);
+            params[8] = seq as u32;
+            let kernel = Kernel::AttentionTile(KvFormat::F32);
+            let groups = checked_groups(self.context(), kernel, (n_q_heads, seq.div_ceil(ATTENTION_TILE), batch))?;
+            self.emit(kernel, params, &buffers, groups);
+            return Ok(());
+        }
+        let kernel = Kernel::Attention(KvFormat::F32);
+        let groups = checked_groups(self.context(), kernel, (n_q_heads, seq, 1))?;
+        for b in 0..batch {
+            self.emit(kernel, params(b * seq, b * seq * kv_dim), &buffers, groups);
+        }
+        Ok(())
+    }
+
+    /// Writes the embeddings of `ids[0..n]`, rows of the `[vocab, d]` `table`, to `out` (`[n, d]`).
+    /// Ids are not range-checked on the device; callers must validate them first.
+    fn gather_rows(
+        &mut self,
+        ids: &GpuBuffer,
+        table: &GpuBuffer,
+        out: &GpuBuffer,
+        n: usize,
+        d: usize,
+    ) -> Result<(), GpuError> {
+        let groups = checked_groups(self.context(), Kernel::GatherRows, (groups_256(n * d), 1, 1))?;
+        let params = params8([(n * d) as u32, d as u32, 0, 0, 0, 0, 0, 0]);
+        self.emit(Kernel::GatherRows, params, &[ids, table, out], groups);
+        Ok(())
+    }
+
+    /// `losses[first + r] = -ln softmax(logits[r])[targets[first + r]]` for `rows` rows of `vocab`
+    /// logits, and 0 where the target is not below `vocab`.
+    fn cross_entropy(
+        &mut self,
+        logits: &GpuBuffer,
+        targets: &GpuBuffer,
+        losses: &GpuBuffer,
+        first: usize,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<(), GpuError> {
+        let groups = checked_groups(self.context(), Kernel::CrossEntropy, (rows, 1, 1))?;
+        let params = params8([vocab as u32, first as u32, 0, 0, 0, 0, 0, 0]);
+        self.emit(Kernel::CrossEntropy, params, &[logits, targets, losses], groups);
         Ok(())
     }
 
@@ -1617,6 +1730,10 @@ mod tests {
                 format!("{}{}", reduce_prelude(true), include_str!("shaders/transformer.wgsl")),
             ),
         ];
+        for subgroups in [false, true] {
+            let source = format!("{}{}", reduce_prelude(subgroups), include_str!("shaders/train.wgsl"));
+            sources.push((format!("train subgroups={subgroups}"), source));
+        }
         for kv in KvFormat::ALL {
             for subgroups in [false, true] {
                 sources.push((

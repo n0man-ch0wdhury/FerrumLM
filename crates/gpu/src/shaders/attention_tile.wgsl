@@ -12,8 +12,12 @@
 // softmax step: the running max m and sum l, with the output rescaled by exp(m_old - m_new).
 // Keys after a query's own position are masked.
 //
-// The tokens are consecutive ones of a single sequence, the first of the pass. A tile lies within one page of the
-// cache, as a page holds two.
+// The tokens are consecutive ones of a single sequence, the first of the pass. A tile lies within
+// one page of the cache, as a page holds two.
+//
+// Training runs several sequences of n tokens each, one after the other in Q and OUT, and a
+// workgroup's z says which it computes. The cache rows of sequence z start n·z rows after those of
+// the first, so each can have the same page table. Inference has one sequence.
 //
 // `load4_k`/`load4_v` come from kv.rs: four adjacent values of a cache row.
 // Workgroup memory: 16 KiB, all that every WebGPU device has.
@@ -25,7 +29,7 @@ struct Params {
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
-// Q: [n, H_q, d_head] f32; K/V caches: [rows, row_words]; OUT: [n, H_q, d_head] f32
+// Q, OUT: [sequences, n, H_q, d_head] f32; K/V caches: [rows, row_words]
 @group(0) @binding(1) var<storage, read> at_q: array<f32>;
 @group(0) @binding(2) var<storage, read> at_k: array<u32>;
 @group(0) @binding(3) var<storage, read> at_v: array<u32>;
@@ -92,12 +96,12 @@ fn add(acc: vec4<f32>, a: vec4<f32>, v0: vec4<f32>, v1: vec4<f32>, v2: vec4<f32>
     return fma(vec4<f32>(a.w), v3, three);
 }
 
-// Four scaled values of the query of new token t in head h, 0 past the last token.
-fn query(t: u32, h: u32, g: u32) -> vec4<f32> {
+// Four scaled values of the query of new token t of sequence z in head h, 0 past the last token.
+fn query(z: u32, t: u32, h: u32, g: u32) -> vec4<f32> {
     if (t >= p.n || g >= p.d_head / 4u) {
         return vec4<f32>(0.0);
     }
-    let i = (t * p.n_q_heads + h) * p.d_head + g * 4u;
+    let i = ((z * p.n + t) * p.n_q_heads + h) * p.d_head + g * 4u;
     return vec4<f32>(at_q[i], at_q[i + 1u], at_q[i + 2u], at_q[i + 3u]) * p.scale;
 }
 
@@ -113,8 +117,9 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let kvd = p.n_kv_heads * dh;
     let head = (h / (p.n_q_heads / p.n_kv_heads)) * dh;
     // Position of this lane's first query, and the keys the last query of the block sees.
-    let start_pos = kv_tokens[0].x;
-    let pages = kv_tokens[0].z;
+    let start_pos = kv_tokens[wg.z * p.n].x;
+    let pages = kv_tokens[wg.z * p.n].z;
+    let sequence = wg.z * p.n * p.row_words;
     let pos = start_pos + t0 + y * 8u;
     let len = start_pos + min(t0 + QUERIES, p.n);
     let half = x / 16u;
@@ -143,13 +148,13 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         var s6 = vec4<f32>(0.0);
         var s7 = vec4<f32>(0.0);
         for (var g0 = 0u; g0 < groups; g0 += 4u) {
-            left[li] = query(t0 + li / 4u, h, g0 + li % 4u);
+            left[li] = query(wg.z, t0 + li / 4u, h, g0 + li % 4u);
             for (var e = 0u; e < 2u; e++) {
                 let i = li + e * 256u;
                 let g = g0 + i % 4u;
                 var kv = vec4<f32>(0.0);
                 if (g < groups && tile + i / 4u < len) {
-                    kv = load4_k(p.k_off + (rows + i / 4u) * p.row_words, head + g * 4u, kvd);
+                    kv = load4_k(p.k_off + sequence + (rows + i / 4u) * p.row_words, head + g * 4u, kvd);
                 }
                 right[i] = kv;
             }
@@ -227,7 +232,7 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                 let g = i % 16u;
                 var vv = vec4<f32>(0.0);
                 if (g < groups && tile + k < len) {
-                    vv = load4_v(p.v_off + (rows + k) * p.row_words, head + g * 4u, kvd);
+                    vv = load4_v(p.v_off + sequence + (rows + k) * p.row_words, head + g * 4u, kvd);
                 }
                 right[i] = vv;
             }
@@ -267,23 +272,23 @@ fn attention_tile(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     workgroupBarrier();
     if (half == 0u && og < groups) {
         let t = t0 + y * 8u;
-        store(h, t, og, (o0 + left[i]) / l.lo.x);
-        store(h, t + 1u, og, (o1 + left[i + 1u]) / l.lo.y);
-        store(h, t + 2u, og, (o2 + left[i + 2u]) / l.lo.z);
-        store(h, t + 3u, og, (o3 + left[i + 3u]) / l.lo.w);
-        store(h, t + 4u, og, (o4 + right[i]) / l.hi.x);
-        store(h, t + 5u, og, (o5 + right[i + 1u]) / l.hi.y);
-        store(h, t + 6u, og, (o6 + right[i + 2u]) / l.hi.z);
-        store(h, t + 7u, og, (o7 + right[i + 3u]) / l.hi.w);
+        store(wg.z, h, t, og, (o0 + left[i]) / l.lo.x);
+        store(wg.z, h, t + 1u, og, (o1 + left[i + 1u]) / l.lo.y);
+        store(wg.z, h, t + 2u, og, (o2 + left[i + 2u]) / l.lo.z);
+        store(wg.z, h, t + 3u, og, (o3 + left[i + 3u]) / l.lo.w);
+        store(wg.z, h, t + 4u, og, (o4 + right[i]) / l.hi.x);
+        store(wg.z, h, t + 5u, og, (o5 + right[i + 1u]) / l.hi.y);
+        store(wg.z, h, t + 6u, og, (o6 + right[i + 2u]) / l.hi.z);
+        store(wg.z, h, t + 7u, og, (o7 + right[i + 3u]) / l.hi.w);
     }
 }
 
 // Writes dimensions 4g..4g+4 of head h of new token t, if there is such a token.
-fn store(h: u32, t: u32, g: u32, v: vec4<f32>) {
+fn store(z: u32, h: u32, t: u32, g: u32, v: vec4<f32>) {
     if (t >= p.n) {
         return;
     }
-    let i = (t * p.n_q_heads + h) * p.d_head + g * 4u;
+    let i = ((z * p.n + t) * p.n_q_heads + h) * p.d_head + g * 4u;
     at_out[i] = v.x;
     at_out[i + 1u] = v.y;
     at_out[i + 2u] = v.z;
