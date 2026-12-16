@@ -292,41 +292,57 @@ impl RmsNorm {
         let shape = x.shape();
         let d = *shape.last().expect("RmsNorm input must have at least one dimension");
         assert_eq!(self.weight.numel(), d, "RmsNorm width mismatch");
+        use rayon::prelude::*;
+        /// Rows that a Rayon worker takes at once.
+        const ROWS: usize = 32;
         let eps = self.eps;
         let (out, inv_rms) = {
             let (xd, w) = (x.data(), self.weight.data());
             let mut out = vec![0.0; xd.len()];
-            let mut inv_rms = Vec::with_capacity(xd.len() / d.max(1));
-            for (row, orow) in xd.chunks(d).zip(out.chunks_mut(d)) {
-                let r = rms_inverse(row, eps);
-                inv_rms.push(r);
+            let mut inv_rms = vec![0.0; xd.len() / d];
+            let rows = xd.par_chunks(d).zip(out.par_chunks_mut(d)).zip(&mut inv_rms);
+            rows.with_min_len(ROWS).for_each(|((row, orow), r)| {
+                *r = rms_inverse(row, eps);
                 for ((o, &xi), &wi) in orow.iter_mut().zip(row).zip(w.iter()) {
-                    *o = xi * r * wi;
+                    *o = xi * *r * wi;
                 }
-            }
+            });
             (out, inv_rms)
         };
         Tensor::from_op(out, &shape, vec![x.clone(), self.weight.clone()], "rms_norm", move |g, inputs| {
             let (x_t, w_t) = (&inputs[0], &inputs[1]);
             let (xd, w) = (x_t.data(), w_t.data());
-            let mut gx = x_t.is_requires_grad().then(|| vec![0.0; xd.len()]);
-            let mut gw = w_t.is_requires_grad().then(|| vec![0.0; d]);
-            for (i, (row, grow)) in xd.chunks(d).zip(g.chunks(d)).enumerate() {
-                let r = inv_rms[i];
-                if let Some(gx) = gx.as_mut() {
+            let rows = || xd.par_chunks(d).zip(g.par_chunks(d)).zip(&inv_rms);
+            let gx = x_t.is_requires_grad().then(|| {
+                let mut gx = vec![0.0; xd.len()];
+                rows().zip(gx.par_chunks_mut(d)).with_min_len(ROWS).for_each(|(((row, grow), r), gx)| {
                     // ∂L/∂x = r·(g⊙γ) − x·r³·Σ(g⊙γ⊙x)/d
                     let dot: f32 = grow.iter().zip(w.iter()).zip(row).map(|((gi, wi), xi)| gi * wi * xi).sum();
                     let coeff = r * r * r * dot / d as f32;
-                    for (j, gxj) in gx[i * d..(i + 1) * d].iter_mut().enumerate() {
-                        *gxj = r * grow[j] * w[j] - row[j] * coeff;
+                    for (j, gx) in gx.iter_mut().enumerate() {
+                        *gx = r * grow[j] * w[j] - row[j] * coeff;
                     }
-                }
-                if let Some(gw) = gw.as_mut() {
-                    for j in 0..d {
-                        gw[j] += grow[j] * row[j] * r;
+                });
+                gx
+            });
+            let gw = w_t.is_requires_grad().then(|| {
+                // Parts of a fixed size, summed in their order, so that the result is the same each time.
+                let parts = xd.par_chunks(ROWS * d).zip(g.par_chunks(ROWS * d)).zip(inv_rms.par_chunks(ROWS));
+                let sums = parts.map(|((x, g), r)| {
+                    let mut sum = vec![0.0; d];
+                    for ((row, grow), r) in x.chunks(d).zip(g.chunks(d)).zip(r) {
+                        for j in 0..d {
+                            sum[j] += grow[j] * row[j] * r;
+                        }
                     }
+                    sum
+                });
+                let mut gw = vec![0.0; d];
+                for sum in sums.collect::<Vec<_>>() {
+                    gw.iter_mut().zip(sum).for_each(|(a, b)| *a += b);
                 }
-            }
+                gw
+            });
             vec![gx, gw]
         })
     }
@@ -1287,6 +1303,29 @@ mod tests {
         let x = rand_tensor(&[3, 6], 1);
         let w = norm.weight.clone();
         assert_grads(&[x, w], |t| RmsNorm { weight: t[1].clone(), eps: 1e-5 }.forward(&t[0]));
+    }
+
+    /// More rows than one parallel part has give the same as each row alone.
+    #[test]
+    fn rms_norm_of_many_rows_matches_single_rows() {
+        let (rows, d) = (75, 6);
+        let x = rand_tensor(&[rows, d], 3).to_vec();
+        let run = |x: &[f32]| {
+            let norm = RmsNorm::new(d, 1e-5);
+            norm.weight.copy_from_slice(&[0.5, 1.5, -1.0, 2.0, 0.7, 1.1]);
+            let x = Tensor::new(x.to_vec(), &[x.len() / d, d]).requires_grad(true);
+            let y = norm.forward(&x);
+            y.mul(&y).sum().backward(); // its gradient 2y differs from row to row
+            (y.to_vec(), x.grad().unwrap(), norm.weight.grad().unwrap())
+        };
+        let (y, gx, gw) = run(&x);
+        let mut want = vec![0.0; d];
+        for (i, row) in x.chunks(d).enumerate() {
+            let (y1, gx1, gw1) = run(row);
+            assert_eq!((&y[i * d..][..d], &gx[i * d..][..d]), (&y1[..], &gx1[..]), "row {i}");
+            want.iter_mut().zip(gw1).for_each(|(a, b)| *a += b);
+        }
+        assert!(gw.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3 * b.abs().max(1.0)), "{gw:?} vs {want:?}");
     }
 
     fn dot(a: &[f32], b: &[f32]) -> f32 {

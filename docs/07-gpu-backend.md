@@ -121,6 +121,32 @@ little. The CPU-side work bounds the rest: even free matmuls would give at most 
 at batch 4 × 256 took 23.2 to 25.1 s before and 22.1 to 23.2 s after it (nano), and 39.3 to 41.3 s and
 39.6 to 40.0 s (small), which is within the noise. The printed losses are the same.
 
+**The same measurement later,** with timers in the code, batch 4 × 256 and random tokens:
+
+| Part | nano | small |
+| --- | --- | --- |
+| Products on the GPU, in total | 336 ms | 739 ms |
+| – copying to the GPU and back | 119 ms, 638 MB | 275 ms, 1,361 MB |
+| – waiting for the GPU | 179 ms | 379 ms |
+| – of which arithmetic, estimated from the kernels' speed | ~55 ms | ~150 ms |
+| Attention, forward and backward (CPU) | 69 ms | 115 ms |
+| Other operations, forward and backward (CPU) | ~80 ms | ~125 ms |
+| Storing gradients, clipping, AdamW, freeing memory (CPU) | 153 ms | 413 ms |
+| **step, with the timers** | **667 ms** | **1,453 ms** |
+
+A step that stays on the GPU would need little more than the arithmetic, so it could be roughly 5 to 7 times as fast.
+
+The last row was mostly single-threaded and partly avoidable. Now a gradient that arrives first at a tensor
+is moved there instead of copied. AdamW, clipping, additions and RMSNorm run on all cores, and the results of
+`linear_backward` are no longer copied twice. Time per step, without timers:
+
+| Preset, device | Before | Now |
+| --- | --- | --- |
+| nano, GPU | 539–564 ms | 426–446 ms |
+| small, GPU | 1,153 ms | 815–821 ms |
+| nano, CPU | 697–710 ms | 616 ms |
+| small, CPU | 1,583–1,608 ms | 1,310–1,333 ms |
+
 ## 4. Inference path: everything resident
 
 `InferenceEngine::new` (on the GPU) builds a `GpuRunner`:

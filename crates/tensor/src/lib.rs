@@ -754,16 +754,18 @@ impl Tensor {
         out
     }
 
-    /// Adds `g` into this tensor's gradient buffer (allocating it on first use).
-    fn accumulate_grad(&self, g: &[f32]) {
+    /// Adds `g` into this tensor's gradient buffer, or makes it the buffer if there is none.
+    fn accumulate_grad(&self, g: Vec<f32>) {
         let mut inner = self.write();
         if !inner.requires_grad {
             return;
         }
         assert_eq!(g.len(), inner.data.len(), "gradient length mismatch for shape {:?}", inner.shape);
         match &mut inner.grad {
-            Some(existing) => existing.iter_mut().zip(g).for_each(|(e, v)| *e += v),
-            slot @ None => *slot = Some(g.to_vec()),
+            Some(existing) => for_each_row_pair_mut(existing, &g, PARALLEL_CHUNK, |e, g| {
+                e.iter_mut().zip(g).for_each(|(e, v)| *e += v);
+            }),
+            slot @ None => *slot = Some(g),
         }
     }
 
@@ -803,7 +805,7 @@ impl Tensor {
     pub fn backward(&self) {
         assert!(self.is_requires_grad(), "backward() called on a tensor that does not require grad");
         let order = self.topo_order();
-        self.accumulate_grad(&vec![1.0; self.numel()]);
+        self.accumulate_grad(vec![1.0; self.numel()]);
         for node in order.iter().rev() {
             let (grad, op) = {
                 let mut inner = node.write();
@@ -817,7 +819,7 @@ impl Tensor {
             assert_eq!(input_grads.len(), op.inputs.len(), "op `{}` returned wrong number of grads", op.name);
             for (input, g) in op.inputs.iter().zip(input_grads) {
                 if let Some(g) = g {
-                    input.accumulate_grad(&g);
+                    input.accumulate_grad(g);
                 }
             }
         }
@@ -847,9 +849,10 @@ impl Tensor {
         {
             let (a, b) = (self.data(), other.data());
             if a_shape == b_shape {
-                for ((o, &x), &y) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
-                    *o = kind.apply(x, y);
-                }
+                out.copy_from_slice(&a);
+                for_each_row_pair_mut(&mut out, &b, PARALLEL_CHUNK, |o, b| {
+                    o.iter_mut().zip(b).for_each(|(o, &y)| *o = kind.apply(*o, y));
+                });
             } else {
                 bc.for_each(|o, ia, ib| out[o] = kind.apply(a[ia], b[ib]));
             }
@@ -860,6 +863,9 @@ impl Tensor {
             let (a_t, b_t) = (&inputs[0], &inputs[1]);
             let need_a = a_t.is_requires_grad();
             let need_b = b_t.is_requires_grad();
+            if kind == BinaryKind::Add && a_len == g.len() && b_len == g.len() {
+                return vec![need_a.then(|| g.to_vec()), need_b.then(|| g.to_vec())];
+            }
             let mut ga = need_a.then(|| vec![0.0; a_len]);
             let mut gb = need_b.then(|| vec![0.0; b_len]);
             match kind {
@@ -1149,6 +1155,9 @@ impl Tensor {
 
 /// Element count above which row-wise kernels are spread across Rayon workers.
 const PARALLEL_ROWS_THRESHOLD: usize = 1 << 15;
+
+/// Elements that a Rayon worker takes at once where rows do not matter.
+const PARALLEL_CHUNK: usize = 1 << 14;
 
 /// Applies `f` to every `cols`-wide row of `data`, in parallel for large inputs.
 fn for_each_row_mut(data: &mut [f32], cols: usize, f: impl Fn(&mut [f32]) + Sync + Send) {

@@ -466,16 +466,23 @@ impl AdamW {
             let (m, v, decay) = (&mut self.m[i], &mut self.v[i], self.decay[i]);
             p.with_data_and_grad_mut(|theta, grad| {
                 let Some(g) = grad else { return };
-                for j in 0..theta.len() {
-                    if decay {
-                        theta[j] -= lr * weight_decay * theta[j];
+                let parts = theta
+                    .par_chunks_mut(PARALLEL_CHUNK)
+                    .zip(g.par_chunks(PARALLEL_CHUNK))
+                    .zip(m.par_chunks_mut(PARALLEL_CHUNK))
+                    .zip(v.par_chunks_mut(PARALLEL_CHUNK));
+                parts.for_each(|(((theta, g), m), v)| {
+                    for (((theta, &g), m), v) in theta.iter_mut().zip(g).zip(m).zip(v) {
+                        if decay {
+                            *theta -= lr * weight_decay * *theta;
+                        }
+                        *m = beta1 * *m + (1.0 - beta1) * g;
+                        *v = beta2 * *v + (1.0 - beta2) * g * g;
+                        let m_hat = *m / bc1;
+                        let v_hat = *v / bc2;
+                        *theta -= lr * m_hat / (v_hat.sqrt() + eps);
                     }
-                    m[j] = beta1 * m[j] + (1.0 - beta1) * g[j];
-                    v[j] = beta2 * v[j] + (1.0 - beta2) * g[j] * g[j];
-                    let m_hat = m[j] / bc1;
-                    let v_hat = v[j] / bc2;
-                    theta[j] -= lr * m_hat / (v_hat.sqrt() + eps);
-                }
+                });
             });
         }
     }
@@ -488,20 +495,24 @@ impl AdamW {
     }
 }
 
+/// Elements of a parameter that a Rayon worker takes at once.
+const PARALLEL_CHUNK: usize = 1 << 14;
+
 /// Scales all gradients so their global L2 norm is at most `max_norm`.
 /// Returns the norm measured before clipping.
 pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
-    let sq: f64 = params
-        .iter()
-        .map(|p| p.with_data_and_grad_mut(|_, g| g.map_or(0.0, |g| g.iter().map(|&x| (x as f64) * (x as f64)).sum())))
-        .sum();
+    let square = |part: &[f32]| part.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+    // The parts are summed in their order, so that the result is the same each time.
+    let parts = |g: &[f32]| g.par_chunks(PARALLEL_CHUNK).map(square).collect::<Vec<f64>>();
+    let sq: f64 =
+        params.iter().map(|p| p.with_data_and_grad_mut(|_, g| g.map_or(0.0, |g| parts(g).iter().sum::<f64>()))).sum();
     let norm = sq.sqrt() as f32;
     if norm > max_norm {
         let scale = max_norm / (norm + 1e-6);
         for p in params {
             p.with_data_and_grad_mut(|_, g| {
                 if let Some(g) = g {
-                    g.iter_mut().for_each(|x| *x *= scale);
+                    g.par_chunks_mut(PARALLEL_CHUNK).for_each(|g| g.iter_mut().for_each(|x| *x *= scale));
                 }
             });
         }
@@ -953,6 +964,41 @@ mod tests {
         assert_eq!(none.item(), 0.0);
         none.backward();
         assert!(logits.grad().unwrap().iter().all(|&v| v == 0.0));
+    }
+
+    /// Parameters of several parallel chunks get what each of their elements would get alone.
+    #[test]
+    fn large_parameters_are_clipped_and_updated_like_small_ones() {
+        let n = 2 * PARALLEL_CHUNK + 123;
+        let values = |seed: usize| (0..n).map(|i| ((i * 37 + seed) % 101) as f32 / 50.0 - 1.0).collect::<Vec<f32>>();
+        let run = |start: &[f32], grads: &[Vec<f32>], clip: Option<f32>| {
+            let p = Tensor::new(start.to_vec(), &[1, start.len()]).requires_grad(true);
+            let mut opt = AdamW::new(vec![p.clone()], AdamWConfig::default());
+            let mut norms = Vec::new();
+            for g in grads {
+                p.mul(&Tensor::new(g.clone(), &[1, g.len()])).sum().backward();
+                norms.extend(clip.map(|c| clip_grad_norm(std::slice::from_ref(&p), c)));
+                opt.step(0.01);
+                opt.zero_grad();
+            }
+            (p.to_vec(), norms)
+        };
+        let (start, grads) = (values(1), vec![values(5), values(9)]);
+        let (got, _) = run(&start, &grads, None);
+        for i in [0, 1, PARALLEL_CHUNK - 1, PARALLEL_CHUNK, 2 * PARALLEL_CHUNK, n - 1] {
+            let alone = run(&start[i..=i], &grads.iter().map(|g| vec![g[i]]).collect::<Vec<_>>(), None).0;
+            assert_eq!(got[i], alone[0], "element {i}");
+        }
+        // Clipped to a norm of 1, the gradient is the scaled one.
+        let norm = |g: &[f32]| g.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt() as f32;
+        let (clipped, norms) = run(&start, &grads, Some(1.0));
+        let scaled: Vec<Vec<f32>> =
+            grads.iter().map(|g| g.iter().map(|x| x * (1.0 / (norm(g) + 1e-6))).collect()).collect();
+        for (got, g) in norms.iter().zip(&grads) {
+            assert!((got - norm(g)).abs() < 1e-3, "{got} vs {}", norm(g));
+        }
+        let want = run(&start, &scaled, None).0;
+        assert!(clipped.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     #[test]

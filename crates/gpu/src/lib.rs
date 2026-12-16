@@ -607,7 +607,7 @@ impl GpuContext {
         self.encode_matmul(&mut encoder, dims, (0, 0, 0), &ab, &bb, &cb)?;
         encoder.copy_buffer_to_buffer(&cb, 0, &sb, 0, c_len as u64 * 4);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&sb, &mut c[..c_len]).inspect_err(|_| pool.staging = None)?;
+        self.read_staging(&sb, &mut [&mut c[..c_len]]).inspect_err(|_| pool.staging = None)?;
         self.health()
     }
 
@@ -685,21 +685,9 @@ impl GpuContext {
             encoder.copy_buffer_to_buffer(&out, 0, &sb, ga_len as u64 * 4, b_len as u64 * 4);
         }
         self.queue.submit([encoder.finish()]);
-        match (ga, gb) {
-            (Some(ga), None) => self.read_staging(&sb, &mut ga[..a_len]),
-            (None, Some(gb)) => self.read_staging(&sb, &mut gb[..b_len]),
-            (Some(ga), Some(gb)) => {
-                let mut both = vec![0.0f32; a_len + b_len];
-                let r = self.read_staging(&sb, &mut both);
-                if r.is_ok() {
-                    ga[..a_len].copy_from_slice(&both[..a_len]);
-                    gb[..b_len].copy_from_slice(&both[a_len..]);
-                }
-                r
-            }
-            (None, None) => unreachable!("handled above"),
-        }
-        .inspect_err(|_| pool.staging = None)?;
+        let (ga, gb) = (ga.map(|s| &mut s[..a_len]), gb.map(|s| &mut s[..b_len]));
+        let mut outs: Vec<&mut [f32]> = ga.into_iter().chain(gb).collect();
+        self.read_staging(&sb, &mut outs).inspect_err(|_| pool.staging = None)?;
         self.health()
     }
 
@@ -825,7 +813,7 @@ impl GpuContext {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
         encoder.copy_buffer_to_buffer(&buf.buf, (offset * 4) as u64, &staging, 0, bytes);
         self.queue.submit([encoder.finish()]);
-        self.read_staging(&staging, out).inspect_err(|_| pool.staging = None)?;
+        self.read_staging(&staging, &mut [out]).inspect_err(|_| pool.staging = None)?;
         self.health()
     }
 
@@ -837,12 +825,12 @@ impl GpuContext {
         }
     }
 
-    /// Maps `staging`, copies its first `out.len()` floats into `out`, and unmaps it.
+    /// Maps `staging`, copies its contents into `outs`, one after the other, and unmaps it.
     ///
     /// On failure the buffer may be left mapped or with a map pending, so it is destroyed;
     /// callers must then drop it from their pool so the next read allocates a fresh one.
-    fn read_staging(&self, staging: &wgpu::Buffer, out: &mut [f32]) -> Result<(), GpuError> {
-        let bytes = out.len() as u64 * 4;
+    fn read_staging(&self, staging: &wgpu::Buffer, outs: &mut [&mut [f32]]) -> Result<(), GpuError> {
+        let bytes = outs.iter().map(|out| out.len() as u64 * 4).sum();
         let (tx, rx) = std::sync::mpsc::channel();
         staging.map_async(wgpu::MapMode::Read, 0..bytes, move |r| {
             let _ = tx.send(r);
@@ -856,7 +844,12 @@ impl GpuContext {
                 .map_err(|e| GpuError::Device(format!("map: {e}")))?;
             let view =
                 staging.get_mapped_range(0..bytes).map_err(|e| GpuError::Device(format!("mapped range: {e}")))?;
-            out.copy_from_slice(bytemuck::cast_slice(&view));
+            let mut rest: &[f32] = bytemuck::cast_slice(&view);
+            for out in outs {
+                let (part, after) = rest.split_at(out.len());
+                out.copy_from_slice(part);
+                rest = after;
+            }
             Ok(())
         })();
         match copied {
