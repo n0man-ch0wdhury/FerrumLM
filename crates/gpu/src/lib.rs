@@ -121,16 +121,16 @@ impl MatmulDims {
         (a, b, c): (usize, usize, usize),
         format: WeightFormat,
     ) -> Result<(Kernel, KernelParams, Groups), GpuError> {
-        let rows = self.m.div_ceil(TILE);
+        let groups = (self.n.div_ceil(TILE_COLS), self.m.div_ceil(TILE), self.batch);
         if self.batch == 1 && !self.a_trans && !self.b_trans {
             let params = [self.m, self.n, self.k, self.accumulate as usize, a, b, c, 0].map(|v| v as u32);
-            return Ok((Kernel::MatmulWeights(format), params8(params), (self.n.div_ceil(WEIGHT_TILE_COLS), rows, 1)));
+            return Ok((Kernel::MatmulWeights(format), params8(params), groups));
         }
         if format != WeightFormat::F32 {
             let message = format!("{} weights must be a single non-transposed matrix", format.name());
             return Err(GpuError::TooLarge(message));
         }
-        Ok((Kernel::Matmul, self.params(a, b, c), (self.n.div_ceil(TILE), rows, self.batch)))
+        Ok((Kernel::Matmul, self.params(a, b, c), groups))
     }
 }
 
@@ -161,12 +161,11 @@ fn few_rows_max(format: WeightFormat, n: usize) -> (usize, usize) {
 /// Output columns per fused decode workgroup (`CT · 8` in `decode.wgsl`).
 const FUSED_DECODE_GROUP_COLUMNS: usize = 32;
 
-/// Matmul output tile edge (must match `BM`/`BN` in `matmul.wgsl`, and `BM` in
-/// `matmul_weights.wgsl`).
+/// Output rows per tile of a matrix product (`BM` in `matmul.wgsl` and `matmul_weights.wgsl`).
 const TILE: usize = 64;
 
-/// Output columns per tile of the product with a weight matrix (`BN` in `matmul_weights.wgsl`).
-const WEIGHT_TILE_COLS: usize = 128;
+/// Output columns per tile (`BN` in the same).
+const TILE_COLS: usize = 128;
 
 /// Grow-only staging buffers reused across host-side matmuls.
 #[derive(Default)]
@@ -1646,8 +1645,9 @@ mod tests {
             assert!(shader.contains(&format!("const KS: u32 = {}u; // 256 / CT", 256 / (cols / 8))));
         }
         assert!(include_str!("shaders/gemv_rows.wgsl").contains(&format!("const RT: u32 = {GEMV_ROWS}u;")));
-        let tiled = include_str!("shaders/matmul_weights.wgsl");
-        assert!(tiled.contains(&format!("const BM: u32 = {TILE}u;\nconst BN: u32 = {WEIGHT_TILE_COLS}u;")));
+        for tiled in [include_str!("shaders/matmul.wgsl"), include_str!("shaders/matmul_weights.wgsl")] {
+            assert!(tiled.contains(&format!("const BM: u32 = {TILE}u;\nconst BN: u32 = {TILE_COLS}u;")));
+        }
         for (label, source) in sources {
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&source)));
@@ -1860,7 +1860,11 @@ mod tests {
     #[test]
     fn matmul_handles_transposes_accumulate_and_batches() {
         for (at, bt) in [(true, false), (false, true), (true, true)] {
-            check(MatmulDims::single(37, 29, 41, at, bt, false));
+            // Several tiles each way, the last ones partial, and parts of blocks of 4.
+            for (m, k, n) in [(37, 29, 41), (1, 5, 1), (64, 16, 128), (130, 47, 301), (9, 200, 130)] {
+                check(MatmulDims::single(m, k, n, at, bt, false));
+                check(MatmulDims::single(m, k, n, at, bt, true));
+            }
         }
         check(MatmulDims::single(20, 30, 10, false, false, true));
         check(MatmulDims {

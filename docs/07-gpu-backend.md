@@ -85,9 +85,9 @@ ferrum_tensor::kernels::batched_gemm(batch, m, k, n, …)   // one dispatch for 
 On the GPU these call `GpuContext::matmul`, which:
 
 1. uploads `A` and `B` (and `C` when accumulating) into grow-only pooled buffers,
-2. dispatches `matmul.wgsl`, a strided, batched SGEMM. Each 16×16 workgroup computes a
-   64×64 output tile, and each invocation keeps a 4×4 register block, with 64×16 / 16×64
-   operand slices staged in workgroup memory. A product without transposes or batches takes
+2. dispatches `matmul.wgsl`, a strided, batched SGEMM. Each 32×8 workgroup computes a
+   64×128 output tile, and each invocation keeps an 8×4 register block, with 64×16 / 16×128
+   slices of A and B in workgroup memory. Products without transposes or batches take
    the faster `matmul_weights.wgsl` (§6),
 3. copies `C` to a staging buffer and maps it back.
 
@@ -146,6 +146,21 @@ is moved there instead of copied. AdamW, clipping, additions and RMSNorm run on 
 | small, GPU | 1,153 ms | 815–821 ms |
 | nano, CPU | 697–710 ms | 616 ms |
 | small, CPU | 1,583–1,608 ms | 1,310–1,333 ms |
+
+**A faster kernel alone does not help.** The two products of `linear_backward` later got the larger blocks
+of §6 and now run about twice as fast on resident data:
+
+| Product | Before | Now |
+| --- | --- | --- |
+| `G · Wᵀ`, layer (1024 × 1536 × 512) | 895 GFLOP/s | 1,903 GFLOP/s |
+| `Aᵀ · G`, layer (512 × 1024 × 1536) | 1,026 | 2,298 |
+| `G · Wᵀ`, output head (1024 × 20480 × 512) | 928 | 2,014 |
+| `Aᵀ · G`, output head (512 × 1024 × 20480) | 1,123 | 2,556 |
+
+Training did not get faster: 40 steps of nano took 15.6 to 15.9 s (before: 15.9 to 17.2 s), and 25 steps of
+small 16.9 to 18.9 s (17.5 to 17.8 s). The GPU is busy for only about 28% of a step, so the driver lowers its
+clock. It averaged about 640 MHz in three runs with the faster kernel, and 876 to 1,264 MHz in
+three without it. The gain needs a step that stays on the GPU.
 
 ## 4. Inference path: everything resident
 
@@ -412,7 +427,7 @@ rows:
 
 | Block per thread | Tile | GFLOP/s |
 | --- | --- | --- |
-| 4 × 4, `matmul.wgsl` | 64 × 64 | 1,200 |
+| 4 × 4, `matmul.wgsl` then | 64 × 64 | 1,200 |
 | 4 × 8 | 64 × 128 | 2,350 |
 | 8 × 4 | 64 × 128 | 2,620 |
 | 8 × 8 | 64 × 128 | 2,650 |
@@ -444,9 +459,8 @@ Known limits and next steps:
   RMSNorm, RoPE, SwiGLU, cross-entropy), the autograd tape and AdamW, all as WGSL kernels
   over device buffers. Only token ids and the loss would cross PCIe. That is a rewrite of
   the tensor crate's execution model, not an incremental change.
-* **SGEMM efficiency.** The kernel does FP32 math only. Tensor cores (FP16/TF32) are not
-  reachable from WGSL today, so peak throughput stays below what cuBLAS reaches. Transposed
-  products, in training's backward pass, still use the older 4×4 kernel.
+* **SGEMM efficiency.** The kernels do FP32 math only. Tensor cores (FP16/TF32) are not
+  reachable from WGSL today, so peak throughput stays below what cuBLAS reaches.
 * **System suspend wipes GPU memory on some drivers.** NVIDIA's Linux driver does not save
   video memory across a suspend unless it is told to (`NVreg_PreserveVideoMemoryAllocations=1`
   plus its suspend/resume services), and it reports no error afterwards. In our runs, an
